@@ -7,11 +7,72 @@ use crate::core::{autostart, ConnectedDevice, HardwareManager};
 use crate::models::{AppTheme, CloseBehavior, DeviceKind, Profile, WindowState};
 use adw::prelude::*;
 use adw::{ActionRow, ComboRow, EntryRow, PreferencesGroup, PreferencesPage, PreferencesWindow, SwitchRow};
+use gdk_pixbuf::prelude::PixbufLoaderExt;
+use gtk::gdk;
+use gtk::gio;
 use gtk::{Adjustment, Box, Button, Image, ListBox, Orientation, Popover};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
+
+const BALLISTA_ICON_SVG: &[u8] =
+    include_bytes!("../../resources/icons/hicolor/scalable/apps/io.github.oparada1988.Ballista.svg");
+const BALLISTA_GITHUB_URL: &str = "https://github.com/oparada1988/Ballista";
+const BALLISTA_DISCORD_URL: &str = "https://discord.gg/KJZVZvxSDE";
+const BALLISTA_MARKET_URL: &str = "https://github.com/oparada1988/Ballista-Market";
+
+/// Formats Ballista's `stable.beta.alpha` version string into `(version, stage_label)`.
+/// Example: `0.1.0` -> `("0.1.0", "Beta 1")`.
+fn format_ballista_version(raw: &str) -> (String, String) {
+    let clean = raw.trim();
+    let mut parts = clean.split('.').filter_map(|p| p.parse::<u32>().ok());
+    let stable = parts.next().unwrap_or(0);
+    let beta = parts.next().unwrap_or(0);
+    let alpha = parts.next().unwrap_or(0);
+
+    let stage = if stable > 0 {
+        if beta > 0 && alpha > 0 {
+            format!("Stable {stable} · Beta {beta} · Alpha {alpha}")
+        } else if beta > 0 {
+            format!("Stable {stable} · Beta {beta}")
+        } else if alpha > 0 {
+            format!("Stable {stable} · Alpha {alpha}")
+        } else {
+            "Stable".to_string()
+        }
+    } else if beta > 0 {
+        if alpha > 0 {
+            format!("Beta {beta} · Alpha {alpha}")
+        } else {
+            format!("Beta {beta}")
+        }
+    } else if alpha > 0 {
+        format!("Alpha {alpha}")
+    } else {
+        "Pre-Alpha".to_string()
+    };
+
+    (format!("{stable}.{beta}.{alpha}"), stage)
+}
+
+fn load_ballista_about_icon(display_px: i32) -> Image {
+    let render_px = (display_px * 2).max(96);
+    let loader = gdk_pixbuf::PixbufLoader::with_mime_type("image/svg+xml")
+        .unwrap_or_else(|_| gdk_pixbuf::PixbufLoader::new());
+    loader.set_size(render_px, render_px);
+    if loader.write(BALLISTA_ICON_SVG).is_ok() && loader.close().is_ok() {
+        if let Some(pb) = loader.pixbuf() {
+            let tex = gdk::Texture::for_pixbuf(&pb);
+            let img = Image::from_paintable(Some(&tex));
+            img.set_pixel_size(display_px);
+            return img;
+        }
+    }
+    let fallback = Image::from_icon_name("io.github.oparada1988.Ballista");
+    fallback.set_pixel_size(display_px);
+    fallback
+}
 
 fn build_device_display_labels(devs: &[ConnectedDevice]) -> Vec<String> {
     if devs.is_empty() {
@@ -51,8 +112,8 @@ pub fn create_settings_window(
         .title("Preferences")
         .transient_for(parent)
         .modal(true)
-        .default_width(620)
-        .default_height(520)
+        .default_width(660)
+        .default_height(560)
         .build();
 
     window.add_css_class("ballista-modal");
@@ -1023,6 +1084,122 @@ pub fn create_settings_window(
     system_page.add(&storage_group);
     window.add(&system_page);
 
+    // ===================== Page 4: About =====================
+    let about_page = PreferencesPage::builder()
+        .title("About")
+        .icon_name("help-about-symbolic")
+        .build();
+
+    let (ver_num, ver_stage) = format_ballista_version(env!("CARGO_PKG_VERSION"));
+    let version_badge_text = format!("{ver_num} ({ver_stage})");
+
+    // Centered Hero Header with Application Icon
+    let hero_group = PreferencesGroup::new();
+    let hero_box = Box::new(Orientation::Vertical, 8);
+    hero_box.set_halign(gtk::Align::Center);
+    hero_box.set_margin_top(10);
+    hero_box.set_margin_bottom(8);
+
+    let app_icon = load_ballista_about_icon(96);
+    app_icon.set_halign(gtk::Align::Center);
+    hero_box.append(&app_icon);
+
+    let app_title = gtk::Label::new(Some("Ballista"));
+    app_title.add_css_class("about-app-title");
+    app_title.set_halign(gtk::Align::Center);
+    app_title.set_margin_top(4);
+    hero_box.append(&app_title);
+
+    let app_subtitle = gtk::Label::new(Some("Native Linux Elgato Stream Deck Studio"));
+    app_subtitle.add_css_class("dim-label");
+    app_subtitle.set_halign(gtk::Align::Center);
+    hero_box.append(&app_subtitle);
+
+    let ver_pill = gtk::Label::new(Some(&version_badge_text));
+    ver_pill.add_css_class("about-version-pill");
+    ver_pill.set_halign(gtk::Align::Center);
+    ver_pill.set_margin_top(4);
+    hero_box.append(&ver_pill);
+
+    hero_group.add(&hero_box);
+    about_page.add(&hero_group);
+
+    // Application Details Group
+    let details_group = PreferencesGroup::builder()
+        .title("Application Details")
+        .build();
+
+    let version_row = ActionRow::builder()
+        .title("Version")
+        .subtitle("Release format: stable.beta.alpha")
+        .icon_name("dialog-information-symbolic")
+        .build();
+    let version_value_lbl = gtk::Label::new(Some(&version_badge_text));
+    version_value_lbl.set_selectable(true);
+    version_value_lbl.add_css_class("about-version-value");
+    version_value_lbl.set_valign(gtk::Align::Center);
+    version_row.add_suffix(&version_value_lbl);
+    details_group.add(&version_row);
+
+    let license_row = ActionRow::builder()
+        .title("License")
+        .subtitle("GNU General Public License v3.0 or later")
+        .icon_name("text-x-generic-symbolic")
+        .build();
+    let license_value_lbl = gtk::Label::new(Some("GPL-3.0-or-later"));
+    license_value_lbl.add_css_class("dim-label");
+    license_value_lbl.set_valign(gtk::Align::Center);
+    license_row.add_suffix(&license_value_lbl);
+    details_group.add(&license_row);
+
+    about_page.add(&details_group);
+
+    // Project & Community Links Group
+    let links_group = PreferencesGroup::builder()
+        .title("Links")
+        .build();
+
+    let make_link_row = |title: &str, subtitle: &str, icon: &str, url: &'static str| {
+        let row = ActionRow::builder()
+            .title(title)
+            .subtitle(subtitle)
+            .icon_name(icon)
+            .activatable(true)
+            .build();
+        let ext_icon = Image::from_icon_name("adw-external-link-symbolic");
+        ext_icon.add_css_class("dim-label");
+        ext_icon.set_valign(gtk::Align::Center);
+        row.add_suffix(&ext_icon);
+
+        let win_ref = window.clone();
+        row.connect_activated(move |_| {
+            gtk::UriLauncher::new(url).launch(Some(&win_ref), gio::Cancellable::NONE, |_| {});
+        });
+        row
+    };
+
+    links_group.add(&make_link_row(
+        "GitHub Repository",
+        BALLISTA_GITHUB_URL,
+        "web-browser-symbolic",
+        BALLISTA_GITHUB_URL,
+    ));
+    links_group.add(&make_link_row(
+        "Ballista Market",
+        BALLISTA_MARKET_URL,
+        "system-software-install-symbolic",
+        BALLISTA_MARKET_URL,
+    ));
+    links_group.add(&make_link_row(
+        "Discord Community",
+        BALLISTA_DISCORD_URL,
+        "user-available-symbolic",
+        BALLISTA_DISCORD_URL,
+    ));
+
+    about_page.add(&links_group);
+    window.add(&about_page);
+
     window
 }
 
@@ -1032,4 +1209,29 @@ fn shellexpand_plugins_dir() -> String {
         .join("plugins")
         .to_string_lossy()
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_ballista_version;
+
+    #[test]
+    fn formats_stable_beta_alpha_versions() {
+        assert_eq!(
+            format_ballista_version("0.1.0"),
+            ("0.1.0".to_string(), "Beta 1".to_string())
+        );
+        assert_eq!(
+            format_ballista_version("0.0.1"),
+            ("0.0.1".to_string(), "Alpha 1".to_string())
+        );
+        assert_eq!(
+            format_ballista_version("1.0.0"),
+            ("1.0.0".to_string(), "Stable".to_string())
+        );
+        assert_eq!(
+            format_ballista_version("0.2.3"),
+            ("0.2.3".to_string(), "Beta 2 · Alpha 3".to_string())
+        );
+    }
 }

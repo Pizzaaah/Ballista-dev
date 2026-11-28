@@ -1136,3 +1136,25 @@ paned > separator:hover {
     background-color: @ballista_elevated_hover;
     border-color: alpha(@accent_bg_color, 0.45);
 }
+
+/* Settings — About Page */
+.about-app-title {
+    font-size: 24px;
+    font-weight: 800;
+    color: @ballista_fg_strong;
+}
+
+.about-version-pill {
+    background-color: alpha(@accent_bg_color, 0.18);
+    border: 1px solid alpha(@accent_bg_color, 0.42);
+    color: @accent_color;
+    border-radius: 999px;
+    padding: 4px 14px;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+.about-version-value {
+    font-weight: 700;
+    color: @ballista_fg_strong;
+}
