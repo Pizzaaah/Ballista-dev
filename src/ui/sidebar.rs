@@ -237,9 +237,17 @@ impl Sidebar {
             row.add_css_class("action-row");
 
             let icon = if std::path::Path::new(icon_name).exists() {
-                let img = Image::from_file(icon_name);
-                img.set_pixel_size(18);
-                img
+                if icon_name.ends_with("-symbolic.svg") {
+                    let gfile = gtk::gio::File::for_path(icon_name);
+                    let paintable = gtk::IconPaintable::for_file(&gfile, 18, 1);
+                    let img = Image::from_paintable(Some(&paintable));
+                    img.set_pixel_size(18);
+                    img
+                } else {
+                    let img = Image::from_file(icon_name);
+                    img.set_pixel_size(18);
+                    img
+                }
             } else {
                 let img = Image::from_icon_name(icon_name);
                 img.set_pixel_size(18);
