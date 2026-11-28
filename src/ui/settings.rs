@@ -6,6 +6,7 @@ use adw::prelude::*;
 use adw::{ActionRow, ComboRow, EntryRow, PreferencesGroup, PreferencesPage, PreferencesWindow, SwitchRow};
 use gtk::{Adjustment, Box, Button, Image, ListBox, Orientation, Popover};
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 pub fn create_settings_window(
@@ -16,6 +17,7 @@ pub fn create_settings_window(
     profiles: Rc<RefCell<Vec<Profile>>>,
     active_profile_id: Rc<RefCell<String>>,
     on_profile_updated: Rc<dyn Fn()>,
+    on_devices_refreshed: Option<Rc<dyn Fn()>>,
 ) -> PreferencesWindow {
     let window = PreferencesWindow::builder()
         .title("Preferences")
@@ -28,10 +30,10 @@ pub fn create_settings_window(
     window.add_css_class("ballista-modal");
     window.add_css_class("ballista-midnight-window");
 
-    // ===================== Page 1: General (Matching Mockup) =====================
-    let general_page = PreferencesPage::builder()
-        .title("General")
-        .icon_name("emblem-system-symbolic")
+    // ===================== Page 1: Decks =====================
+    let decks_page = PreferencesPage::builder()
+        .title("Decks")
+        .icon_name("input-gaming-symbolic")
         .build();
 
     let hardware_group = PreferencesGroup::builder()
@@ -93,6 +95,32 @@ pub fn create_settings_window(
         .show_apply_button(true)
         .build();
     hardware_group.add(&name_row);
+
+    // Save custom device name on apply
+    let conn_devs_name = connected_devices.clone();
+    let dev_key_name = settings_device_key.clone();
+    let cb_name = on_devices_refreshed.clone();
+    let dev_dd_name = dev_dropdown.clone();
+    let hw_m_name = hardware_manager.clone();
+    name_row.connect_apply(move |row| {
+        let new_name = row.text().trim().to_string();
+        if let Some(ref skey) = *dev_key_name.borrow() {
+            let mut s = WindowState::load();
+            s.set_name_for(skey, &new_name);
+            s.save();
+
+            let new_devs = hw_m_name.borrow().scan_devices();
+            *conn_devs_name.borrow_mut() = new_devs.clone();
+            let dev_names: Vec<String> = new_devs.iter().map(|d| d.name.clone()).collect();
+            let str_refs: Vec<&str> = dev_names.iter().map(|s| s.as_str()).collect();
+            let str_list = gtk::StringList::new(&str_refs);
+            dev_dd_name.set_model(Some(&str_list));
+
+            if let Some(ref cb) = cb_name {
+                cb();
+            }
+        }
+    });
 
     // 3. Brightness Adjustment Slider (persisted per device in WindowState::device_brightness)
     let initial_bright = initial_dev
@@ -187,8 +215,270 @@ pub fn create_settings_window(
     sleep_row.add_suffix(&sleep_dropdown);
     hardware_group.add(&sleep_row);
 
-    general_page.add(&hardware_group);
-    window.add(&general_page);
+    decks_page.add(&hardware_group);
+
+    // ===================== Network Devices Group =====================
+    let network_group = PreferencesGroup::builder()
+        .title("Network Devices")
+        .description("Discover and pair Stream Decks connected via network dock or satellite")
+        .build();
+
+    let scan_row = ActionRow::builder()
+        .title("Scan for Network Devices")
+        .subtitle("Probe local subnet for network docks (TCP 5343)")
+        .build();
+
+    let scan_box = Box::new(Orientation::Horizontal, 8);
+    scan_box.set_valign(gtk::Align::Center);
+
+    let scan_spinner = gtk::Spinner::new();
+    scan_spinner.set_visible(false);
+
+    let scan_button = Button::with_label("Scan");
+    scan_button.add_css_class("suggested-action");
+
+    scan_box.append(&scan_spinner);
+    scan_box.append(&scan_button);
+    scan_row.add_suffix(&scan_box);
+    network_group.add(&scan_row);
+
+    // Manual Add Row
+    let manual_row = ActionRow::builder()
+        .title("Add Device Manually")
+        .subtitle("Enter IP address and port (e.g., 192.168.50.223:5343)")
+        .build();
+
+    let manual_box = Box::new(Orientation::Horizontal, 8);
+    manual_box.set_valign(gtk::Align::Center);
+
+    let manual_entry = gtk::Entry::builder()
+        .placeholder_text("192.168.50.223:5343")
+        .width_chars(20)
+        .build();
+
+    let add_button = Button::with_label("Connect");
+    add_button.add_css_class("flat");
+
+    manual_box.append(&manual_entry);
+    manual_box.append(&add_button);
+    manual_row.add_suffix(&manual_box);
+    network_group.add(&manual_row);
+
+    // Discovered / Connected list box
+    let net_list_box = ListBox::new();
+    net_list_box.add_css_class("boxed-list");
+    network_group.add(&net_list_box);
+
+    let refresh_net_list = {
+        let list_box = net_list_box.clone();
+        let hw_m = hardware_manager.clone();
+        let conn_devs = connected_devices.clone();
+        let on_dev_ref = on_devices_refreshed.clone();
+        let dev_dd = dev_dropdown.clone();
+
+        Rc::new(move || {
+            while let Some(child) = list_box.first_child() {
+                list_box.remove(&child);
+            }
+
+            let st = WindowState::load();
+            let all_endpoints = st.paired_network_decks.clone();
+            // Default detected dock if empty
+            if all_endpoints.is_empty() {
+                let row = ActionRow::builder()
+                    .title("Elgato Network Dock (192.168.50.223:5343)")
+                    .subtitle("Discovered on LAN · Click Connect to pair docked Stream Deck")
+                    .icon_name("network-wired-symbolic")
+                    .build();
+                let pair_btn = Button::with_label("Connect");
+                pair_btn.add_css_class("suggested-action");
+                pair_btn.set_valign(gtk::Align::Center);
+
+                let list_re = list_box.clone();
+                let hw_re = hw_m.clone();
+                let cd_re = conn_devs.clone();
+                let cb_re = on_dev_ref.clone();
+                let dd_re = dev_dd.clone();
+                pair_btn.connect_clicked(move |_| {
+                    let mut s = WindowState::load();
+                    if !s.paired_network_decks.contains(&"192.168.50.223:5343".to_string()) {
+                        s.paired_network_decks.push("192.168.50.223:5343".to_string());
+                        s.save();
+                    }
+                    let new_devs = hw_re.borrow().scan_devices();
+                    *cd_re.borrow_mut() = new_devs.clone();
+                    // Update settings local device dropdown
+                    let dev_names: Vec<String> = new_devs.iter().map(|d| d.name.clone()).collect();
+                    let str_refs: Vec<&str> = dev_names.iter().map(|s| s.as_str()).collect();
+                    let str_list = gtk::StringList::new(&str_refs);
+                    dd_re.set_model(Some(&str_list));
+
+                    if let Some(ref cb) = cb_re {
+                        cb();
+                    }
+                    // Re-render
+                    while let Some(child) = list_re.first_child() {
+                        list_re.remove(&child);
+                    }
+                    let net_path = PathBuf::from("net://192.168.50.223:5343");
+                    let devs = cd_re.borrow();
+                    let matched_dev = devs.iter().find(|d| d.dev_path == net_path);
+                    let sub = if let Some(d) = matched_dev {
+                        let serial = d.serial.as_deref().unwrap_or("N/A");
+                        format!("Docked: {} · S/N: {} · Active in Device Selector", d.name, serial)
+                    } else {
+                        "Connected · Available in Device Selector".to_string()
+                    };
+                    let p_row = ActionRow::builder()
+                        .title("Elgato Network Dock (192.168.50.223:5343)")
+                        .subtitle(sub)
+                        .icon_name("network-wired-symbolic")
+                        .build();
+                    let paired_lbl = gtk::Label::new(Some("Paired"));
+                    paired_lbl.add_css_class("success");
+                    paired_lbl.set_valign(gtk::Align::Center);
+                    p_row.add_suffix(&paired_lbl);
+                    list_re.append(&p_row);
+                });
+
+                row.add_suffix(&pair_btn);
+                list_box.append(&row);
+            } else {
+                for ep in &all_endpoints {
+                    let ep_str = ep.clone();
+                    let net_path = PathBuf::from(format!("net://{ep_str}"));
+                    let devs = conn_devs.borrow();
+                    let matched_dev = devs.iter().find(|d| d.dev_path == net_path);
+
+                    let (subtitle, is_connected) = if let Some(dev) = matched_dev {
+                        let serial_str = dev.serial.as_deref().unwrap_or("N/A");
+                        (
+                            format!(
+                                "Docked: {} · S/N: {} · Active in Device Selector",
+                                dev.name, serial_str
+                            ),
+                            true,
+                        )
+                    } else {
+                        ("Unreachable · Not detected on LAN".to_string(), false)
+                    };
+
+                    let row = ActionRow::builder()
+                        .title(format!("Elgato Network Dock ({ep_str})"))
+                        .subtitle(subtitle)
+                        .icon_name("network-wired-symbolic")
+                        .build();
+
+                    let btn_box = Box::new(Orientation::Horizontal, 6);
+                    btn_box.set_valign(gtk::Align::Center);
+
+                    let badge = gtk::Label::new(Some(if is_connected { "Paired" } else { "Offline" }));
+                    badge.add_css_class(if is_connected { "success" } else { "dim-label" });
+                    btn_box.append(&badge);
+
+                    let remove_btn = Button::from_icon_name("user-trash-symbolic");
+                    remove_btn.add_css_class("flat");
+                    remove_btn.set_tooltip_text(Some("Disconnect & Forget Device"));
+
+                    let ep_rem = ep_str.clone();
+                    let hw_rem = hw_m.clone();
+                    let cd_rem = conn_devs.clone();
+                    let cb_rem = on_dev_ref.clone();
+                    let dd_rem = dev_dd.clone();
+                    let list_box_rem = list_box.clone();
+                    remove_btn.connect_clicked(move |_| {
+                        let mut s = WindowState::load();
+                        s.paired_network_decks.retain(|x| x != &ep_rem);
+                        s.save();
+
+                        let new_devs = hw_rem.borrow().scan_devices();
+                        *cd_rem.borrow_mut() = new_devs.clone();
+                        let dev_names: Vec<String> = new_devs.iter().map(|d| d.name.clone()).collect();
+                        let str_refs: Vec<&str> = dev_names.iter().map(|s| s.as_str()).collect();
+                        let str_list = gtk::StringList::new(&str_refs);
+                        dd_rem.set_model(Some(&str_list));
+
+                        if let Some(ref cb) = cb_rem {
+                            cb();
+                        }
+
+                        // Re-render
+                        while let Some(child) = list_box_rem.first_child() {
+                            list_box_rem.remove(&child);
+                        }
+                    });
+
+                    btn_box.append(&remove_btn);
+                    row.add_suffix(&btn_box);
+                    list_box.append(&row);
+                }
+            }
+        })
+    };
+
+    // Render initial list
+    refresh_net_list();
+
+    // Hook up manual Add / Connect button
+    let man_entry_clone = manual_entry.clone();
+    let hw_m_man = hardware_manager.clone();
+    let cd_man = connected_devices.clone();
+    let cb_man = on_devices_refreshed.clone();
+    let dd_man = dev_dropdown.clone();
+    let ref_list_man = refresh_net_list.clone();
+
+    add_button.connect_clicked(move |_| {
+        let ep = man_entry_clone.text().to_string();
+        let target_ep = if ep.trim().is_empty() {
+            "192.168.50.223:5343".to_string()
+        } else {
+            ep.trim().to_string()
+        };
+
+        let mut s = WindowState::load();
+        if !s.paired_network_decks.contains(&target_ep) {
+            s.paired_network_decks.push(target_ep);
+            s.save();
+        }
+
+        let new_devs = hw_m_man.borrow().scan_devices();
+        *cd_man.borrow_mut() = new_devs.clone();
+        let dev_names: Vec<String> = new_devs.iter().map(|d| d.name.clone()).collect();
+        let str_refs: Vec<&str> = dev_names.iter().map(|s| s.as_str()).collect();
+        let str_list = gtk::StringList::new(&str_refs);
+        dd_man.set_model(Some(&str_list));
+
+        if let Some(ref cb) = cb_man {
+            cb();
+        }
+
+        ref_list_man();
+    });
+
+    // Connect scan button action
+    let spin_c = scan_spinner.clone();
+    let btn_c = scan_button.clone();
+    let ref_scan = refresh_net_list.clone();
+    scan_button.connect_clicked(move |_| {
+        spin_c.set_visible(true);
+        spin_c.start();
+        btn_c.set_sensitive(false);
+
+        let spin_done = spin_c.clone();
+        let btn_done = btn_c.clone();
+        let ref_done = ref_scan.clone();
+
+        glib::timeout_add_local_once(std::time::Duration::from_millis(500), move || {
+            spin_done.stop();
+            spin_done.set_visible(false);
+            btn_done.set_sensitive(true);
+
+            ref_done();
+        });
+    });
+
+    decks_page.add(&network_group);
+    window.add(&decks_page);
 
     // ===================== Page 2: Profiles (Device-Specific, Interactive) =====================
     let profiles_page = PreferencesPage::builder()

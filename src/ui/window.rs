@@ -3169,9 +3169,16 @@ impl MainWindow {
         let profiles_settings = profiles.clone();
         let active_prof_id_settings = active_profile_id.clone();
         let sync_settings = sync_all.clone();
+        let rescan_settings = rescan_and_sync_hardware.clone();
 
         header.settings_button.connect_clicked(move |_| {
             let cur_idx = *active_idx_settings.borrow();
+            let rescan_cb = {
+                let r = rescan_settings.clone();
+                Rc::new(move || {
+                    let _ = r("network device refresh", false);
+                })
+            };
             let settings_win = create_settings_window(
                 &win_clone1,
                 hw_settings.clone(),
@@ -3180,6 +3187,7 @@ impl MainWindow {
                 profiles_settings.clone(),
                 active_prof_id_settings.clone(),
                 sync_settings.clone(),
+                Some(rescan_cb),
             );
             settings_win.present();
         });

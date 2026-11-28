@@ -26,9 +26,15 @@ pub struct WindowState {
     /// Per-device brightness (keyed by device serial or fallback path), 0..=100
     #[serde(default)]
     pub device_brightness: HashMap<String, u8>,
+    /// Custom user device display names (keyed by device stable_key)
+    #[serde(default)]
+    pub device_names: HashMap<String, String>,
     /// Plugin IDs whose category group is collapsed in the Actions sidebar
     #[serde(default)]
     pub collapsed_sidebar_plugins: HashSet<String>,
+    /// Paired Network Deck endpoints (e.g. ["192.168.50.223:5343"])
+    #[serde(default)]
+    pub paired_network_decks: Vec<String>,
 }
 
 fn default_store_width() -> i32 {
@@ -50,7 +56,9 @@ impl Default for WindowState {
             store_height: 840,
             close_behavior: CloseBehavior::Ask,
             device_brightness: HashMap::new(),
+            device_names: HashMap::new(),
             collapsed_sidebar_plugins: HashSet::new(),
+            paired_network_decks: Vec::new(),
         }
     }
 }
@@ -100,6 +108,22 @@ impl WindowState {
     pub fn set_brightness_for(&mut self, device_key: &str, pct: u8) {
         self.device_brightness
             .insert(device_key.to_string(), pct.min(100));
+    }
+
+    pub fn name_for(&self, device_key: &str, default_name: &str) -> String {
+        self.device_names
+            .get(device_key)
+            .cloned()
+            .unwrap_or_else(|| default_name.to_string())
+    }
+
+    pub fn set_name_for(&mut self, device_key: &str, name: &str) {
+        let clean = name.trim();
+        if clean.is_empty() {
+            self.device_names.remove(device_key);
+        } else {
+            self.device_names.insert(device_key.to_string(), clean.to_string());
+        }
     }
 
     pub fn is_sidebar_plugin_collapsed(&self, plugin_id: &str) -> bool {

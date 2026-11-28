@@ -4,6 +4,7 @@ pub mod animation;
 pub mod autostart;
 pub mod branding;
 pub mod hardware;
+pub mod network_deck;
 pub mod plugin_bridge;
 pub mod plugin_manager;
 pub mod power;

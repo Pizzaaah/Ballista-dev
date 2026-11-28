@@ -239,6 +239,29 @@ struct PendingSyncWork {
     stopped: bool,
 }
 
+pub trait DeckDevice: Send + Sync {
+    fn write_packet(&self, data: &[u8]) -> Result<(), String>;
+    fn send_feature_report(&self, data: &[u8]) -> Result<(), String>;
+    fn read_input_report(&self, buf: &mut [u8]) -> Result<usize, String>;
+}
+
+impl DeckDevice for Mutex<HidDevice> {
+    fn write_packet(&self, data: &[u8]) -> Result<(), String> {
+        let dev = self.lock().map_err(|e| e.to_string())?;
+        dev.write(data).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn send_feature_report(&self, data: &[u8]) -> Result<(), String> {
+        let dev = self.lock().map_err(|e| e.to_string())?;
+        dev.send_feature_report(data).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn read_input_report(&self, buf: &mut [u8]) -> Result<usize, String> {
+        let dev = self.lock().map_err(|e| e.to_string())?;
+        dev.read(buf).map_err(|e| e.to_string())
+    }
+}
+
 struct DeviceSyncQueue {
     state: Mutex<PendingSyncWork>,
     cv: Condvar,
@@ -248,7 +271,7 @@ struct DeviceSyncQueue {
 #[derive(Clone)]
 pub struct HardwareManager {
     hid_api: Arc<Mutex<Option<HidApi>>>,
-    open_handles: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<HidDevice>>>>>,
+    open_handles: Arc<Mutex<HashMap<PathBuf, Arc<dyn DeckDevice>>>>,
     device_kinds: Arc<Mutex<HashMap<PathBuf, DeviceKind>>>,
     listener_stops: Arc<Mutex<HashMap<PathBuf, Arc<AtomicBool>>>>,
     active_animations: Arc<Mutex<HashMap<String, (String, Arc<AtomicBool>)>>>,
@@ -388,6 +411,7 @@ impl HardwareManager {
     pub fn scan_devices(&self) -> Vec<ConnectedDevice> {
         let mut devices = Vec::new();
         let mut seen_paths: HashSet<String> = HashSet::new();
+        let state = crate::models::WindowState::load();
 
         let mut api_guard = self.hid_api.lock().unwrap();
         if api_guard.is_none() {
@@ -428,9 +452,14 @@ impl HardwareManager {
                         path_str
                     );
 
+                    let skey = serial
+                        .clone()
+                        .unwrap_or_else(|| dev_path.to_string_lossy().to_string());
+                    let name = state.name_for(&skey, display_name);
+
                     devices.push(ConnectedDevice {
                         kind,
-                        name: display_name.to_string(),
+                        name,
                         dev_path,
                         vid: ELGATO_VENDOR_ID,
                         pid,
@@ -439,6 +468,39 @@ impl HardwareManager {
                 }
             }
         }
+
+        // Include paired Network Docks persisted in WindowState with live automatic child model detection
+        let mut kind_map = self.device_kinds.lock().unwrap();
+        for endpoint in &state.paired_network_decks {
+            let clean = endpoint.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            let net_path = PathBuf::from(format!("net://{clean}"));
+            let path_str = net_path.to_string_lossy().to_string();
+            if seen_paths.insert(path_str) {
+                // Auto-detect docked Stream Deck model via CORA 0x1c protocol query (<35ms)
+                let (detected_kind, detected_name, detected_pid, detected_serial) =
+                    detect_network_dock_child(clean);
+                kind_map.insert(net_path.clone(), detected_kind);
+                let serial = detected_serial
+                    .or_else(|| Some(format!("NET_{}", clean.replace('.', "_").replace(':', "_"))));
+                let skey = serial
+                    .clone()
+                    .unwrap_or_else(|| format!("NET_{}", clean.replace('.', "_").replace(':', "_")));
+                let default_name = format!("{detected_name} - Network");
+                let name = state.name_for(&skey, &default_name);
+                devices.push(ConnectedDevice {
+                    kind: detected_kind,
+                    name,
+                    dev_path: net_path,
+                    vid: ELGATO_VENDOR_ID,
+                    pid: detected_pid,
+                    serial,
+                });
+            }
+        }
+        drop(kind_map);
 
         devices.sort_by(|a, b| {
             a.name
@@ -449,10 +511,34 @@ impl HardwareManager {
         devices
     }
 
-    /// Returns a persistent shared `HidDevice` handle for `dev_path`, opening via libusb if needed.
-    fn get_or_open_device(&self, dev_path: &Path) -> Result<Arc<Mutex<HidDevice>>, String> {
+    /// Queries an Elgato Network Dock over TCP port 5343 using the CORA protocol
+    /// report 0x1c query to discover the exact docked Stream Deck model (PID) and serial.
+    pub fn probe_network_dock(endpoint: &str) -> (DeviceKind, String, u16, Option<String>) {
+        detect_network_dock_child(endpoint)
+    }
+
+    /// Returns a persistent shared device handle for `dev_path` (USB HID or Network TCP).
+    fn get_or_open_device(&self, dev_path: &Path) -> Result<Arc<dyn DeckDevice>, String> {
         if self.is_suspended() {
             return Err("Hardware transport is suspended".to_string());
+        }
+        let path_str = dev_path.to_string_lossy();
+        if path_str.starts_with("net://") {
+            {
+                let handles = self.open_handles.lock().unwrap();
+                if let Some(existing) = handles.get(dev_path) {
+                    return Ok(existing.clone());
+                }
+            }
+            let endpoint = path_str.strip_prefix("net://").unwrap();
+            let kind = self.lookup_kind(dev_path);
+            let client = super::network_deck::NetworkDeckClient::connect(endpoint, kind)?;
+            let arc: Arc<dyn DeckDevice> = Arc::new(client);
+            self.open_handles
+                .lock()
+                .unwrap()
+                .insert(dev_path.to_path_buf(), arc.clone());
+            return Ok(arc);
         }
         {
             let handles = self.open_handles.lock().unwrap();
@@ -492,7 +578,7 @@ impl HardwareManager {
             tracing::warn!("Could not set non-blocking mode on {}: {e}", path_str);
         }
 
-        let arc = Arc::new(Mutex::new(dev));
+        let arc: Arc<dyn DeckDevice> = Arc::new(Mutex::new(dev));
         self.open_handles
             .lock()
             .unwrap()
@@ -619,8 +705,8 @@ impl HardwareManager {
     }
 
     /// Writes the Ballista branding frames (centered 2x2 logo + black surround keys +
-    /// touch strip / Neo info bar) directly to an already-open `HidDevice`.
-    pub fn write_branding_direct(dev: &HidDevice, kind: DeviceKind) -> Result<(), String> {
+    /// touch strip / Neo info bar) directly to an already-open `DeckDevice`.
+    pub fn write_branding_direct(dev: &dyn DeckDevice, kind: DeviceKind) -> Result<(), String> {
         if !kind.is_visual() {
             return Ok(());
         }
@@ -646,7 +732,7 @@ impl HardwareManager {
     /// Smoothly fades hardware backlight brightness between `from` and `to` using a cosine
     /// ease-in-out curve (~60Hz). Returns `false` if cancelled by a newer `transition_gen`.
     fn fade_brightness_interruptible(
-        dev_arc: &Arc<Mutex<HidDevice>>,
+        dev_arc: &Arc<dyn DeckDevice>,
         dev_path: &Path,
         kind: DeviceKind,
         from: u8,
@@ -667,9 +753,7 @@ impl HardwareManager {
                     return false;
                 }
             }
-            if let Ok(dev) = dev_arc.lock() {
-                let _ = Self::send_brightness_direct(&dev, kind, to);
-            }
+            let _ = Self::send_brightness_direct(dev_arc.as_ref(), kind, to);
             cur_bright_map
                 .lock()
                 .unwrap()
@@ -692,9 +776,7 @@ impl HardwareManager {
                 .round()
                 .clamp(0.0, 100.0) as u8;
             if last_sent != Some(val) {
-                if let Ok(dev) = dev_arc.lock() {
-                    let _ = Self::send_brightness_direct(&dev, kind, val);
-                }
+                let _ = Self::send_brightness_direct(dev_arc.as_ref(), kind, val);
                 cur_bright_map
                     .lock()
                     .unwrap()
@@ -708,10 +790,9 @@ impl HardwareManager {
         true
     }
 
-    /// Safely stops all listeners/animations, drains open `HidDevice` handles while waiting
-    /// for worker threads to release cloned `Arc` references (so `hid_close` completes before
-    /// `hid_exit`), optionally runs the Ballista branding transition (and Option A fade to 0%)
-    /// in parallel across all connected decks, and tears down `HidApi`.
+    /// Safely stops all listeners/animations, drains open device handles while waiting
+    /// for worker threads to release cloned `Arc` references, optionally runs the Ballista
+    /// branding transition in parallel across all connected decks, and tears down transport.
     fn teardown_transport_with_transition(
         &self,
         show_branding: bool,
@@ -723,13 +804,13 @@ impl HardwareManager {
         self.stop_all_listeners();
         self.stop_all_animations();
 
-        let drained: Vec<(PathBuf, Arc<Mutex<HidDevice>>)> = {
+        let drained: Vec<(PathBuf, Arc<dyn DeckDevice>)> = {
             let mut handles = self.open_handles.lock().unwrap();
             handles.drain().collect()
         };
 
         // Wait briefly for listener/animation/fade threads to exit and drop their cloned
-        // Arc<Mutex<HidDevice>> handles before we run the final power transition and close USB.
+        // device handles before we run the final power transition and close handles.
         let wait_deadline = std::time::Instant::now() + Duration::from_millis(250);
         while drained.iter().any(|(_, arc)| Arc::strong_count(arc) > 1)
             && std::time::Instant::now() < wait_deadline
@@ -765,9 +846,7 @@ impl HardwareManager {
                                     dev_arc, &p, kind, cur_b, 0, 320, 18, &bm, None,
                                 );
                             } else if fade_to_zero_after_hold {
-                                if let Ok(dev) = dev_arc.lock() {
-                                    let _ = Self::send_brightness_direct(&dev, kind, 0);
-                                }
+                                let _ = Self::send_brightness_direct(dev_arc.as_ref(), kind, 0);
                             }
                             return;
                         }
@@ -777,19 +856,17 @@ impl HardwareManager {
                             Self::fade_brightness_interruptible(
                                 dev_arc, &p, kind, cur_b, 0, 240, 14, &bm, None,
                             );
-                        } else if let Ok(dev) = dev_arc.lock() {
-                            let _ = Self::send_brightness_direct(&dev, kind, 0);
+                        } else {
+                            let _ = Self::send_brightness_direct(dev_arc.as_ref(), kind, 0);
                         }
 
                         // 2. Paint Ballista 2x2 logo + touch strip while dark (zero tearing)
-                        if let Ok(dev) = dev_arc.lock() {
-                            if let Err(e) = Self::write_branding_direct(&dev, kind) {
-                                tracing::warn!(
-                                    "Failed to write Ballista branding to {} ({}): {e}",
-                                    kind.name(),
-                                    p.display()
-                                );
-                            }
+                        if let Err(e) = Self::write_branding_direct(dev_arc.as_ref(), kind) {
+                            tracing::warn!(
+                                "Failed to write Ballista branding to {} ({}): {e}",
+                                kind.name(),
+                                p.display()
+                            );
                         }
 
                         if cur_b == 0 {
@@ -921,9 +998,7 @@ impl HardwareManager {
                         return;
                     }
                 } else {
-                    if let Ok(dev) = dev_arc.lock() {
-                        let _ = Self::send_brightness_direct(&dev, kind, 0);
-                    }
+                    let _ = Self::send_brightness_direct(dev_arc.as_ref(), kind, 0);
                     hw.current_brightness
                         .lock()
                         .unwrap()
@@ -1026,9 +1101,7 @@ impl HardwareManager {
                         return;
                     }
                 } else {
-                    if let Ok(dev) = dev_arc.lock() {
-                        let _ = Self::send_brightness_direct(&dev, kind, 0);
-                    }
+                    let _ = Self::send_brightness_direct(dev_arc.as_ref(), kind, 0);
                     hw.current_brightness
                         .lock()
                         .unwrap()
@@ -1040,19 +1113,15 @@ impl HardwareManager {
                 }
 
                 // 2. Paint Ballista 2x2 logo + touch strip while dark
-                let write_ok = if let Ok(dev) = dev_arc.lock() {
-                    match Self::write_branding_direct(&dev, kind) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            tracing::warn!(
-                                "Failed to render Ballista lock branding on {}: {e}",
-                                dev_path.display()
-                            );
-                            false
-                        }
+                let write_ok = match Self::write_branding_direct(dev_arc.as_ref(), kind) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!(
+                            "Failed to render Ballista lock branding on {}: {e}",
+                            dev_path.display()
+                        );
+                        false
                     }
-                } else {
-                    false
                 };
                 if write_ok {
                     hw.branding_painted
@@ -1130,16 +1199,14 @@ impl HardwareManager {
                             return;
                         }
                     };
-                    if let Ok(dev) = dev_arc.lock() {
-                        let _ = Self::send_brightness_direct(&dev, dev_info.kind, 0);
-                        if let Err(e) = Self::write_branding_direct(&dev, dev_info.kind) {
-                            tracing::warn!(
-                                "Boot splash write failed on {} ({}): {e}",
-                                dev_info.name,
-                                dev_info.dev_path.display()
-                            );
-                            return;
-                        }
+                    let _ = Self::send_brightness_direct(dev_arc.as_ref(), dev_info.kind, 0);
+                    if let Err(e) = Self::write_branding_direct(dev_arc.as_ref(), dev_info.kind) {
+                        tracing::warn!(
+                            "Boot splash write failed on {} ({}): {e}",
+                            dev_info.name,
+                            dev_info.dev_path.display()
+                        );
+                        return;
                     }
                     if target_brightness > 0 {
                         if animate_fade_in {
@@ -1154,9 +1221,9 @@ impl HardwareManager {
                                 &hw_ref.current_brightness,
                                 None,
                             );
-                        } else if let Ok(dev) = dev_arc.lock() {
+                        } else {
                             let _ = Self::send_brightness_direct(
-                                &dev,
+                                dev_arc.as_ref(),
                                 dev_info.kind,
                                 target_brightness,
                             );
@@ -1195,7 +1262,7 @@ impl HardwareManager {
         self.fade_in_all_devices_async(targets, Some(75));
     }
 
-    fn send_brightness_direct(dev: &HidDevice, kind: DeviceKind, brightness: u8) -> Result<(), String> {
+    fn send_brightness_direct(dev: &dyn DeckDevice, kind: DeviceKind, brightness: u8) -> Result<(), String> {
         let pct = brightness.min(100);
         match kind {
             DeviceKind::StreamDeckOriginal | DeviceKind::StreamDeckMini => {
@@ -1225,8 +1292,7 @@ impl HardwareManager {
         }
 
         let dev_arc = self.get_or_open_device(dev_path)?;
-        let dev = dev_arc.lock().unwrap();
-        let res = Self::send_brightness_direct(&dev, kind, brightness);
+        let res = Self::send_brightness_direct(dev_arc.as_ref(), kind, brightness);
         if res.is_ok() {
             self.current_brightness
                 .lock()
@@ -1243,27 +1309,26 @@ impl HardwareManager {
             return Ok(());
         }
         let dev_arc = self.get_or_open_device(dev_path)?;
-        let dev = dev_arc.lock().unwrap();
         match kind {
             DeviceKind::StreamDeckOriginal | DeviceKind::StreamDeckMini => {
                 let mut payload = [0u8; 17];
                 payload[0..2].copy_from_slice(&[0x0B, 0x63]);
-                dev.send_feature_report(&payload)
+                dev_arc.send_feature_report(&payload)
                     .map_err(|e| format!("Gen1 reset failed: {e}"))?;
             }
             _ => {
                 let mut payload = [0u8; 32];
                 payload[0..2].copy_from_slice(&[0x03, 0x02]);
-                dev.send_feature_report(&payload)
+                dev_arc.send_feature_report(&payload)
                     .map_err(|e| format!("Gen2 reset failed: {e}"))?;
             }
         }
         Ok(())
     }
 
-    /// Write an encoded key image (BMP for Original/Mini, JPEG for Gen2) directly to an open HidDevice
+    /// Write an encoded key image (BMP for Original/Mini, JPEG for Gen2) directly to an open DeckDevice
     pub fn write_key_image_direct(
-        dev: &HidDevice,
+        dev: &dyn DeckDevice,
         kind: DeviceKind,
         key: usize,
         image_data: &[u8],
@@ -1294,7 +1359,7 @@ impl HardwareManager {
                     packet[16..16 + copy_len]
                         .copy_from_slice(&image_data[bytes_sent..bytes_sent + copy_len]);
 
-                    dev.write(&packet)
+                    dev.write_packet(&packet)
                         .map_err(|e| format!("StreamDeckOriginal write_key_image failed: {e}"))?;
 
                     bytes_remaining -= this_length;
@@ -1326,7 +1391,7 @@ impl HardwareManager {
                     packet[HEADER_LEN..HEADER_LEN + this_length]
                         .copy_from_slice(&image_data[bytes_sent..bytes_sent + this_length]);
 
-                    dev.write(&packet)
+                    dev.write_packet(&packet)
                         .map_err(|e| format!("StreamDeckMini write_key_image failed: {e}"))?;
 
                     bytes_remaining -= this_length;
@@ -1361,7 +1426,7 @@ impl HardwareManager {
                     packet[HEADER_LEN..HEADER_LEN + this_length]
                         .copy_from_slice(&image_data[bytes_sent..bytes_sent + this_length]);
 
-                    dev.write(&packet)
+                    dev.write_packet(&packet)
                         .map_err(|e| format!("Gen2 write_key_image failed: {e}"))?;
 
                     page_number += 1;
@@ -1380,13 +1445,12 @@ impl HardwareManager {
         image_data: &[u8],
     ) -> Result<(), String> {
         let dev_arc = self.get_or_open_device(dev_path)?;
-        let dev = dev_arc.lock().unwrap();
-        Self::write_key_image_direct(&dev, kind, key, image_data)
+        Self::write_key_image_direct(dev_arc.as_ref(), kind, key, image_data)
     }
 
     /// Write a touchscreen strip JPEG to Stream Deck + (800x100) or Stream Deck + XL (1200x100 rotated 90° CCW)
     pub fn write_touchscreen_image_direct(
-        dev: &HidDevice,
+        dev: &dyn DeckDevice,
         kind: DeviceKind,
         x_pos: u16,
         y_pos: u16,
@@ -1435,7 +1499,7 @@ impl HardwareManager {
             packet[HEADER_LEN..HEADER_LEN + this_length]
                 .copy_from_slice(&jpeg_data[bytes_sent..bytes_sent + this_length]);
 
-            dev.write(&packet)
+            dev.write_packet(&packet)
                 .map_err(|e| format!("write_touchscreen_image failed: {e}"))?;
 
             page_number += 1;
@@ -1456,12 +1520,11 @@ impl HardwareManager {
         jpeg_data: &[u8],
     ) -> Result<(), String> {
         let dev_arc = self.get_or_open_device(dev_path)?;
-        let dev = dev_arc.lock().unwrap();
-        Self::write_touchscreen_image_direct(&dev, kind, x_pos, y_pos, width, height, jpeg_data)
+        Self::write_touchscreen_image_direct(dev_arc.as_ref(), kind, x_pos, y_pos, width, height, jpeg_data)
     }
 
     /// Write the 248x58 JPEG Info Bar image to Stream Deck Neo (command 0x02 0x0B)
-    pub fn write_neo_screen_image_direct(dev: &HidDevice, jpeg_data: &[u8]) -> Result<(), String> {
+    pub fn write_neo_screen_image_direct(dev: &dyn DeckDevice, jpeg_data: &[u8]) -> Result<(), String> {
         const REPORT_LEN: usize = 1024;
         const HEADER_LEN: usize = 8;
         const PAYLOAD_LEN: usize = REPORT_LEN - HEADER_LEN;
@@ -1487,7 +1550,7 @@ impl HardwareManager {
             packet[HEADER_LEN..HEADER_LEN + this_length]
                 .copy_from_slice(&jpeg_data[bytes_sent..bytes_sent + this_length]);
 
-            dev.write(&packet)
+            dev.write_packet(&packet)
                 .map_err(|e| format!("write_neo_screen_image failed: {e}"))?;
 
             page_number += 1;
@@ -2113,15 +2176,12 @@ impl HardwareManager {
                                 let mut frame_idx = 0;
                                 while !stop_flag.load(Ordering::SeqCst) {
                                     let (ref frame_bytes, delay_ms) = anim.frames[frame_idx];
-                                    {
-                                        let dev = dev_arc_anim.lock().unwrap();
-                                        let _ = Self::write_key_image_direct(
-                                            &dev,
-                                            kind,
-                                            key,
-                                            frame_bytes,
-                                        );
-                                    }
+                                    let _ = Self::write_key_image_direct(
+                                        dev_arc_anim.as_ref(),
+                                        kind,
+                                        key,
+                                        frame_bytes,
+                                    );
                                     frame_idx = (frame_idx + 1) % anim.frames.len();
                                     sleep_interruptible(&stop_flag, Duration::from_millis(delay_ms as u64));
                                 }
@@ -2193,10 +2253,7 @@ impl HardwareManager {
                         drop(anim_lock);
 
                         // Immediately push initial static frame (t=0.0) so key renders with zero delay
-                        {
-                            let dev = dev_arc.lock().unwrap();
-                            let _ = Self::write_key_image_direct(&dev, kind, key, &encoded_0);
-                        }
+                        let _ = Self::write_key_image_direct(dev_arc.as_ref(), kind, key, &encoded_0);
 
                         // Lightweight marquee ticker (~12 FPS) reusing the pre-rendered icon/bg base buffer
                         let dev_arc_anim = dev_arc.clone();
@@ -2219,8 +2276,7 @@ impl HardwareManager {
                                     true,
                                     elapsed,
                                 );
-                                let dev = dev_arc_anim.lock().unwrap();
-                                let _ = Self::write_key_image_direct(&dev, kind, key, &frame_bytes);
+                                let _ = Self::write_key_image_direct(dev_arc_anim.as_ref(), kind, key, &frame_bytes);
                             }
                         });
                         continue;
@@ -2232,10 +2288,7 @@ impl HardwareManager {
                 }
                 drop(anim_lock);
 
-                let res = {
-                    let dev = dev_arc.lock().unwrap();
-                    Self::write_key_image_direct(&dev, kind, key, &encoded_0)
-                };
+                let res = Self::write_key_image_direct(dev_arc.as_ref(), kind, key, &encoded_0);
                 if let Err(e) = res {
                     tracing::error!(
                         "Failed to write key {} image to {}: {}",
@@ -2282,18 +2335,15 @@ impl HardwareManager {
                             let mut frame_idx = 0;
                             while !stop_flag.load(Ordering::SeqCst) {
                                 let (ref jpeg, delay_ms) = anim.frames[frame_idx];
-                                {
-                                    let dev = dev_arc_anim.lock().unwrap();
-                                    let _ = Self::write_touchscreen_image_direct(
-                                        &dev,
-                                        kind,
-                                        0,
-                                        0,
-                                        tw as u16,
-                                        th as u16,
-                                        jpeg,
-                                    );
-                                }
+                                let _ = Self::write_touchscreen_image_direct(
+                                    dev_arc_anim.as_ref(),
+                                    kind,
+                                    0,
+                                    0,
+                                    tw as u16,
+                                    th as u16,
+                                    jpeg,
+                                );
                                 frame_idx = (frame_idx + 1) % anim.frames.len();
                                 sleep_interruptible(&stop_flag, Duration::from_millis(delay_ms as u64));
                             }
@@ -2311,18 +2361,15 @@ impl HardwareManager {
             drop(anim_lock);
 
             let touch_jpeg = self.render_touchscreen_jpeg(device_key, kind, profile);
-            let res = {
-                let dev = dev_arc.lock().unwrap();
-                Self::write_touchscreen_image_direct(
-                    &dev,
-                    kind,
-                    0,
-                    0,
-                    tw as u16,
-                    th as u16,
-                    &touch_jpeg,
-                )
-            };
+            let res = Self::write_touchscreen_image_direct(
+                dev_arc.as_ref(),
+                kind,
+                0,
+                0,
+                tw as u16,
+                th as u16,
+                &touch_jpeg,
+            );
             if let Err(e) = res {
                 tracing::error!(
                     "Failed to write touchscreen image to {}: {}",
@@ -2338,8 +2385,7 @@ impl HardwareManager {
         }
         if kind.has_info_screen() {
             let bar_jpeg = self.render_neo_info_bar_jpeg(profile);
-            let dev = dev_arc.lock().unwrap();
-            if let Err(e) = Self::write_neo_screen_image_direct(&dev, &bar_jpeg) {
+            if let Err(e) = Self::write_neo_screen_image_direct(dev_arc.as_ref(), &bar_jpeg) {
                 tracing::error!(
                     "Failed to write Neo info screen to {}: {}",
                     dev_path.display(),
@@ -2449,10 +2495,7 @@ impl HardwareManager {
                         anim_lock.insert(key_anim_id.clone(), (marquee_sig, stop_flag.clone()));
                         drop(anim_lock);
 
-                        {
-                            let dev = dev_arc.lock().unwrap();
-                            let _ = Self::write_key_image_direct(&dev, kind, key, &encoded_0);
-                        }
+                        let _ = Self::write_key_image_direct(dev_arc.as_ref(), kind, key, &encoded_0);
                         let dev_arc_anim = dev_arc.clone();
                         let app_owned = app.clone();
                         thread::spawn(move || {
@@ -2473,8 +2516,7 @@ impl HardwareManager {
                                     true,
                                     elapsed,
                                 );
-                                let dev = dev_arc_anim.lock().unwrap();
-                                let _ = Self::write_key_image_direct(&dev, kind, key, &frame_bytes);
+                                let _ = Self::write_key_image_direct(dev_arc_anim.as_ref(), kind, key, &frame_bytes);
                             }
                         });
                         return;
@@ -2485,8 +2527,7 @@ impl HardwareManager {
                 }
                 drop(anim_lock);
 
-                let dev = dev_arc.lock().unwrap();
-                if let Err(e) = Self::write_key_image_direct(&dev, kind, key, &encoded_0) {
+                if let Err(e) = Self::write_key_image_direct(dev_arc.as_ref(), kind, key, &encoded_0) {
                     tracing::warn!(
                         "Failed to update key {} on {}: {}",
                         key,
@@ -2498,9 +2539,8 @@ impl HardwareManager {
         } else if slot.starts_with("dial_") {
             if let Some((tw, th)) = kind.touchscreen_size() {
                 let touch_jpeg = self.render_touchscreen_jpeg(device_key, kind, profile);
-                let dev = dev_arc.lock().unwrap();
                 if let Err(e) = Self::write_touchscreen_image_direct(
-                    &dev,
+                    dev_arc.as_ref(),
                     kind,
                     0,
                     0,
@@ -2568,10 +2608,7 @@ impl HardwareManager {
             );
 
             while !stop_flag.load(Ordering::SeqCst) && !suspended_flag.load(Ordering::SeqCst) {
-                let read_res = {
-                    let dev = dev_arc.lock().unwrap();
-                    dev.read(&mut buf)
-                };
+                let read_res = dev_arc.read_input_report(&mut buf);
 
                 match read_res {
                     Ok(0) => {
@@ -2744,4 +2781,131 @@ impl HardwareManager {
             }
         });
     }
+}
+
+/// Probes an Elgato Network Dock (or Studio) endpoint via the CORA TCP protocol on port 5343.
+/// Sends keepalive ACK + report 0x1c query to extract the exact child device VID, PID, and serial.
+fn detect_network_dock_child(endpoint: &str) -> (DeviceKind, String, u16, Option<String>) {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let target = if endpoint.contains(':') {
+        endpoint.to_string()
+    } else {
+        format!("{endpoint}:5343")
+    };
+
+    let Ok(mut stream) = TcpStream::connect_timeout(
+        &target.parse().unwrap_or_else(|_| "127.0.0.1:5343".parse().unwrap()),
+        Duration::from_millis(250),
+    ) else {
+        return (
+            DeviceKind::StreamDeckXL,
+            "Stream Deck XL".to_string(),
+            0x008F,
+            None,
+        );
+    };
+
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_nodelay(true);
+
+    let mut init_buf = [0u8; 1024];
+    let Ok(n_init) = stream.read(&mut init_buf) else {
+        return (
+            DeviceKind::StreamDeckXL,
+            "Stream Deck XL".to_string(),
+            0x008F,
+            None,
+        );
+    };
+
+    if n_init < 16 || &init_buf[0..4] != b"\x43\x93\x8a\x41" {
+        return (
+            DeviceKind::StreamDeckXL,
+            "Stream Deck XL".to_string(),
+            0x008F,
+            None,
+        );
+    }
+
+    // 1. Send ACK back to the dock
+    let hid_op = init_buf[6];
+    let msg_id = u32::from_le_bytes([init_buf[8], init_buf[9], init_buf[10], init_buf[11]]);
+    let conn_no = if n_init > 21 { init_buf[21] } else { 0 };
+
+    let mut ack_pkt = [0u8; 48];
+    ack_pkt[0..4].copy_from_slice(b"\x43\x93\x8a\x41");
+    ack_pkt[4..6].copy_from_slice(&0x0200u16.to_le_bytes()); // ACK_NAK flag
+    ack_pkt[6] = hid_op;
+    ack_pkt[8..12].copy_from_slice(&msg_id.to_le_bytes());
+    ack_pkt[12..16].copy_from_slice(&32u32.to_le_bytes());
+    ack_pkt[16] = 3;
+    ack_pkt[17] = 26;
+    ack_pkt[18] = conn_no;
+
+    if stream.write_all(&ack_pkt).is_err() {
+        return (
+            DeviceKind::StreamDeckXL,
+            "Stream Deck XL".to_string(),
+            0x008F,
+            None,
+        );
+    }
+
+    // 2. Query child device info report (0x1c)
+    let mut q_pkt = [0u8; 18];
+    q_pkt[0..4].copy_from_slice(b"\x43\x93\x8a\x41");
+    q_pkt[4..6].copy_from_slice(&0x0000u16.to_le_bytes()); // flags: NONE
+    q_pkt[6] = 0x02; // hidOp: GET_REPORT
+    q_pkt[8..12].copy_from_slice(&1u32.to_le_bytes());
+    q_pkt[12..16].copy_from_slice(&2u32.to_le_bytes());
+    q_pkt[16] = 0x03;
+    q_pkt[17] = 0x1c;
+
+    if stream.write_all(&q_pkt).is_err() {
+        return (
+            DeviceKind::StreamDeckXL,
+            "Stream Deck XL".to_string(),
+            0x008F,
+            None,
+        );
+    }
+
+    let mut resp_buf = [0u8; 2048];
+    let Ok(n_resp) = stream.read(&mut resp_buf) else {
+        return (
+            DeviceKind::StreamDeckXL,
+            "Stream Deck XL".to_string(),
+            0x008F,
+            None,
+        );
+    };
+
+    if n_resp >= 48 && &resp_buf[0..4] == b"\x43\x93\x8a\x41" {
+        let payload = &resp_buf[16..n_resp];
+        if payload.len() >= 30 {
+            let pid = u16::from_le_bytes([payload[28], payload[29]]);
+            let serial = if payload.len() >= 125 {
+                let s_slice = &payload[94..125];
+                let s_len = s_slice.iter().position(|&b| b == 0).unwrap_or(s_slice.len());
+                let clean = String::from_utf8_lossy(&s_slice[..s_len]).trim().to_string();
+                if clean.is_empty() { None } else { Some(clean) }
+            } else {
+                None
+            };
+
+            if let Some((kind, name)) = DeviceKind::from_usb_pid(pid) {
+                return (kind, name.to_string(), pid, serial);
+            }
+        }
+    }
+
+    (
+        DeviceKind::StreamDeckXL,
+        "Stream Deck XL".to_string(),
+        0x008F,
+        None,
+    )
 }
