@@ -112,6 +112,7 @@ if [[ "$UNINSTALL" == true ]]; then
     $SUDO_CMD rm -rf "$DATA_DIR/bridge" "$DATA_DIR/icons" "$DATA_DIR/venv"
     $SUDO_CMD rm -f "$APPS_DIR/${APP_ID}.desktop"
     $SUDO_CMD rm -f "$ICONS_DIR/scalable/apps/${APP_ID}.svg"
+    $SUDO_CMD rm -f "$ICONS_DIR/scalable/apps/ballista-tray-symbolic.svg"
     $SUDO_CMD rm -f "$ICONS_DIR/scalable/apps/store-badge-symbolic.svg"
 
     if [[ "$PURGE" == true ]]; then
@@ -258,6 +259,9 @@ $SUDO_CMD cp -r "$SCRIPT_DIR/resources/icons/." "$DATA_DIR/icons/"
 $SUDO_CMD install -Dm644 \
     "$SCRIPT_DIR/resources/icons/hicolor/scalable/apps/${APP_ID}.svg" \
     "$ICONS_DIR/scalable/apps/${APP_ID}.svg"
+$SUDO_CMD install -Dm644 \
+    "$SCRIPT_DIR/resources/icons/hicolor/scalable/apps/ballista-tray-symbolic.svg" \
+    "$ICONS_DIR/scalable/apps/ballista-tray-symbolic.svg"
 $SUDO_CMD install -Dm644 \
     "$SCRIPT_DIR/resources/icons/store-badge-symbolic.svg" \
     "$ICONS_DIR/scalable/apps/store-badge-symbolic.svg"

@@ -4,8 +4,9 @@ use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Icon, Tray};
 use std::sync::Arc;
 
-const BALLISTA_ICON_SVG: &[u8] =
-    include_bytes!("../../resources/icons/hicolor/scalable/apps/io.github.oparada1988.Ballista.svg");
+const BALLISTA_TRAY_ICON_SVG: &[u8] = include_bytes!(
+    "../../resources/icons/hicolor/scalable/apps/ballista-tray-symbolic.svg"
+);
 
 #[derive(Debug, Clone)]
 pub enum TrayCommand {
@@ -15,13 +16,13 @@ pub enum TrayCommand {
     Quit,
 }
 
-/// Renders the embedded Ballista SVG into a 32x32 ARGB32 (big-endian network byte order)
+/// Renders the embedded symbolic Ballista tray SVG into a 32x32 ARGB32 (big-endian network byte order)
 /// pixmap required by the Freedesktop StatusNotifierItem (SNI) specification.
 fn render_tray_icon_pixmap() -> Vec<Icon> {
     let loader = gdk_pixbuf::PixbufLoader::with_mime_type("image/svg+xml")
         .unwrap_or_else(|_| gdk_pixbuf::PixbufLoader::new());
     loader.set_size(32, 32);
-    if loader.write(BALLISTA_ICON_SVG).is_err() || loader.close().is_err() {
+    if loader.write(BALLISTA_TRAY_ICON_SVG).is_err() || loader.close().is_err() {
         return Vec::new();
     }
     let Some(pixbuf) = loader.pixbuf() else {
@@ -73,7 +74,7 @@ impl Tray for BallistaTray {
     }
 
     fn icon_name(&self) -> String {
-        "io.github.oparada1988.Ballista".into()
+        "ballista-tray-symbolic".into()
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
