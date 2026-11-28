@@ -11,6 +11,13 @@ pub enum CloseBehavior {
     Quit,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppTheme {
+    #[default]
+    MidnightDark,
+    System,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct WindowState {
     pub window_width: i32,
@@ -23,6 +30,9 @@ pub struct WindowState {
     pub store_height: i32,
     #[serde(default)]
     pub close_behavior: CloseBehavior,
+    /// Application visual theme (Midnight Dark vs Follow System)
+    #[serde(default)]
+    pub app_theme: AppTheme,
     /// Per-device brightness (keyed by device serial or fallback path), 0..=100
     #[serde(default)]
     pub device_brightness: HashMap<String, u8>,
@@ -55,6 +65,7 @@ impl Default for WindowState {
             store_width: 940,
             store_height: 840,
             close_behavior: CloseBehavior::Ask,
+            app_theme: AppTheme::MidnightDark,
             device_brightness: HashMap::new(),
             device_names: HashMap::new(),
             collapsed_sidebar_plugins: HashSet::new(),
@@ -158,5 +169,21 @@ mod tests {
         let mut restored = restored;
         restored.set_sidebar_plugin_collapsed("com_oparada_MusicAssistant", false);
         assert!(!restored.is_sidebar_plugin_collapsed("com_oparada_MusicAssistant"));
+    }
+
+    #[test]
+    fn app_theme_defaults_to_midnight_and_persists_through_serde() {
+        let mut st = WindowState::default();
+        assert_eq!(st.app_theme, AppTheme::MidnightDark);
+
+        st.app_theme = AppTheme::System;
+        let json = serde_json::to_string(&st).unwrap();
+        let restored: WindowState = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.app_theme, AppTheme::System);
+
+        // Legacy window_state.json without app_theme field defaults to MidnightDark
+        let legacy = r#"{"window_width":1160,"window_height":780,"sidebar_position":820,"work_paned_position":440}"#;
+        let parsed: WindowState = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.app_theme, AppTheme::MidnightDark);
     }
 }

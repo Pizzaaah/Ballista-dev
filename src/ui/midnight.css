@@ -1,0 +1,100 @@
+/* Ballista - Midnight Dark Theme Overrides
+   Deep dark surfaces layered over base style.css.
+   Intentionally leaves @accent_color / @accent_bg_color / @accent_fg_color untouched
+   so Midnight Dark seamlessly follows the user's system accent color. */
+
+@define-color window_bg_color #111114;
+@define-color window_fg_color #e4e4e7;
+@define-color view_bg_color #111114;
+@define-color view_fg_color #e4e4e7;
+@define-color headerbar_bg_color #161619;
+@define-color headerbar_fg_color #e4e4e7;
+@define-color headerbar_backdrop_color #161619;
+@define-color sidebar_bg_color #161619;
+@define-color sidebar_fg_color #e4e4e7;
+@define-color sidebar_backdrop_color #161619;
+@define-color card_bg_color #1d1d24;
+@define-color card_fg_color #e4e4e7;
+@define-color card_shade_color rgba(255, 255, 255, 0.05);
+@define-color dialog_bg_color #141418;
+@define-color dialog_fg_color #e4e4e7;
+@define-color popover_bg_color #1d1d24;
+@define-color popover_fg_color #e4e4e7;
+@define-color destructive_color #f87171;
+@define-color destructive_bg_color #ef4444;
+@define-color destructive_fg_color #ffffff;
+@define-color success_color #4ade80;
+@define-color success_bg_color #22c55e;
+@define-color success_fg_color #ffffff;
+@define-color warning_color #fbbf24;
+@define-color warning_bg_color #f59e0b;
+@define-color warning_fg_color #ffffff;
+
+/* Ballista semantic surface tokens for Midnight Dark */
+@define-color ballista_canvas_bg #111114;
+@define-color ballista_panel_bg #161619;
+@define-color ballista_card_bg #191920;
+@define-color ballista_key_bg #191920;
+@define-color ballista_key_hover #21212c;
+@define-color ballista_elevated_bg #1d1d24;
+@define-color ballista_elevated_hover #262632;
+@define-color ballista_subtle_bg #1a1a23;
+@define-color ballista_pill_bg #191920;
+@define-color ballista_desc_bg #16161b;
+@define-color ballista_dialog_bg #141418;
+@define-color ballista_action_card_bg #181820;
+@define-color ballista_action_ico_bg #21212c;
+@define-color ballista_border rgba(255, 255, 255, 0.08);
+@define-color ballista_border_subtle rgba(255, 255, 255, 0.06);
+@define-color ballista_border_strong rgba(255, 255, 255, 0.10);
+@define-color ballista_fg #e4e4e7;
+@define-color ballista_fg_strong #ffffff;
+@define-color ballista_fg_muted rgba(228, 228, 231, 0.65);
+@define-color ballista_fg_subtle #7c7c90;
+@define-color ballista_dial_center #242430;
+@define-color ballista_dial_edge #15151c;
+@define-color ballista_dial_rim #2d2d3a;
+
+/* Midnight styling for Modals, Preferences & Store */
+window.ballista-modal,
+preferenceswindow.ballista-modal,
+.ballista-midnight-window {
+    background-color: #111114;
+    color: #e4e4e7;
+}
+
+window.ballista-modal headerbar,
+preferenceswindow.ballista-modal headerbar,
+.ballista-midnight-window headerbar {
+    background-color: #161619;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    color: #e4e4e7;
+}
+
+preferenceswindow.ballista-modal .navigation-view,
+preferenceswindow.ballista-modal .view-subpage,
+preferenceswindow.ballista-modal preferencespage,
+preferenceswindow.ballista-modal viewport,
+preferenceswindow.ballista-modal scrolledwindow {
+    background-color: #111114;
+    color: #e4e4e7;
+}
+
+preferenceswindow.ballista-modal .boxed-list,
+window.ballista-modal .boxed-list {
+    background-color: #191920;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+}
+
+preferenceswindow.ballista-modal .boxed-list > row,
+window.ballista-modal .boxed-list > row {
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    background-color: transparent;
+    color: #e4e4e7;
+}
+
+preferenceswindow.ballista-modal .boxed-list > row:last-child,
+window.ballista-modal .boxed-list > row:last-child {
+    border-bottom: none;
+}

@@ -311,6 +311,8 @@ impl MainWindow {
         // Full Graceful Quit Helper (triggered by Tray "Quit Ballista", Ctrl+Q, Close Dialog "Quit",
         // or SIGTERM/SIGINT on logout/service stop)
         let power_monitor_cell: Rc<RefCell<Option<Rc<PowerMonitor>>>> = Rc::new(RefCell::new(None));
+        let usb_hotplug_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let settings_refresh_hook: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
         let is_quitting = Rc::new(Cell::new(false));
         let shutdown_transition_done = Rc::new(Cell::new(false));
         let perform_graceful_exit: Rc<dyn Fn(bool)> = {
@@ -323,6 +325,7 @@ impl MainWindow {
             let hw_q = hardware_manager.clone();
             let tray_q = tray.clone();
             let power_q = power_monitor_cell.clone();
+            let hotplug_stop_q = usb_hotplug_stop.clone();
             let persist_q = persist_profiles.clone();
             let hold_q = hold_guard.clone();
             let app_q = app.clone();
@@ -333,6 +336,7 @@ impl MainWindow {
                 tracing::info!(
                     "Shutting down Ballista cleanly (fade_to_zero={fade_to_zero_after_hold})..."
                 );
+                hotplug_stop_q.store(true, std::sync::atomic::Ordering::SeqCst);
                 let w = win_q.width().max(600);
                 let h = win_q.height().max(400);
                 let s = WindowState {
@@ -2802,6 +2806,7 @@ impl MainWindow {
             let sleep_r = deck_sleeping.clone();
             let locked_r = screen_locked.clone();
             let sync_dd_r = syncing_device_dropdown.clone();
+            let settings_hook_r = settings_refresh_hook.clone();
 
             Rc::new(move |reason: &str, force_reset_transport: bool| -> usize {
                 tracing::info!("Re-enumerating Elgato Stream Deck hardware ({reason})...");
@@ -2820,6 +2825,9 @@ impl MainWindow {
                 }
 
                 let new_devs = hw_r.borrow().scan_devices();
+                let active_paths: std::collections::HashSet<std::path::PathBuf> =
+                    new_devs.iter().map(|d| d.dev_path.clone()).collect();
+                hw_r.borrow().prune_stale_handles(&active_paths);
                 let restored_idx = prev_stable_key
                     .as_deref()
                     .and_then(|prev_key| new_devs.iter().position(|d| d.stable_key() == prev_key))
@@ -2836,6 +2844,11 @@ impl MainWindow {
                 }
                 sync_dd_r.set(false);
                 tray_r.borrow().update_devices(tray_names);
+
+                let settings_cb_opt = settings_hook_r.borrow().clone();
+                if let Some(cb) = settings_cb_opt {
+                    cb();
+                }
 
                 if let Some(active_dev) = new_devs.get(restored_idx) {
                     if let Some(saved_pid) = act_map_r.borrow().get(&active_dev.stable_key()).cloned() {
@@ -3161,6 +3174,25 @@ impl MainWindow {
             *power_monitor_cell.borrow_mut() = Some(monitor);
         }
 
+        // ===================== Automatic USB Stream Deck Hotplug Monitor =====================
+        {
+            let (hotplug_tx, hotplug_rx) = async_channel::bounded::<()>(4);
+            HardwareManager::start_usb_hotplug_monitor(usb_hotplug_stop.clone(), move || {
+                let _ = hotplug_tx.try_send(());
+            });
+
+            let rescan_hp = rescan_and_sync_hardware.clone();
+            let sys_sleep_hp = system_sleeping.clone();
+            glib::spawn_future_local(async move {
+                while hotplug_rx.recv().await.is_ok() {
+                    if sys_sleep_hp.get() {
+                        continue;
+                    }
+                    let _ = rescan_hp("USB hotplug", false);
+                }
+            });
+        }
+
         // ===================== Connect Header Actions =====================
         let win_clone1 = window.clone();
         let hw_settings = hardware_manager.clone();
@@ -3170,6 +3202,7 @@ impl MainWindow {
         let active_prof_id_settings = active_profile_id.clone();
         let sync_settings = sync_all.clone();
         let rescan_settings = rescan_and_sync_hardware.clone();
+        let settings_hook_open = settings_refresh_hook.clone();
 
         header.settings_button.connect_clicked(move |_| {
             let cur_idx = *active_idx_settings.borrow();
@@ -3188,7 +3221,13 @@ impl MainWindow {
                 active_prof_id_settings.clone(),
                 sync_settings.clone(),
                 Some(rescan_cb),
+                Some(settings_hook_open.clone()),
             );
+            let hook_clear = settings_hook_open.clone();
+            settings_win.connect_close_request(move |_| {
+                *hook_clear.borrow_mut() = None;
+                glib::Propagation::Proceed
+            });
             settings_win.present();
         });
 

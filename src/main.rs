@@ -5,7 +5,6 @@ mod plugins;
 mod ui;
 
 use adw::prelude::*;
-use gtk::gdk;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -44,7 +43,7 @@ fn main() -> glib::ExitCode {
         .build();
 
     app.connect_startup(|_| {
-        load_css();
+        ui::theme::init_theme();
     });
 
     let main_win_cell: Rc<RefCell<Option<Rc<ui::MainWindow>>>> = Rc::new(RefCell::new(None));
@@ -97,17 +96,4 @@ fn main() -> glib::ExitCode {
     });
 
     app.run()
-}
-
-fn load_css() {
-    let provider = gtk::CssProvider::new();
-    provider.load_from_data(include_str!("ui/style.css"));
-
-    if let Some(display) = gdk::Display::default() {
-        gtk::style_context_add_provider_for_display(
-            &display,
-            &provider,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
-        );
-    }
 }

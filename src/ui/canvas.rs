@@ -460,13 +460,20 @@ pub fn create_drag_chip_texture(icon_path: Option<&str>, icon_name: Option<&str>
         cr.close_path();
     };
 
-    // Dark Midnight rounded chip background (#1e1e2a)
+    let dark = crate::ui::theme::is_dark();
+    let (acc_r, acc_g, acc_b) = crate::ui::theme::accent_rgba();
+
+    // Theme-aware rounded chip background
     rounded_rect(&cr, 1.0, 1.0, s - 2.0, s - 2.0, RADIUS);
-    cr.set_source_rgba(0.118, 0.118, 0.165, 0.94);
+    if dark {
+        cr.set_source_rgba(0.118, 0.118, 0.165, 0.94);
+    } else {
+        cr.set_source_rgba(0.97, 0.97, 0.985, 0.96);
+    }
     let _ = cr.fill_preserve();
 
-    // Accent border (#9146ff)
-    cr.set_source_rgba(0.569, 0.275, 1.0, 0.92);
+    // System accent border
+    cr.set_source_rgba(acc_r, acc_g, acc_b, 0.92);
     cr.set_line_width(1.5);
     let _ = cr.stroke();
 
@@ -492,13 +499,17 @@ pub fn create_drag_chip_texture(icon_path: Option<&str>, icon_name: Option<&str>
             let dx = ((s - iw) / 2.0).round();
             let dy = ((s - ih) / 2.0).round();
             if is_symbolic {
-                // Tint monochrome symbolic icons crisp white on dark chip
+                // Tint monochrome symbolic icons to contrast cleanly against chip background
                 if let Ok(icon_surf) = cairo::ImageSurface::create(cairo::Format::ARgb32, pb.width(), pb.height()) {
                     if let Ok(icr) = cairo::Context::new(&icon_surf) {
                         icr.set_source_pixbuf(&pb, 0.0, 0.0);
                         let _ = icr.paint();
                         icr.set_operator(cairo::Operator::In);
-                        icr.set_source_rgba(0.92, 0.92, 0.96, 1.0);
+                        if dark {
+                            icr.set_source_rgba(0.92, 0.92, 0.96, 1.0);
+                        } else {
+                            icr.set_source_rgba(0.14, 0.14, 0.18, 0.92);
+                        }
                         let _ = icr.paint();
                     }
                     let _ = cr.set_source_surface(&icon_surf, dx, dy);
@@ -511,7 +522,11 @@ pub fn create_drag_chip_texture(icon_path: Option<&str>, icon_name: Option<&str>
         }
     } else {
         // Clean centered '+' fallback glyph
-        cr.set_source_rgba(0.89, 0.89, 0.94, 0.95);
+        if dark {
+            cr.set_source_rgba(0.89, 0.89, 0.94, 0.95);
+        } else {
+            cr.set_source_rgba(0.18, 0.18, 0.22, 0.90);
+        }
         cr.set_line_width(2.0);
         cr.set_line_cap(cairo::LineCap::Round);
         cr.move_to(s / 2.0 - 6.0, s / 2.0);
@@ -2042,6 +2057,7 @@ impl Canvas {
                 let is_pressed_draw = is_pressed_cell.clone();
                 let d_idx = dial_idx;
 
+                crate::ui::theme::register_redraw_on_theme_change(&da);
                 da.set_draw_func(move |_area, cr, width, height| {
                     let w = width as f64;
                     let h = height as f64;
@@ -2054,33 +2070,61 @@ impl Canvas {
                     let is_pressed = is_pressed_draw.get();
                     let r = if is_pressed { base_r * 0.90 } else { base_r };
 
+                    let (acc_r, acc_g, acc_b) = crate::ui::theme::accent_rgba();
+                    let (br_r, br_g, br_b) = crate::ui::theme::accent_bright_rgba();
+                    let is_midnight = crate::ui::theme::is_midnight();
+                    let is_dark = crate::ui::theme::is_dark();
+
                     // 1. Outer circular glow ring (selection, drop hover, or physical press)
                     if is_drop {
-                        cr.set_source_rgba(0.57, 0.27, 1.0, 0.48); // Bright #9146ff circular drop halo
+                        cr.set_source_rgba(acc_r, acc_g, acc_b, 0.48);
                         cr.set_line_width(7.0);
                         cr.arc(cx, cy, r + 2.0, 0.0, 2.0 * std::f64::consts::PI);
                         let _ = cr.stroke();
                     } else if is_pressed {
-                        cr.set_source_rgba(0.69, 0.45, 1.0, 0.55); // Tactile press glow
+                        cr.set_source_rgba(br_r, br_g, br_b, 0.55);
                         cr.set_line_width(5.5);
                         cr.arc(cx, cy, r + 2.0, 0.0, 2.0 * std::f64::consts::PI);
                         let _ = cr.stroke();
                     } else if is_sel {
-                        cr.set_source_rgba(0.57, 0.27, 1.0, 0.40); // #9146ff glow
+                        cr.set_source_rgba(acc_r, acc_g, acc_b, 0.40);
                         cr.set_line_width(6.0);
                         cr.arc(cx, cy, r + 2.0, 0.0, 2.0 * std::f64::consts::PI);
                         let _ = cr.stroke();
                     }
 
-                    // 2. Knob circular body matching Midnight Dark buttons (#191920)
-                    let (fill_r, fill_g, fill_b) = if is_drop {
-                        (0.184, 0.125, 0.286) // Soft translucent purple tint inside circle
-                    } else if is_pressed {
-                        (0.075, 0.075, 0.105) // Depressed darker center
-                    } else if is_hov && !is_sel {
-                        (0.1294, 0.1294, 0.1725) // #21212c on hover
-                    } else {
+                    // 2. Knob circular body matching active theme (Midnight Dark / System Dark / System Light)
+                    let (base_fill_r, base_fill_g, base_fill_b) = if is_midnight {
                         (0.0980, 0.0980, 0.1255) // #191920 Midnight Dark
+                    } else if is_dark {
+                        (0.180, 0.180, 0.200) // Native Adwaita Dark surface
+                    } else {
+                        (0.955, 0.955, 0.968) // Native Adwaita Light surface
+                    };
+
+                    let (fill_r, fill_g, fill_b) = if is_drop {
+                        let mix_t = 0.24;
+                        (
+                            base_fill_r * (1.0 - mix_t) + acc_r * mix_t,
+                            base_fill_g * (1.0 - mix_t) + acc_g * mix_t,
+                            base_fill_b * (1.0 - mix_t) + acc_b * mix_t,
+                        )
+                    } else if is_pressed {
+                        if is_dark {
+                            (base_fill_r * 0.76, base_fill_g * 0.76, base_fill_b * 0.82)
+                        } else {
+                            (0.84, 0.84, 0.87)
+                        }
+                    } else if is_hov && !is_sel {
+                        if is_midnight {
+                            (0.1294, 0.1294, 0.1725) // #21212c on hover
+                        } else if is_dark {
+                            (0.225, 0.225, 0.250)
+                        } else {
+                            (0.90, 0.90, 0.925)
+                        }
+                    } else {
+                        (base_fill_r, base_fill_g, base_fill_b)
                     };
                     cr.set_source_rgb(fill_r, fill_g, fill_b);
                     cr.arc(cx, cy, r, 0.0, 2.0 * std::f64::consts::PI);
@@ -2088,7 +2132,7 @@ impl Canvas {
 
                     // Inner push-in depth ring when pressed
                     if is_pressed {
-                        cr.set_source_rgba(0.0, 0.0, 0.0, 0.45);
+                        cr.set_source_rgba(0.0, 0.0, 0.0, if is_dark { 0.45 } else { 0.18 });
                         cr.set_line_width(3.0);
                         cr.arc(cx, cy, (r - 2.0).max(4.0), 0.0, 2.0 * std::f64::consts::PI);
                         let _ = cr.stroke();
@@ -2096,16 +2140,19 @@ impl Canvas {
 
                     // 3. Knob circular rim
                     if is_drop || is_pressed {
-                        cr.set_source_rgba(0.69, 0.45, 1.0, 1.0); // #b072ff crisp rim
+                        cr.set_source_rgba(br_r, br_g, br_b, 1.0);
                         cr.set_line_width(2.5);
                     } else if is_sel {
-                        cr.set_source_rgba(0.57, 0.27, 1.0, 0.95); // #9146ff solid rim
+                        cr.set_source_rgba(acc_r, acc_g, acc_b, 0.95);
                         cr.set_line_width(2.0);
                     } else if is_hov {
-                        cr.set_source_rgba(0.57, 0.27, 1.0, 0.45);
+                        cr.set_source_rgba(acc_r, acc_g, acc_b, 0.50);
+                        cr.set_line_width(2.0);
+                    } else if is_dark {
+                        cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
                         cr.set_line_width(2.0);
                     } else {
-                        cr.set_source_rgba(1.0, 1.0, 1.0, 0.08);
+                        cr.set_source_rgba(0.0, 0.0, 0.05, 0.14);
                         cr.set_line_width(2.0);
                     }
                     cr.arc(cx, cy, r, 0.0, 2.0 * std::f64::consts::PI);
@@ -2114,7 +2161,11 @@ impl Canvas {
                     // 4. Clean centered '+' drop glyph inside circular dial on drag-over
                     if is_drop {
                         let arm = (r * 0.34).clamp(6.0, 10.0);
-                        cr.set_source_rgba(0.95, 0.93, 1.0, 0.96);
+                        if is_dark {
+                            cr.set_source_rgba(0.96, 0.96, 1.0, 0.96);
+                        } else {
+                            cr.set_source_rgba(acc_r, acc_g, acc_b, 0.95);
+                        }
                         cr.set_line_width(2.2);
                         cr.set_line_cap(cairo::LineCap::Round);
                         cr.move_to(cx - arm, cy);

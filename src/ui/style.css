@@ -1,74 +1,81 @@
-/* Ballista - WaveController Midnight Dark Theme Integration */
-@define-color window_bg_color #111114;
-@define-color window_fg_color #e4e4e7;
-@define-color view_bg_color #111114;
-@define-color view_fg_color #e4e4e7;
-@define-color headerbar_bg_color #161619;
-@define-color headerbar_fg_color #e4e4e7;
-@define-color headerbar_backdrop_color #161619;
-@define-color card_bg_color #1d1d24;
-@define-color card_fg_color #e4e4e7;
-@define-color card_shade_color rgba(255, 255, 255, 0.05);
-@define-color accent_color #9146ff;
-@define-color accent_bg_color #9146ff;
-@define-color accent_fg_color #ffffff;
-@define-color destructive_color #ef4444;
-@define-color destructive_bg_color #ef4444;
-@define-color destructive_fg_color #ffffff;
-@define-color success_color #22c55e;
-@define-color success_bg_color #22c55e;
-@define-color success_fg_color #ffffff;
-@define-color warning_color #f59e0b;
-@define-color warning_bg_color #f59e0b;
-@define-color warning_fg_color #ffffff;
+/* Ballista - Base Theme & Layout Stylesheet
+   Uses semantic Libadwaita tokens so "Follow System" adapts natively to Light & Dark modes.
+   Midnight Dark overrides only the surface tokens via midnight.css.
+   Accent colors ALWAYS inherit dynamically from the user's system accent (@accent_color / @accent_bg_color / @accent_fg_color). */
+
+@define-color ballista_canvas_bg @window_bg_color;
+@define-color ballista_panel_bg @sidebar_bg_color;
+@define-color ballista_card_bg @card_bg_color;
+@define-color ballista_key_bg @card_bg_color;
+@define-color ballista_key_hover mix(@card_bg_color, @window_fg_color, 0.08);
+@define-color ballista_elevated_bg @card_bg_color;
+@define-color ballista_elevated_hover mix(@card_bg_color, @window_fg_color, 0.08);
+@define-color ballista_subtle_bg alpha(@window_fg_color, 0.05);
+@define-color ballista_pill_bg @card_bg_color;
+@define-color ballista_desc_bg @card_bg_color;
+@define-color ballista_dialog_bg @dialog_bg_color;
+@define-color ballista_action_card_bg @card_bg_color;
+@define-color ballista_action_ico_bg alpha(@window_fg_color, 0.06);
+@define-color ballista_border alpha(@window_fg_color, 0.10);
+@define-color ballista_border_subtle alpha(@window_fg_color, 0.07);
+@define-color ballista_border_strong alpha(@window_fg_color, 0.14);
+@define-color ballista_fg @window_fg_color;
+@define-color ballista_fg_strong @window_fg_color;
+@define-color ballista_fg_muted alpha(@window_fg_color, 0.68);
+@define-color ballista_fg_subtle alpha(@window_fg_color, 0.54);
+@define-color ballista_dial_center mix(@card_bg_color, @window_fg_color, 0.06);
+@define-color ballista_dial_edge @card_bg_color;
+@define-color ballista_dial_rim alpha(@window_fg_color, 0.14);
+@define-color ballista_accent_bright mix(@accent_bg_color, white, 0.22);
+@define-color ballista_dial_badge_fg mix(@window_fg_color, #14b8a6, 0.65);
 
 window.ballista-main {
-    background-color: #111114;
-    color: #e4e4e7;
+    background-color: @ballista_canvas_bg;
+    color: @ballista_fg;
 }
 
-/* Header & Titlebar (matching WaveController header) */
+/* Header & Titlebar */
 headerbar.ballista-headerbar {
-    background-color: #161619;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    background-color: @headerbar_bg_color;
+    border-bottom: 1px solid @ballista_border_subtle;
     min-height: 48px;
     padding: 0 8px;
-    color: #e4e4e7;
+    color: @headerbar_fg_color;
 }
 
 .device-dropdown {
     font-weight: 700;
     font-size: 13px;
     min-width: 195px;
-    background-color: #1d1d24;
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background-color: @ballista_elevated_bg;
+    border: 1px solid @ballista_border_strong;
     border-radius: 8px;
-    color: #e4e4e7;
+    color: @ballista_fg;
 }
 
 .device-dropdown:hover {
-    background-color: rgba(145, 70, 255, 0.15);
-    border-color: #9146ff;
+    background-color: alpha(@accent_bg_color, 0.15);
+    border-color: @accent_bg_color;
 }
 
 .profile-dropdown {
     font-weight: 500;
     font-size: 13px;
     min-width: 175px;
-    background-color: #1d1d24;
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background-color: @ballista_elevated_bg;
+    border: 1px solid @ballista_border_strong;
     border-radius: 8px;
-    color: #e4e4e7;
+    color: @ballista_fg;
 }
 
 .profile-dropdown:hover {
-    background-color: rgba(145, 70, 255, 0.15);
-    border-color: #9146ff;
+    background-color: alpha(@accent_bg_color, 0.15);
+    border-color: @accent_bg_color;
 }
 
 /* Key Grid Canvas */
 .deck-canvas {
-    background-color: #111114;
+    background-color: @ballista_canvas_bg;
     padding: 24px;
 }
 
@@ -91,7 +98,7 @@ headerbar.ballista-headerbar {
 
 .deck-touchscreen-capsule:drop(active),
 .deck-touchscreen-capsule:drop(active):focus {
-    border-color: rgba(255, 255, 255, 0.08);
+    border-color: @ballista_border;
 }
 
 .deck-key:drop(active),
@@ -102,8 +109,8 @@ headerbar.ballista-headerbar {
 
 /* Flatter, cleaner buttons matching modern card aesthetic with GPU-accelerated press animation */
 .deck-key {
-    background-color: #191920;
-    border: 2px solid rgba(255, 255, 255, 0.08);
+    background-color: @ballista_key_bg;
+    border: 2px solid @ballista_border;
     border-radius: 13px;
     padding: 0;
     box-shadow: none;
@@ -119,8 +126,8 @@ headerbar.ballista-headerbar {
 }
 
 .deck-key:hover {
-    background-color: #21212c;
-    border-color: rgba(145, 70, 255, 0.45);
+    background-color: @ballista_key_hover;
+    border-color: alpha(@accent_bg_color, 0.50);
 }
 
 .deck-key:active {
@@ -129,13 +136,13 @@ headerbar.ballista-headerbar {
 }
 
 .deck-key.selected {
-    border: 2px solid #9146ff;
-    box-shadow: 0 0 12px rgba(145, 70, 255, 0.45);
+    border: 2px solid @accent_bg_color;
+    box-shadow: 0 0 12px alpha(@accent_bg_color, 0.45);
 }
 
 .deck-key.pressed {
-    border-color: #b072ff;
-    box-shadow: 0 0 16px rgba(145, 70, 255, 0.65);
+    border-color: @ballista_accent_bright;
+    box-shadow: 0 0 16px alpha(@accent_bg_color, 0.65);
     transform: scale(0.90);
     filter: brightness(0.88);
     transition: transform 65ms cubic-bezier(0.2, 0, 0, 1),
@@ -159,30 +166,30 @@ headerbar.ballista-headerbar {
 .deck-key.drop-hover,
 .deck-key.drop-hover:drop(active),
 .deck-key.drop-hover:drop(active):focus {
-    border-color: #b072ff;
-    box-shadow: 0 0 16px rgba(145, 70, 255, 0.65);
+    border-color: @ballista_accent_bright;
+    box-shadow: 0 0 16px alpha(@accent_bg_color, 0.65);
 }
 
 .deck-key-drop-veil {
-    background-color: rgba(145, 70, 255, 0.26);
+    background-color: alpha(@accent_bg_color, 0.26);
     border-radius: 11px;
-    box-shadow: inset 0 0 0 1px rgba(216, 180, 254, 0.55);
+    box-shadow: inset 0 0 0 1px alpha(@ballista_accent_bright, 0.65);
 }
 
 .deck-touch-drop-veil {
-    background-color: rgba(145, 70, 255, 0.26);
-    box-shadow: inset 0 0 0 1.5px rgba(176, 114, 255, 0.75);
+    background-color: alpha(@accent_bg_color, 0.26);
+    box-shadow: inset 0 0 0 1.5px alpha(@ballista_accent_bright, 0.75);
 }
 
 .deck-drop-plus {
-    color: #f3e8ff;
+    color: @accent_fg_color;
     -gtk-icon-shadow: 0 1px 4px rgba(0, 0, 0, 0.65);
 }
 
 .deck-key.drag-source {
     opacity: 0.42;
     border-style: dashed;
-    border-color: rgba(145, 70, 255, 0.68);
+    border-color: alpha(@accent_bg_color, 0.68);
 }
 
 .deck-touch-slot.drag-source {
@@ -198,8 +205,8 @@ headerbar.ballista-headerbar {
 
 /* Stream Deck + Touchscreen Capsule */
 .deck-touchscreen-capsule {
-    background-color: #191920;
-    border: 2px solid rgba(255, 255, 255, 0.08);
+    background-color: @ballista_key_bg;
+    border: 2px solid @ballista_border;
     border-radius: 13px;
     padding: 0;
     box-shadow: none;
@@ -213,8 +220,8 @@ headerbar.ballista-headerbar {
 }
 
 .deck-touchscreen-capsule.selected {
-    border: 2px solid #9146ff;
-    box-shadow: 0 0 14px rgba(145, 70, 255, 0.5);
+    border: 2px solid @accent_bg_color;
+    box-shadow: 0 0 14px alpha(@accent_bg_color, 0.50);
     transition: none;
     transform: none;
 }
@@ -224,7 +231,7 @@ headerbar.ballista-headerbar {
     border: none;
     border-radius: 0;
     padding: 0;
-    color: #e4e4e7;
+    color: @ballista_fg;
     font-size: 11px;
     font-weight: 600;
     box-shadow: none;
@@ -232,39 +239,39 @@ headerbar.ballista-headerbar {
 
 /* Stream Deck + Rotary Dial Knobs */
 .deck-dial-knob {
-    background: radial-gradient(circle, #242430 0%, #15151c 100%);
-    border: 2px solid #2d2d3a;
+    background: radial-gradient(circle, @ballista_dial_center 0%, @ballista_dial_edge 100%);
+    border: 2px solid @ballista_dial_rim;
     border-radius: 50%;
     min-width: 62px;
     min-height: 62px;
     padding: 0;
-    box-shadow: 0 4px 10px rgba(0, 0, 0, 0.55), inset 0 1px 2px rgba(255, 255, 255, 0.1);
+    box-shadow: 0 4px 10px rgba(0, 0, 0, 0.25), inset 0 1px 2px rgba(255, 255, 255, 0.1);
     transition: all 140ms ease;
 }
 
 .deck-dial-knob:hover {
-    border-color: rgba(145, 70, 255, 0.6);
-    box-shadow: 0 0 12px rgba(145, 70, 255, 0.35);
+    border-color: alpha(@accent_bg_color, 0.60);
+    box-shadow: 0 0 12px alpha(@accent_bg_color, 0.35);
 }
 
 .deck-dial-knob.selected {
-    border-color: #9146ff;
-    box-shadow: 0 0 16px rgba(145, 70, 255, 0.65);
+    border-color: @accent_bg_color;
+    box-shadow: 0 0 16px alpha(@accent_bg_color, 0.65);
 }
 
 .deck-dial-notch {
     min-width: 3px;
     min-height: 10px;
     border-radius: 2px;
-    background-color: #9146ff;
+    background-color: @accent_bg_color;
     margin-top: 6px;
-    box-shadow: 0 0 4px rgba(145, 70, 255, 0.6);
+    box-shadow: 0 0 4px alpha(@accent_bg_color, 0.60);
 }
 
 /* Elgato-Style Growing Page Navigation Pill */
 .page-pill {
-    background-color: #191920;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: @ballista_pill_bg;
+    border: 1px solid @ballista_border;
     border-radius: 22px;
     padding: 3px 8px;
     transition: all 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -272,16 +279,16 @@ headerbar.ballista-headerbar {
 
 /* Folder Breadcrumb Navigation Bar */
 .folder-breadcrumb-pill {
-    background-color: #191924;
-    border: 1px solid rgba(145, 70, 255, 0.40);
+    background-color: @ballista_pill_bg;
+    border: 1px solid alpha(@accent_bg_color, 0.42);
     border-radius: 20px;
     padding: 3px 12px 3px 6px;
-    box-shadow: 0 2px 10px rgba(145, 70, 255, 0.22);
+    box-shadow: 0 2px 10px alpha(@accent_bg_color, 0.20);
 }
 
 .folder-back-btn {
-    background-color: rgba(145, 70, 255, 0.22);
-    color: #e9d5ff;
+    background-color: alpha(@accent_bg_color, 0.20);
+    color: @accent_color;
     border-radius: 14px;
     padding: 2px 10px;
     font-size: 12px;
@@ -289,50 +296,50 @@ headerbar.ballista-headerbar {
 }
 
 .folder-back-btn:hover {
-    background-color: #9146ff;
-    color: #ffffff;
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
 }
 
 .folder-breadcrumb-icon {
-    color: #a866ff;
+    color: @accent_color;
 }
 
 .folder-breadcrumb-label {
     font-size: 12px;
     font-weight: 600;
-    color: #e4e4e7;
+    color: @ballista_fg;
 }
 
 /* Visual Application Picker & Multi-Action Step Editor */
 .app-picker-root {
-    background-color: #141418;
-    color: #e4e4e7;
+    background-color: @ballista_dialog_bg;
+    color: @ballista_fg;
     padding: 18px 20px;
 }
 
 .app-picker-row {
-    background-color: #1b1b24;
-    border: 1px solid rgba(255, 255, 255, 0.06);
+    background-color: @ballista_card_bg;
+    border: 1px solid @ballista_border_subtle;
     border-radius: 10px;
     padding: 8px 12px;
     margin: 3px 0;
 }
 
 .app-picker-row:hover {
-    background-color: rgba(145, 70, 255, 0.18);
-    border-color: rgba(145, 70, 255, 0.55);
+    background-color: alpha(@accent_bg_color, 0.16);
+    border-color: alpha(@accent_bg_color, 0.55);
 }
 
 .multi-step-card {
-    background-color: #1a1a22;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: @ballista_card_bg;
+    border: 1px solid @ballista_border;
     border-radius: 10px;
     padding: 6px 10px;
 }
 
 .multi-step-badge {
-    background-color: rgba(145, 70, 255, 0.25);
-    color: #d8b4fe;
+    background-color: alpha(@accent_bg_color, 0.22);
+    color: @accent_color;
     border-radius: 8px;
     padding: 1px 7px;
     font-size: 11px;
@@ -342,7 +349,7 @@ headerbar.ballista-headerbar {
 .page-caption {
     font-size: 11px;
     font-weight: 600;
-    color: #7b7b90;
+    color: @ballista_fg_subtle;
     margin-right: 2px;
 }
 
@@ -357,7 +364,7 @@ headerbar.ballista-headerbar {
     padding: 0;
     font-size: 12px;
     font-weight: 600;
-    color: #9b9bb2;
+    color: @ballista_fg_muted;
     background: transparent;
     border: none;
     box-shadow: none;
@@ -365,14 +372,14 @@ headerbar.ballista-headerbar {
 }
 
 .page-chip:hover {
-    background-color: rgba(255, 255, 255, 0.08);
-    color: #ffffff;
+    background-color: alpha(@window_fg_color, 0.08);
+    color: @ballista_fg_strong;
 }
 
 .page-chip.active {
-    background-color: #9146ff;
-    color: #ffffff;
-    box-shadow: 0 2px 8px rgba(145, 70, 255, 0.5);
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
+    box-shadow: 0 2px 8px alpha(@accent_bg_color, 0.45);
 }
 
 .page-add-chip, .page-remove-chip {
@@ -380,18 +387,18 @@ headerbar.ballista-headerbar {
     min-height: 26px;
     border-radius: 13px;
     padding: 0;
-    color: #8e8ea6;
+    color: @ballista_fg_muted;
 }
 
 .page-add-chip:hover, .page-remove-chip:hover {
-    color: #ffffff;
-    background-color: rgba(255, 255, 255, 0.08);
+    color: @ballista_fg_strong;
+    background-color: alpha(@window_fg_color, 0.08);
 }
 
 /* Property Inspector */
 .property-inspector {
-    background-color: #161619;
-    border-top: 1px solid rgba(255, 255, 255, 0.06);
+    background-color: @ballista_panel_bg;
+    border-top: 1px solid @ballista_border_subtle;
     padding: 16px 24px;
     min-height: 220px;
 }
@@ -399,42 +406,42 @@ headerbar.ballista-headerbar {
 .inspector-header {
     font-size: 14px;
     font-weight: 700;
-    color: #ffffff;
+    color: @ballista_fg_strong;
 }
 
 .inspector-tab-pill {
     border-radius: 14px;
     padding: 3px;
-    background-color: #111114;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: @ballista_canvas_bg;
+    border: 1px solid @ballista_border;
 }
 
 .inspector-tab-pill button.suggested-action {
-    background-color: #9146ff;
-    color: #ffffff;
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
     border-radius: 10px;
     font-weight: 600;
 }
 
 .inspector-key-tile {
-    background-color: #191920;
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background-color: @ballista_key_bg;
+    border: 1px solid @ballista_border_strong;
     border-radius: 12px;
     min-width: 80px;
     min-height: 80px;
 }
 
 .inspector-dial-tile {
-    background-color: #191920;
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background-color: @ballista_key_bg;
+    border: 1px solid @ballista_border_strong;
     border-radius: 10px;
     min-width: 160px;
     min-height: 80px;
 }
 
 .inspector-touch-tile {
-    background-color: #191920;
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background-color: @ballista_key_bg;
+    border: 1px solid @ballista_border_strong;
     border-radius: 8px;
     min-width: 160px;
     min-height: 24px;
@@ -442,24 +449,24 @@ headerbar.ballista-headerbar {
 
 /* Vertical & Horizontal Resizable Splitters */
 paned > separator {
-    background-color: rgba(255, 255, 255, 0.08);
+    background-color: @ballista_border;
     min-width: 4px;
     min-height: 4px;
     transition: background-color 150ms ease;
 }
 
 paned > separator:hover {
-    background-color: #9146ff;
+    background-color: @accent_bg_color;
 }
 
 .action-sidebar {
-    background-color: #161619;
+    background-color: @ballista_panel_bg;
     min-width: 220px;
 }
 
 .sidebar-category-btn {
-    background-color: #1a1a23;
-    border: 1px solid rgba(255, 255, 255, 0.06);
+    background-color: @ballista_subtle_bg;
+    border: 1px solid @ballista_border_subtle;
     border-radius: 8px;
     padding: 0;
     margin: 4px 8px 2px 8px;
@@ -468,8 +475,8 @@ paned > separator:hover {
 }
 
 .sidebar-category-btn:hover {
-    background-color: #232330;
-    border-color: rgba(145, 70, 255, 0.4);
+    background-color: @ballista_elevated_hover;
+    border-color: alpha(@accent_bg_color, 0.45);
 }
 
 .sidebar-category-title {
@@ -477,18 +484,18 @@ paned > separator:hover {
     font-size: 12px;
     text-transform: uppercase;
     letter-spacing: 0.5px;
-    color: #d8b4fe;
+    color: @accent_color;
 }
 
 .sidebar-category-arrow {
-    color: #9146ff;
+    color: @accent_bg_color;
 }
 
 .sidebar-category-badge {
     font-size: 10px;
     font-weight: 700;
-    color: rgba(228, 228, 231, 0.65);
-    background-color: rgba(255, 255, 255, 0.08);
+    color: @ballista_fg_muted;
+    background-color: alpha(@window_fg_color, 0.08);
     border-radius: 10px;
     padding: 1px 6px;
     min-width: 14px;
@@ -498,13 +505,13 @@ paned > separator:hover {
     padding: 8px 12px;
     border-radius: 8px;
     margin: 2px 6px;
-    color: rgba(228, 228, 231, 0.85);
+    color: alpha(@ballista_fg, 0.88);
     transition: all 120ms ease;
 }
 
 .action-row:hover {
-    background-color: rgba(145, 70, 255, 0.16);
-    color: #ffffff;
+    background-color: alpha(@accent_bg_color, 0.16);
+    color: @ballista_fg_strong;
 }
 
 /* Native Action Surface Exclusivity Badges (KEY / DIAL / KEY · DIAL) */
@@ -517,80 +524,41 @@ paned > separator:hover {
 }
 
 .cap-badge-key {
-    background-color: rgba(255, 255, 255, 0.08);
-    color: rgba(228, 228, 231, 0.72);
-    border: 1px solid rgba(255, 255, 255, 0.10);
+    background-color: alpha(@window_fg_color, 0.08);
+    color: @ballista_fg_muted;
+    border: 1px solid @ballista_border_strong;
 }
 
 .cap-badge-dial {
     background-color: rgba(20, 184, 166, 0.18);
-    color: #5eead4;
+    color: @ballista_dial_badge_fg;
     border: 1px solid rgba(45, 212, 191, 0.42);
 }
 
 .cap-badge-both {
-    background-color: rgba(145, 70, 255, 0.18);
-    color: #d8b4fe;
-    border: 1px solid rgba(168, 85, 247, 0.38);
-}
-
-/* ===================== Midnight Theme for Modals, Settings & Store ===================== */
-window.ballista-modal,
-preferenceswindow.ballista-modal,
-.ballista-midnight-window {
-    background-color: #111114;
-    color: #e4e4e7;
-}
-
-window.ballista-modal headerbar,
-preferenceswindow.ballista-modal headerbar,
-.ballista-midnight-window headerbar {
-    background-color: #161619;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-    color: #e4e4e7;
-}
-
-preferenceswindow.ballista-modal .navigation-view,
-preferenceswindow.ballista-modal .view-subpage,
-preferenceswindow.ballista-modal preferencespage,
-preferenceswindow.ballista-modal viewport,
-preferenceswindow.ballista-modal scrolledwindow {
-    background-color: #111114;
-    color: #e4e4e7;
-}
-
-preferenceswindow.ballista-modal .boxed-list,
-window.ballista-modal .boxed-list,
-.store-card {
-    background-color: #191920;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 12px;
-}
-
-preferenceswindow.ballista-modal .boxed-list > row,
-window.ballista-modal .boxed-list > row {
-    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-    background-color: transparent;
-    color: #e4e4e7;
-}
-
-preferenceswindow.ballista-modal .boxed-list > row:last-child,
-window.ballista-modal .boxed-list > row:last-child {
-    border-bottom: none;
+    background-color: alpha(@accent_bg_color, 0.18);
+    color: @accent_color;
+    border: 1px solid alpha(@accent_bg_color, 0.40);
 }
 
 /* Store Specific Components */
+.store-card {
+    background-color: @ballista_card_bg;
+    border: 1px solid @ballista_border;
+    border-radius: 12px;
+}
+
 .store-search-entry {
-    background-color: #1a1a22;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: @ballista_card_bg;
+    border: 1px solid @ballista_border;
     border-radius: 10px;
-    color: #e4e4e7;
+    color: @ballista_fg;
 }
 
 .store-section-title {
     font-size: 13px;
     font-weight: 700;
-    color: #d8b4fe;
+    color: @accent_color;
     text-transform: uppercase;
     letter-spacing: 0.5px;
     margin-top: 6px;
@@ -599,14 +567,14 @@ window.ballista-modal .boxed-list > row:last-child {
 
 .store-section-subtitle {
     font-size: 12px;
-    color: rgba(228, 228, 231, 0.6);
+    color: @ballista_fg_muted;
     margin-bottom: 6px;
 }
 
 /* Hero Carousel & Spotlight Cards */
 .store-spotlight-card {
-    background-color: #191920;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: @ballista_card_bg;
+    border: 1px solid @ballista_border;
     border-radius: 0px;
     padding: 0;
     min-width: 260px;
@@ -615,14 +583,14 @@ window.ballista-modal .boxed-list > row:last-child {
 }
 
 .store-spotlight-card:hover {
-    background-color: #22222e;
-    border-color: rgba(145, 70, 255, 0.45);
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+    background-color: @ballista_elevated_hover;
+    border-color: alpha(@accent_bg_color, 0.50);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
 }
 
 .store-spotlight-thumbnail {
     border-radius: 0px;
-    background-color: #141418;
+    background-color: @ballista_dialog_bg;
     min-width: 260px;
     min-height: 94px;
 }
@@ -642,11 +610,11 @@ window.ballista-modal .boxed-list > row:last-child {
 
 /* 3x2 Category Grid Tiles */
 .store-category-tile {
-    background-color: #1d1d24;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: @ballista_elevated_bg;
+    border: 1px solid @ballista_border;
     border-radius: 10px;
     padding: 12px 14px;
-    color: #e4e4e7;
+    color: @ballista_fg;
     font-weight: 600;
     font-size: 13px;
     transition: all 120ms ease;
@@ -654,45 +622,45 @@ window.ballista-modal .boxed-list > row:last-child {
 }
 
 .store-category-tile:hover {
-    background-color: #242430;
-    border-color: rgba(145, 70, 255, 0.5);
-    color: #ffffff;
+    background-color: @ballista_elevated_hover;
+    border-color: alpha(@accent_bg_color, 0.50);
+    color: @ballista_fg_strong;
 }
 
 .store-category-tile.active {
-    background-color: rgba(145, 70, 255, 0.22);
-    border-color: #9146ff;
-    color: #ffffff;
-    box-shadow: 0 0 12px rgba(145, 70, 255, 0.28);
+    background-color: alpha(@accent_bg_color, 0.20);
+    border-color: @accent_bg_color;
+    color: @ballista_fg_strong;
+    box-shadow: 0 0 12px alpha(@accent_bg_color, 0.25);
 }
 
 /* Category Filter Chips */
 .store-category-chip {
-    background-color: #1d1d24;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: @ballista_elevated_bg;
+    border: 1px solid @ballista_border;
     border-radius: 20px;
     padding: 5px 14px;
     font-size: 12px;
     font-weight: 600;
-    color: #b3b3cb;
+    color: @ballista_fg_muted;
     transition: all 120ms ease;
 }
 
 .store-category-chip:hover {
-    background-color: rgba(145, 70, 255, 0.2);
-    border-color: #9146ff;
-    color: #ffffff;
+    background-color: alpha(@accent_bg_color, 0.18);
+    border-color: @accent_bg_color;
+    color: @ballista_fg_strong;
 }
 
 .store-category-chip.active {
-    background-color: #9146ff;
-    border-color: #9146ff;
-    color: #ffffff;
+    background-color: @accent_bg_color;
+    border-color: @accent_bg_color;
+    color: @accent_fg_color;
 }
 
 .store-updates-btn {
-    background-color: #9146ff;
-    color: #ffffff;
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
     font-weight: 700;
     border-radius: 8px;
     padding: 4px 14px;
@@ -701,7 +669,7 @@ window.ballista-modal .boxed-list > row:last-child {
 }
 
 .store-updates-btn:hover {
-    background-color: #a866ff;
+    background-color: @ballista_accent_bright;
 }
 
 .store-updates-amber-btn {
@@ -736,8 +704,8 @@ window.ballista-modal .boxed-list > row:last-child {
 }
 
 .btn-downloading {
-    background-color: #7c3aed;
-    color: #ffffff;
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
     font-weight: 700;
     border-radius: 8px;
     padding: 4px 14px;
@@ -746,12 +714,12 @@ window.ballista-modal .boxed-list > row:last-child {
 }
 
 .store-pbar progress {
-    background-color: #7c3aed;
+    background-color: @accent_bg_color;
     border-radius: 4px;
 }
 
 .store-pbar trough {
-    background-color: rgba(255, 255, 255, 0.12);
+    background-color: alpha(@window_fg_color, 0.12);
     border-radius: 4px;
     min-height: 4px;
 }
@@ -759,7 +727,7 @@ window.ballista-modal .boxed-list > row:last-child {
 .btn-installed {
     background-color: rgba(217, 119, 6, 0.16);
     border: 1px solid rgba(217, 119, 6, 0.45);
-    color: #fbbf24;
+    color: @warning_color;
     font-weight: 600;
     border-radius: 8px;
     padding: 4px 14px;
@@ -787,19 +755,19 @@ window.ballista-modal .boxed-list > row:last-child {
 
 /* Plugin Detail Subpage (Redesigned Two-Column Hero & 16:9 Gallery) */
 .store-detail-header-card {
-    background-color: #191920;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: @ballista_card_bg;
+    border: 1px solid @ballista_border;
     border-radius: 14px;
     padding: 18px 22px;
 }
 
 .store-detail-icon-frame {
-    background-color: #1b1b24;
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    background-color: @ballista_elevated_bg;
+    border: 1px solid @ballista_border_strong;
     border-radius: 20px;
     min-width: 148px;
     min-height: 148px;
-    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.42);
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.24);
 }
 
 .store-runtime-badge {
@@ -810,43 +778,43 @@ window.ballista-modal .boxed-list > row:last-child {
 }
 
 .store-runtime-ballista {
-    background: linear-gradient(135deg, rgba(145, 70, 255, 0.28) 0%, rgba(124, 58, 237, 0.16) 100%);
-    border: 1px solid rgba(168, 85, 247, 0.65);
-    color: #e9d5ff;
-    box-shadow: 0 0 12px rgba(145, 70, 255, 0.18);
+    background: linear-gradient(135deg, alpha(@accent_bg_color, 0.26) 0%, alpha(@accent_bg_color, 0.14) 100%);
+    border: 1px solid alpha(@accent_bg_color, 0.60);
+    color: @accent_color;
+    box-shadow: 0 0 12px alpha(@accent_bg_color, 0.18);
 }
 
 .store-runtime-sc {
-    background: linear-gradient(135deg, rgba(217, 119, 6, 0.24) 0%, rgba(245, 158, 11, 0.12) 100%);
-    border: 1px solid rgba(245, 158, 11, 0.58);
-    color: #fcd34d;
+    background: linear-gradient(135deg, rgba(217, 119, 6, 0.22) 0%, rgba(245, 158, 11, 0.10) 100%);
+    border: 1px solid rgba(245, 158, 11, 0.55);
+    color: @warning_color;
     box-shadow: 0 0 10px rgba(217, 119, 6, 0.14);
 }
 
 .store-runtime-sub {
     font-size: 10.5px;
-    color: #7c7c90;
+    color: @ballista_fg_subtle;
     font-weight: 500;
 }
 
 .store-meta-divider {
-    background-color: rgba(255, 255, 255, 0.06);
+    background-color: @ballista_border_subtle;
     min-height: 1px;
     margin: 4px 0;
 }
 
 .store-meta-row {
     font-size: 12px;
-    color: #d4d4d8;
+    color: @ballista_fg;
     font-weight: 600;
 }
 
 .store-meta-icon {
-    color: #7c7c92;
+    color: @ballista_fg_subtle;
 }
 
 .store-meta-update-arrow {
-    color: #fbbf24;
+    color: @warning_color;
     font-weight: 700;
     font-size: 11px;
 }
@@ -856,55 +824,55 @@ window.ballista-modal .boxed-list > row:last-child {
     border: none;
     box-shadow: none;
     padding: 2px 0;
-    color: #c084fc;
+    color: @accent_color;
     font-size: 12px;
     font-weight: 600;
 }
 
 .store-source-link:hover {
-    color: #e9d5ff;
+    color: @ballista_accent_bright;
     background: transparent;
 }
 
 .store-detail-title {
     font-size: 28px;
     font-weight: 800;
-    color: #ffffff;
+    color: @ballista_fg_strong;
 }
 
 .store-detail-tagline {
     font-size: 13px;
-    color: #a1a1b2;
+    color: @ballista_fg_muted;
 }
 
 .store-device-note {
     font-size: 11.5px;
-    color: #7c7c90;
+    color: @ballista_fg_subtle;
 }
 
 .store-detail-desc-card {
-    background-color: #16161b;
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    background-color: @ballista_desc_bg;
+    border: 1px solid @ballista_border_subtle;
     border-radius: 12px;
     padding: 15px 18px;
-    color: #d4d4dc;
+    color: @ballista_fg;
     font-size: 13px;
 }
 
 .store-desc-tag {
     font-size: 11px;
     font-weight: 600;
-    color: #a9a9bc;
-    background-color: rgba(255, 255, 255, 0.045);
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    color: @ballista_fg_muted;
+    background-color: alpha(@window_fg_color, 0.05);
+    border: 1px solid @ballista_border_subtle;
     border-radius: 6px;
     padding: 2px 8px;
 }
 
 .btn-gear-detail {
-    background-color: #1d1d24;
-    border: 1px solid rgba(255, 255, 255, 0.10);
-    color: #e4e4e7;
+    background-color: @ballista_elevated_bg;
+    border: 1px solid @ballista_border_strong;
+    color: @ballista_fg;
     border-radius: 9px;
     min-width: 36px;
     min-height: 36px;
@@ -912,15 +880,15 @@ window.ballista-modal .boxed-list > row:last-child {
 }
 
 .btn-gear-detail:hover {
-    background-color: #262632;
-    border-color: rgba(145, 70, 255, 0.50);
-    color: #ffffff;
+    background-color: @ballista_elevated_hover;
+    border-color: alpha(@accent_bg_color, 0.50);
+    color: @ballista_fg_strong;
 }
 
 .btn-uninstall-soft {
-    background-color: rgba(220, 38, 38, 0.15);
+    background-color: rgba(220, 38, 38, 0.14);
     border: 1px solid rgba(239, 68, 68, 0.45);
-    color: #fca5a5;
+    color: @destructive_color;
     font-weight: 700;
     border-radius: 9px;
     padding: 6px 12px;
@@ -937,7 +905,7 @@ window.ballista-modal .boxed-list > row:last-child {
 .store-installed-pill {
     background-color: rgba(34, 197, 94, 0.14);
     border: 1px solid rgba(34, 197, 94, 0.42);
-    color: #4ade80;
+    color: @success_color;
     font-weight: 700;
     border-radius: 9px;
     padding: 6px 12px;
@@ -958,45 +926,45 @@ window.ballista-modal .boxed-list > row:last-child {
 .store-rating-score {
     font-size: 12.5px;
     font-weight: 700;
-    color: #e4e4e7;
+    color: @ballista_fg;
 }
 
 .store-rating-count {
     font-size: 11.5px;
-    color: #7c7c90;
+    color: @ballista_fg_subtle;
 }
 
 .store-count-pill {
     font-size: 10.5px;
     font-weight: 700;
-    color: #c4b5fd;
-    background-color: rgba(145, 70, 255, 0.18);
-    border: 1px solid rgba(168, 85, 247, 0.30);
+    color: @accent_color;
+    background-color: alpha(@accent_bg_color, 0.18);
+    border: 1px solid alpha(@accent_bg_color, 0.35);
     padding: 1px 7px;
     border-radius: 999px;
 }
 
 .store-section-hint {
     font-size: 11.5px;
-    color: #727285;
+    color: @ballista_fg_subtle;
 }
 
 .store-screenshot-tile {
-    background-color: #191920;
-    border: 1px solid rgba(255, 255, 255, 0.09);
+    background-color: @ballista_card_bg;
+    border: 1px solid @ballista_border;
     border-radius: 10px;
     min-height: 154px;
     transition: all 140ms ease;
 }
 
 .store-screenshot-tile:hover {
-    border-color: rgba(168, 85, 247, 0.65);
-    box-shadow: 0 0 14px rgba(145, 70, 255, 0.25);
+    border-color: alpha(@accent_bg_color, 0.65);
+    box-shadow: 0 0 14px alpha(@accent_bg_color, 0.25);
 }
 
 .store-shot-zoom-badge {
-    background-color: rgba(145, 70, 255, 0.85);
-    color: #ffffff;
+    background-color: alpha(@accent_bg_color, 0.85);
+    color: @accent_fg_color;
     border-radius: 6px;
     min-width: 24px;
     min-height: 24px;
@@ -1015,15 +983,15 @@ window.ballista-modal .boxed-list > row:last-child {
 }
 
 .store-action-preview-card {
-    background-color: #181820;
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    background-color: @ballista_action_card_bg;
+    border: 1px solid @ballista_border_subtle;
     border-radius: 10px;
     padding: 10px 13px;
 }
 
 .store-action-ico-box {
-    background-color: #21212c;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: @ballista_action_ico_bg;
+    border: 1px solid @ballista_border;
     border-radius: 8px;
     min-width: 34px;
     min-height: 34px;
@@ -1032,48 +1000,48 @@ window.ballista-modal .boxed-list > row:last-child {
 .store-action-name {
     font-size: 12.5px;
     font-weight: 700;
-    color: #f4f4f5;
+    color: @ballista_fg_strong;
 }
 
 .store-action-desc {
     font-size: 11.5px;
-    color: #8f8fa3;
+    color: @ballista_fg_muted;
 }
 
 .store-toggle-actions-btn {
     background: transparent;
     border: none;
     box-shadow: none;
-    color: #c084fc;
+    color: @accent_color;
     font-size: 11.5px;
     font-weight: 600;
     padding: 2px 6px;
 }
 
 .store-toggle-actions-btn:hover {
-    color: #e9d5ff;
-    background-color: rgba(145, 70, 255, 0.14);
+    color: @ballista_accent_bright;
+    background-color: alpha(@accent_bg_color, 0.14);
     border-radius: 6px;
 }
 
 .store-lightbox-root {
-    background-color: #111114;
-    color: #e4e4e7;
+    background-color: @ballista_canvas_bg;
+    color: @ballista_fg;
     padding: 16px 20px 18px 20px;
 }
 
 .store-lightbox-frame {
-    background-color: #16161b;
-    border: 1px solid rgba(255, 255, 255, 0.09);
+    background-color: @ballista_desc_bg;
+    border: 1px solid @ballista_border;
     border-radius: 12px;
 }
 
 .store-card-runtime-ballista {
     font-size: 9.5px;
     font-weight: 700;
-    color: #d8b4fe;
-    background-color: rgba(145, 70, 255, 0.18);
-    border: 1px solid rgba(168, 85, 247, 0.42);
+    color: @accent_color;
+    background-color: alpha(@accent_bg_color, 0.18);
+    border: 1px solid alpha(@accent_bg_color, 0.42);
     border-radius: 6px;
     padding: 1px 6px;
 }
@@ -1081,7 +1049,7 @@ window.ballista-modal .boxed-list > row:last-child {
 .store-card-runtime-sc {
     font-size: 9.5px;
     font-weight: 700;
-    color: #fcd34d;
+    color: @warning_color;
     background-color: rgba(217, 119, 6, 0.16);
     border: 1px solid rgba(245, 158, 11, 0.42);
     border-radius: 6px;
@@ -1090,15 +1058,15 @@ window.ballista-modal .boxed-list > row:last-child {
 
 /* Polished Plugin Install Result Dialog */
 .install-result-root {
-    background-color: #141418;
-    color: #e4e4e7;
+    background-color: @ballista_dialog_bg;
+    color: @ballista_fg;
     padding: 24px 26px 22px 26px;
 }
 
 .install-badge-success {
     background-color: rgba(34, 197, 94, 0.16);
     border: 2px solid rgba(34, 197, 94, 0.55);
-    color: #4ade80;
+    color: @success_color;
     border-radius: 999px;
     min-width: 54px;
     min-height: 54px;
@@ -1108,7 +1076,7 @@ window.ballista-modal .boxed-list > row:last-child {
 .install-badge-error {
     background-color: rgba(239, 68, 68, 0.16);
     border: 2px solid rgba(239, 68, 68, 0.55);
-    color: #f87171;
+    color: @destructive_color;
     border-radius: 999px;
     min-width: 54px;
     min-height: 54px;
@@ -1118,23 +1086,23 @@ window.ballista-modal .boxed-list > row:last-child {
 .install-thumb-badge {
     background-color: #22c55e;
     color: #ffffff;
-    border: 2px solid #141418;
+    border: 2px solid @ballista_dialog_bg;
     border-radius: 999px;
     min-width: 24px;
     min-height: 24px;
 }
 
 .install-plugin-card {
-    background-color: #1c1c24;
-    border: 1px solid rgba(255, 255, 255, 0.09);
+    background-color: @ballista_card_bg;
+    border: 1px solid @ballista_border;
     border-radius: 12px;
     padding: 12px 16px;
 }
 
 .install-version-pill {
-    background-color: rgba(145, 70, 255, 0.18);
-    border: 1px solid rgba(145, 70, 255, 0.4);
-    color: #d8b4fe;
+    background-color: alpha(@accent_bg_color, 0.18);
+    border: 1px solid alpha(@accent_bg_color, 0.42);
+    color: @accent_color;
     border-radius: 999px;
     padding: 2px 9px;
     font-size: 11px;
@@ -1142,8 +1110,8 @@ window.ballista-modal .boxed-list > row:last-child {
 }
 
 .install-primary-btn {
-    background-color: #9146ff;
-    color: #ffffff;
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
     font-weight: 700;
     border-radius: 10px;
     padding: 8px 20px;
@@ -1151,13 +1119,13 @@ window.ballista-modal .boxed-list > row:last-child {
 }
 
 .install-primary-btn:hover {
-    background-color: #a866ff;
+    background-color: @ballista_accent_bright;
 }
 
 .install-secondary-btn {
-    background-color: #22222c;
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    color: #e4e4e7;
+    background-color: @ballista_elevated_bg;
+    border: 1px solid @ballista_border_strong;
+    color: @ballista_fg;
     font-weight: 600;
     border-radius: 10px;
     padding: 8px 16px;
@@ -1165,6 +1133,6 @@ window.ballista-modal .boxed-list > row:last-child {
 }
 
 .install-secondary-btn:hover {
-    background-color: #2b2b38;
-    border-color: rgba(145, 70, 255, 0.45);
+    background-color: @ballista_elevated_hover;
+    border-color: alpha(@accent_bg_color, 0.45);
 }

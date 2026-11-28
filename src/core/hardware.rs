@@ -243,6 +243,9 @@ pub trait DeckDevice: Send + Sync {
     fn write_packet(&self, data: &[u8]) -> Result<(), String>;
     fn send_feature_report(&self, data: &[u8]) -> Result<(), String>;
     fn read_input_report(&self, buf: &mut [u8]) -> Result<usize, String>;
+    fn is_alive(&self) -> bool {
+        true
+    }
 }
 
 impl DeckDevice for Mutex<HidDevice> {
@@ -273,6 +276,7 @@ pub struct HardwareManager {
     hid_api: Arc<Mutex<Option<HidApi>>>,
     open_handles: Arc<Mutex<HashMap<PathBuf, Arc<dyn DeckDevice>>>>,
     device_kinds: Arc<Mutex<HashMap<PathBuf, DeviceKind>>>,
+    network_metadata: Arc<Mutex<HashMap<PathBuf, super::network_deck::DiscoveredNetworkDock>>>,
     listener_stops: Arc<Mutex<HashMap<PathBuf, Arc<AtomicBool>>>>,
     active_animations: Arc<Mutex<HashMap<String, (String, Arc<AtomicBool>)>>>,
     sync_workers: Arc<Mutex<HashMap<PathBuf, Arc<DeviceSyncQueue>>>>,
@@ -373,6 +377,7 @@ impl HardwareManager {
             hid_api: Arc::new(Mutex::new(api)),
             open_handles: Arc::new(Mutex::new(HashMap::new())),
             device_kinds: Arc::new(Mutex::new(HashMap::new())),
+            network_metadata: Arc::new(Mutex::new(HashMap::new())),
             listener_stops: Arc::new(Mutex::new(HashMap::new())),
             active_animations: Arc::new(Mutex::new(HashMap::new())),
             sync_workers: Arc::new(Mutex::new(HashMap::new())),
@@ -469,37 +474,75 @@ impl HardwareManager {
             }
         }
 
-        // Include paired Network Docks persisted in WindowState with live automatic child model detection
+        // Include paired Network Docks persisted in WindowState ONLY when genuinely reachable
+        // on the LAN with an attached Stream Deck (never fabricate phantom offline devices).
         let mut kind_map = self.device_kinds.lock().unwrap();
+        let mut net_meta = self.network_metadata.lock().unwrap();
         for endpoint in &state.paired_network_decks {
-            let clean = endpoint.trim();
-            if clean.is_empty() {
+            let Some(clean) = super::network_deck::normalize_endpoint(endpoint) else {
                 continue;
-            }
+            };
             let net_path = PathBuf::from(format!("net://{clean}"));
             let path_str = net_path.to_string_lossy().to_string();
-            if seen_paths.insert(path_str) {
-                // Auto-detect docked Stream Deck model via CORA 0x1c protocol query (<35ms)
-                let (detected_kind, detected_name, detected_pid, detected_serial) =
-                    detect_network_dock_child(clean);
-                kind_map.insert(net_path.clone(), detected_kind);
-                let serial = detected_serial
-                    .or_else(|| Some(format!("NET_{}", clean.replace('.', "_").replace(':', "_"))));
-                let skey = serial
-                    .clone()
-                    .unwrap_or_else(|| format!("NET_{}", clean.replace('.', "_").replace(':', "_")));
-                let default_name = format!("{detected_name} - Network");
-                let name = state.name_for(&skey, &default_name);
-                devices.push(ConnectedDevice {
-                    kind: detected_kind,
-                    name,
-                    dev_path: net_path,
-                    vid: ELGATO_VENDOR_ID,
-                    pid: detected_pid,
-                    serial,
-                });
+            if !seen_paths.insert(path_str) {
+                continue;
             }
+
+            // If an active live NetworkDeckClient handle already exists, reuse cached metadata
+            // so USB hotplug rescans don't disturb an active TCP session.
+            let is_live_handle = self
+                .open_handles
+                .lock()
+                .unwrap()
+                .get(&net_path)
+                .map(|h| h.is_alive())
+                .unwrap_or(false);
+
+            let dock_opt = if is_live_handle {
+                if let Some(cached) = net_meta.get(&net_path).cloned() {
+                    Some(cached)
+                } else {
+                    super::network_deck::probe_endpoint(&clean, Duration::from_millis(350))
+                }
+            } else {
+                // Drop any dead handle before probing
+                self.open_handles.lock().unwrap().remove(&net_path);
+                super::network_deck::probe_endpoint(&clean, Duration::from_millis(350))
+            };
+
+            let Some(dock) = dock_opt else {
+                tracing::debug!("Paired Network Dock {clean} is currently offline/unreachable; skipping");
+                net_meta.remove(&net_path);
+                continue;
+            };
+
+            let Some(detected_kind) = dock.kind else {
+                tracing::debug!("Paired Network Dock {clean} is online but has no Stream Deck docked; skipping");
+                net_meta.insert(net_path.clone(), dock);
+                continue;
+            };
+
+            net_meta.insert(net_path.clone(), dock.clone());
+            kind_map.insert(net_path.clone(), detected_kind);
+            let serial = dock
+                .serial
+                .clone()
+                .or_else(|| Some(format!("NET_{}", clean.replace('.', "_").replace(':', "_"))));
+            let skey = serial
+                .clone()
+                .unwrap_or_else(|| format!("NET_{}", clean.replace('.', "_").replace(':', "_")));
+            let default_name = format!("{} - Network", dock.model_name);
+            let name = state.name_for(&skey, &default_name);
+            devices.push(ConnectedDevice {
+                kind: detected_kind,
+                name,
+                dev_path: net_path,
+                vid: ELGATO_VENDOR_ID,
+                pid: dock.pid,
+                serial,
+            });
         }
+        drop(net_meta);
         drop(kind_map);
 
         devices.sort_by(|a, b| {
@@ -511,10 +554,125 @@ impl HardwareManager {
         devices
     }
 
-    /// Queries an Elgato Network Dock over TCP port 5343 using the CORA protocol
-    /// report 0x1c query to discover the exact docked Stream Deck model (PID) and serial.
-    pub fn probe_network_dock(endpoint: &str) -> (DeviceKind, String, u16, Option<String>) {
-        detect_network_dock_child(endpoint)
+    /// Queries an Elgato Network Dock over TCP port 5343 using the CORA protocol.
+    /// Returns `None` if the dock is unreachable or does not pass CORA validation.
+    pub fn probe_network_dock(endpoint: &str) -> Option<super::network_deck::DiscoveredNetworkDock> {
+        super::network_deck::probe_endpoint(endpoint, Duration::from_millis(400))
+    }
+
+    /// Drops cached device handles and metadata for devices that are no longer connected or paired.
+    pub fn prune_stale_handles(&self, active_paths: &HashSet<PathBuf>) {
+        self.open_handles
+            .lock()
+            .unwrap()
+            .retain(|p, dev| active_paths.contains(p) && dev.is_alive());
+        self.network_metadata
+            .lock()
+            .unwrap()
+            .retain(|p, _| active_paths.contains(p));
+        self.device_kinds
+            .lock()
+            .unwrap()
+            .retain(|p, _| active_paths.contains(p));
+        let stale_workers: Vec<Arc<DeviceSyncQueue>> = {
+            let mut map = self.sync_workers.lock().unwrap();
+            let stale_keys: Vec<PathBuf> = map
+                .keys()
+                .filter(|k| !active_paths.contains(*k))
+                .cloned()
+                .collect();
+            stale_keys
+                .into_iter()
+                .filter_map(|k| map.remove(&k))
+                .collect()
+        };
+        for q in stale_workers {
+            q.sync_gen.fetch_add(1, Ordering::SeqCst);
+            let mut st = q.state.lock().unwrap();
+            st.full_page = None;
+            st.single_slots.clear();
+            st.stopped = true;
+            q.cv.notify_all();
+        }
+    }
+
+    /// Reads Linux `/sys/bus/usb/devices` to build a lightweight, zero-USB-I/O signature of all
+    /// currently attached Elgato Stream Deck USB devices (`bus:dev:pid:serial`).
+    pub fn elgato_usb_sysfs_signature() -> Vec<String> {
+        let mut sigs = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/sys/bus/usb/devices") else {
+            return sigs;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(vid_str) = std::fs::read_to_string(path.join("idVendor")) else {
+                continue;
+            };
+            if !vid_str.trim().eq_ignore_ascii_case("0fd9") {
+                continue;
+            }
+            let Ok(pid_str) = std::fs::read_to_string(path.join("idProduct")) else {
+                continue;
+            };
+            let Ok(pid) = u16::from_str_radix(pid_str.trim(), 16) else {
+                continue;
+            };
+            if DeviceKind::from_usb_pid(pid).is_none() {
+                continue;
+            }
+            let bus = std::fs::read_to_string(path.join("busnum"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let dev = std::fs::read_to_string(path.join("devnum"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let serial = std::fs::read_to_string(path.join("serial"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            sigs.push(format!("{bus}:{dev}:{pid:04x}:{serial}"));
+        }
+        sigs.sort();
+        sigs
+    }
+
+    /// Spawns a lightweight background watcher that detects USB Stream Deck plug-in and unplug
+    /// events via sysfs (zero USB I/O or interference with active HID streams) and invokes
+    /// `on_change` after a short udev permission settle delay.
+    pub fn start_usb_hotplug_monitor<F>(stop_flag: Arc<AtomicBool>, on_change: F)
+    where
+        F: Fn() + Send + 'static,
+    {
+        thread::spawn(move || {
+            let mut last_sig = Self::elgato_usb_sysfs_signature();
+            tracing::info!(
+                "Started automatic USB Stream Deck hotplug monitor (initial USB decks={})",
+                last_sig.len()
+            );
+            while !stop_flag.load(Ordering::SeqCst) {
+                sleep_interruptible(&stop_flag, Duration::from_millis(1000));
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let cur_sig = Self::elgato_usb_sysfs_signature();
+                if cur_sig != last_sig {
+                    // Brief settle delay so udev finishes applying /dev/bus/usb + hidraw permissions
+                    sleep_interruptible(&stop_flag, Duration::from_millis(450));
+                    if stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let settled_sig = Self::elgato_usb_sysfs_signature();
+                    if settled_sig != last_sig {
+                        tracing::info!(
+                            "USB Stream Deck hotplug detected ({} -> {} USB deck(s))",
+                            last_sig.len(),
+                            settled_sig.len()
+                        );
+                        last_sig = settled_sig;
+                        on_change();
+                    }
+                }
+            }
+        });
     }
 
     /// Returns a persistent shared device handle for `dev_path` (USB HID or Network TCP).
@@ -2781,131 +2939,4 @@ impl HardwareManager {
             }
         });
     }
-}
-
-/// Probes an Elgato Network Dock (or Studio) endpoint via the CORA TCP protocol on port 5343.
-/// Sends keepalive ACK + report 0x1c query to extract the exact child device VID, PID, and serial.
-fn detect_network_dock_child(endpoint: &str) -> (DeviceKind, String, u16, Option<String>) {
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
-
-    let target = if endpoint.contains(':') {
-        endpoint.to_string()
-    } else {
-        format!("{endpoint}:5343")
-    };
-
-    let Ok(mut stream) = TcpStream::connect_timeout(
-        &target.parse().unwrap_or_else(|_| "127.0.0.1:5343".parse().unwrap()),
-        Duration::from_millis(250),
-    ) else {
-        return (
-            DeviceKind::StreamDeckXL,
-            "Stream Deck XL".to_string(),
-            0x008F,
-            None,
-        );
-    };
-
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-    let _ = stream.set_nodelay(true);
-
-    let mut init_buf = [0u8; 1024];
-    let Ok(n_init) = stream.read(&mut init_buf) else {
-        return (
-            DeviceKind::StreamDeckXL,
-            "Stream Deck XL".to_string(),
-            0x008F,
-            None,
-        );
-    };
-
-    if n_init < 16 || &init_buf[0..4] != b"\x43\x93\x8a\x41" {
-        return (
-            DeviceKind::StreamDeckXL,
-            "Stream Deck XL".to_string(),
-            0x008F,
-            None,
-        );
-    }
-
-    // 1. Send ACK back to the dock
-    let hid_op = init_buf[6];
-    let msg_id = u32::from_le_bytes([init_buf[8], init_buf[9], init_buf[10], init_buf[11]]);
-    let conn_no = if n_init > 21 { init_buf[21] } else { 0 };
-
-    let mut ack_pkt = [0u8; 48];
-    ack_pkt[0..4].copy_from_slice(b"\x43\x93\x8a\x41");
-    ack_pkt[4..6].copy_from_slice(&0x0200u16.to_le_bytes()); // ACK_NAK flag
-    ack_pkt[6] = hid_op;
-    ack_pkt[8..12].copy_from_slice(&msg_id.to_le_bytes());
-    ack_pkt[12..16].copy_from_slice(&32u32.to_le_bytes());
-    ack_pkt[16] = 3;
-    ack_pkt[17] = 26;
-    ack_pkt[18] = conn_no;
-
-    if stream.write_all(&ack_pkt).is_err() {
-        return (
-            DeviceKind::StreamDeckXL,
-            "Stream Deck XL".to_string(),
-            0x008F,
-            None,
-        );
-    }
-
-    // 2. Query child device info report (0x1c)
-    let mut q_pkt = [0u8; 18];
-    q_pkt[0..4].copy_from_slice(b"\x43\x93\x8a\x41");
-    q_pkt[4..6].copy_from_slice(&0x0000u16.to_le_bytes()); // flags: NONE
-    q_pkt[6] = 0x02; // hidOp: GET_REPORT
-    q_pkt[8..12].copy_from_slice(&1u32.to_le_bytes());
-    q_pkt[12..16].copy_from_slice(&2u32.to_le_bytes());
-    q_pkt[16] = 0x03;
-    q_pkt[17] = 0x1c;
-
-    if stream.write_all(&q_pkt).is_err() {
-        return (
-            DeviceKind::StreamDeckXL,
-            "Stream Deck XL".to_string(),
-            0x008F,
-            None,
-        );
-    }
-
-    let mut resp_buf = [0u8; 2048];
-    let Ok(n_resp) = stream.read(&mut resp_buf) else {
-        return (
-            DeviceKind::StreamDeckXL,
-            "Stream Deck XL".to_string(),
-            0x008F,
-            None,
-        );
-    };
-
-    if n_resp >= 48 && &resp_buf[0..4] == b"\x43\x93\x8a\x41" {
-        let payload = &resp_buf[16..n_resp];
-        if payload.len() >= 30 {
-            let pid = u16::from_le_bytes([payload[28], payload[29]]);
-            let serial = if payload.len() >= 125 {
-                let s_slice = &payload[94..125];
-                let s_len = s_slice.iter().position(|&b| b == 0).unwrap_or(s_slice.len());
-                let clean = String::from_utf8_lossy(&s_slice[..s_len]).trim().to_string();
-                if clean.is_empty() { None } else { Some(clean) }
-            } else {
-                None
-            };
-
-            if let Some((kind, name)) = DeviceKind::from_usb_pid(pid) {
-                return (kind, name.to_string(), pid, serial);
-            }
-        }
-    }
-
-    (
-        DeviceKind::StreamDeckXL,
-        "Stream Deck XL".to_string(),
-        0x008F,
-        None,
-    )
 }

@@ -1,12 +1,13 @@
+use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use crate::models::DeviceKind;
+use crate::models::{DeviceKind, WindowState};
 use super::hardware::DeckDevice;
 
 const CORA_MAGIC: &[u8; 4] = b"\x43\x93\x8a\x41";
@@ -15,6 +16,228 @@ const FLAG_ACK_NAK: u16 = 0x0200;
 const HID_OP_WRITE: u8 = 0x00;
 const HID_OP_SEND_REPORT: u8 = 0x01;
 const HID_OP_GET_REPORT: u8 = 0x02;
+pub const DEFAULT_NETWORK_DOCK_PORT: u16 = 5343;
+
+/// Result of probing a live Elgato Network Dock (or Studio) over TCP 5343 via CORA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredNetworkDock {
+    pub endpoint: String,
+    /// Detected docked Stream Deck model (`None` if the dock is powered on with no deck attached).
+    pub kind: Option<DeviceKind>,
+    pub model_name: String,
+    pub pid: u16,
+    pub serial: Option<String>,
+}
+
+/// Normalizes a user-provided endpoint string, appending `:5343` if no port was specified.
+pub fn normalize_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains(':') {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("{trimmed}:{DEFAULT_NETWORK_DOCK_PORT}"))
+    }
+}
+
+/// Probes a single Elgato Network Dock endpoint via TCP 5343 using the CORA protocol.
+/// Returns `Some(DiscoveredNetworkDock)` ONLY if the host is reachable and replies with a valid
+/// CORA magic handshake (`0x43 0x93 0x8a 0x41`). Never fabricates offline/phantom devices.
+pub fn probe_endpoint(endpoint: &str, connect_timeout: Duration) -> Option<DiscoveredNetworkDock> {
+    let target = normalize_endpoint(endpoint)?;
+    let addr: SocketAddr = target.to_socket_addrs().ok()?.next()?;
+
+    let mut stream = TcpStream::connect_timeout(&addr, connect_timeout).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_nodelay(true);
+
+    let mut init_buf = [0u8; 1024];
+    let n_init = stream.read(&mut init_buf).ok()?;
+    if n_init < 16 || &init_buf[0..4] != CORA_MAGIC {
+        return None;
+    }
+
+    // 1. Send CORA ACK back to the dock
+    let hid_op = init_buf[6];
+    let msg_id = u32::from_le_bytes([init_buf[8], init_buf[9], init_buf[10], init_buf[11]]);
+    let conn_no = if n_init > 21 { init_buf[21] } else { 0 };
+
+    let mut ack_pkt = [0u8; 48];
+    ack_pkt[0..4].copy_from_slice(CORA_MAGIC);
+    ack_pkt[4..6].copy_from_slice(&FLAG_ACK_NAK.to_le_bytes());
+    ack_pkt[6] = hid_op;
+    ack_pkt[8..12].copy_from_slice(&msg_id.to_le_bytes());
+    ack_pkt[12..16].copy_from_slice(&32u32.to_le_bytes());
+    ack_pkt[16] = 3;
+    ack_pkt[17] = 26;
+    ack_pkt[18] = conn_no;
+
+    if stream.write_all(&ack_pkt).is_err() {
+        return None;
+    }
+
+    // 2. Query child device descriptor report (0x1c)
+    let mut q_pkt = [0u8; 18];
+    q_pkt[0..4].copy_from_slice(CORA_MAGIC);
+    q_pkt[4..6].copy_from_slice(&0u16.to_le_bytes());
+    q_pkt[6] = HID_OP_GET_REPORT;
+    q_pkt[8..12].copy_from_slice(&1u32.to_le_bytes());
+    q_pkt[12..16].copy_from_slice(&2u32.to_le_bytes());
+    q_pkt[16] = 0x03;
+    q_pkt[17] = 0x1c;
+
+    let mut kind = None;
+    let mut model_name = "No Stream Deck Docked".to_string();
+    let mut pid = 0u16;
+    let mut serial = None;
+
+    if stream.write_all(&q_pkt).is_ok() {
+        let mut resp_buf = [0u8; 2048];
+        if let Ok(n_resp) = stream.read(&mut resp_buf) {
+            if n_resp >= 48 && &resp_buf[0..4] == CORA_MAGIC {
+                let payload = &resp_buf[16..n_resp];
+                if payload.len() >= 30 {
+                    let parsed_pid = u16::from_le_bytes([payload[28], payload[29]]);
+                    pid = parsed_pid;
+                    if payload.len() >= 125 {
+                        let s_slice = &payload[94..125];
+                        let s_len = s_slice.iter().position(|&b| b == 0).unwrap_or(s_slice.len());
+                        let clean = String::from_utf8_lossy(&s_slice[..s_len]).trim().to_string();
+                        if !clean.is_empty() {
+                            serial = Some(clean);
+                        }
+                    }
+                    if let Some((k, name)) = DeviceKind::from_usb_pid(parsed_pid) {
+                        kind = Some(k);
+                        model_name = name.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = stream.shutdown(Shutdown::Both);
+    Some(DiscoveredNetworkDock {
+        endpoint: target,
+        kind,
+        model_name,
+        pid,
+        serial,
+    })
+}
+
+/// Enumerates candidate IPv4 host endpoints (`x.x.x.x:5343`) across all active non-loopback
+/// local IPv4 subnets (capped to each interface's local /24 to guarantee sub-second scans).
+fn collect_local_subnet_candidates() -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut local_ips: HashSet<Ipv4Addr> = HashSet::new();
+    let mut subnets: Vec<(Ipv4Addr, u32)> = Vec::new();
+
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
+            let mut cur = ifap;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                let flags = ifa.ifa_flags as i32;
+                let is_up = (flags & libc::IFF_UP) != 0;
+                let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
+                if is_up && !is_loopback && !ifa.ifa_addr.is_null() {
+                    if (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET {
+                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                        if !ip.is_loopback() && !ip.is_link_local() {
+                            local_ips.insert(ip);
+                            let mask = if !ifa.ifa_netmask.is_null() {
+                                let msin = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+                                u32::from_be(msin.sin_addr.s_addr)
+                            } else {
+                                0xFFFFFF00u32
+                            };
+                            // Cap scan scope to at most a /24 around the local interface IP
+                            let effective_mask = mask | 0xFFFFFF00u32;
+                            subnets.push((ip, effective_mask));
+                        }
+                    }
+                }
+                cur = ifa.ifa_next;
+            }
+            libc::freeifaddrs(ifap);
+        }
+    }
+
+    // Always include persisted paired endpoints first (in case one sits on a routed VLAN/subnet)
+    for ep in WindowState::load().paired_network_decks {
+        if let Some(norm) = normalize_endpoint(&ep) {
+            if seen.insert(norm.clone()) {
+                candidates.push(norm);
+            }
+        }
+    }
+
+    for (ip, mask) in subnets {
+        let ip_u32 = u32::from(ip);
+        let network = ip_u32 & mask;
+        let broadcast = network | !mask;
+        let start = network.saturating_add(1);
+        let end = broadcast.saturating_sub(1);
+        for host in start..=end {
+            let addr = Ipv4Addr::from(host);
+            if local_ips.contains(&addr) {
+                continue;
+            }
+            let ep = format!("{addr}:{DEFAULT_NETWORK_DOCK_PORT}");
+            if seen.insert(ep.clone()) {
+                candidates.push(ep);
+            }
+        }
+    }
+
+    candidates
+}
+
+/// Actively probes the local LAN concurrently for reachable Elgato Network Docks (TCP 5343).
+/// Returns only live docks that pass the CORA protocol handshake.
+pub fn discover_network_docks() -> Vec<DiscoveredNetworkDock> {
+    let candidates = collect_local_subnet_candidates();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let candidates = Arc::new(candidates);
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let found = Arc::new(Mutex::new(Vec::<DiscoveredNetworkDock>::new()));
+    let worker_count = candidates.len().min(48);
+
+    let mut handles = Vec::with_capacity(worker_count);
+    for _ in 0..worker_count {
+        let cands = candidates.clone();
+        let idx = next_idx.clone();
+        let out = found.clone();
+        handles.push(thread::spawn(move || loop {
+            let i = idx.fetch_add(1, Ordering::Relaxed);
+            if i >= cands.len() {
+                break;
+            }
+            if let Some(dock) = probe_endpoint(&cands[i], Duration::from_millis(200)) {
+                out.lock().unwrap().push(dock);
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.join();
+    }
+
+    let mut results = found.lock().unwrap().clone();
+    results.sort_by(|a, b| a.endpoint.cmp(&b.endpoint));
+    results.dedup_by(|a, b| a.endpoint == b.endpoint);
+    results
+}
 
 pub struct NetworkDeckClient {
     pub endpoint: String,
@@ -210,7 +433,8 @@ impl NetworkDeckClient {
                 while !stop.load(Ordering::SeqCst) {
                     match read_stream.read(&mut chunk) {
                         Ok(0) => {
-                            // Remote closed connection
+                            // Remote closed connection — mark disconnected so hotplug/recovery notices
+                            stop.store(true, Ordering::SeqCst);
                             break;
                         }
                         Ok(n) => {
@@ -382,5 +606,35 @@ impl DeckDevice for NetworkDeckClient {
 
     fn read_input_report(&self, buf: &mut [u8]) -> Result<usize, String> {
         self.read_input_report(buf)
+    }
+
+    fn is_alive(&self) -> bool {
+        !self.stop_flag.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_endpoint_handles_blank_bare_ip_and_explicit_port() {
+        assert_eq!(normalize_endpoint(""), None);
+        assert_eq!(normalize_endpoint("   "), None);
+        assert_eq!(
+            normalize_endpoint("192.168.50.223"),
+            Some("192.168.50.223:5343".to_string())
+        );
+        assert_eq!(
+            normalize_endpoint(" 192.168.50.223:5343 "),
+            Some("192.168.50.223:5343".to_string())
+        );
+    }
+
+    #[test]
+    fn probe_endpoint_returns_none_for_closed_port_never_fabricates_device() {
+        // Port 1 on loopback is guaranteed closed/refused; probe must return None (never a fake XL)
+        let res = probe_endpoint("127.0.0.1:1", Duration::from_millis(100));
+        assert_eq!(res, None);
     }
 }

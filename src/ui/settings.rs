@@ -1,13 +1,40 @@
 #![allow(deprecated)]
 
+use crate::core::network_deck::{
+    discover_network_docks, normalize_endpoint, probe_endpoint, DiscoveredNetworkDock,
+};
 use crate::core::{autostart, ConnectedDevice, HardwareManager};
-use crate::models::{CloseBehavior, DeviceKind, Profile, WindowState};
+use crate::models::{AppTheme, CloseBehavior, DeviceKind, Profile, WindowState};
 use adw::prelude::*;
 use adw::{ActionRow, ComboRow, EntryRow, PreferencesGroup, PreferencesPage, PreferencesWindow, SwitchRow};
 use gtk::{Adjustment, Box, Button, Image, ListBox, Orientation, Popover};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
+
+fn build_device_display_labels(devs: &[ConnectedDevice]) -> Vec<String> {
+    if devs.is_empty() {
+        return vec!["No Devices Detected (Simulated)".into()];
+    }
+    let mut model_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for d in devs {
+        *model_counts.entry(d.name.clone()).or_insert(0) += 1;
+    }
+    let mut model_indices: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut labels = Vec::with_capacity(devs.len());
+    for d in devs {
+        let count = *model_counts.get(&d.name).unwrap_or(&1);
+        if count > 1 {
+            let idx = model_indices.entry(d.name.clone()).or_insert(0);
+            *idx += 1;
+            labels.push(format!("{} #{}", d.name, idx));
+        } else {
+            labels.push(d.name.clone());
+        }
+    }
+    labels
+}
 
 pub fn create_settings_window(
     parent: &impl IsA<gtk::Window>,
@@ -18,6 +45,7 @@ pub fn create_settings_window(
     active_profile_id: Rc<RefCell<String>>,
     on_profile_updated: Rc<dyn Fn()>,
     on_devices_refreshed: Option<Rc<dyn Fn()>>,
+    external_refresh_slot: Option<Rc<RefCell<Option<Rc<dyn Fn()>>>>>,
 ) -> PreferencesWindow {
     let window = PreferencesWindow::builder()
         .title("Preferences")
@@ -44,27 +72,7 @@ pub fn create_settings_window(
     let devs = connected_devices.borrow();
     let initial_idx = if active_device_idx < devs.len() { active_device_idx } else { 0 };
     let initial_dev = devs.get(initial_idx).cloned();
-
-    let mut model_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for d in devs.iter() {
-        *model_counts.entry(d.name.clone()).or_insert(0) += 1;
-    }
-    let mut model_indices: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut dev_names: Vec<String> = Vec::new();
-    if devs.is_empty() {
-        dev_names.push("No Devices Detected (Simulated)".into());
-    } else {
-        for d in devs.iter() {
-            let count = *model_counts.get(&d.name).unwrap_or(&1);
-            if count > 1 {
-                let idx = model_indices.entry(d.name.clone()).or_insert(0);
-                *idx += 1;
-                dev_names.push(format!("{} #{}", d.name, idx));
-            } else {
-                dev_names.push(d.name.clone());
-            }
-        }
-    }
+    let dev_names = build_device_display_labels(&devs);
     let main_window_dev_kind = initial_dev.as_ref().map(|d| d.kind).unwrap_or(DeviceKind::StreamDeckPlus);
     drop(devs);
 
@@ -97,24 +105,14 @@ pub fn create_settings_window(
     hardware_group.add(&name_row);
 
     // Save custom device name on apply
-    let conn_devs_name = connected_devices.clone();
     let dev_key_name = settings_device_key.clone();
     let cb_name = on_devices_refreshed.clone();
-    let dev_dd_name = dev_dropdown.clone();
-    let hw_m_name = hardware_manager.clone();
     name_row.connect_apply(move |row| {
         let new_name = row.text().trim().to_string();
         if let Some(ref skey) = *dev_key_name.borrow() {
             let mut s = WindowState::load();
             s.set_name_for(skey, &new_name);
             s.save();
-
-            let new_devs = hw_m_name.borrow().scan_devices();
-            *conn_devs_name.borrow_mut() = new_devs.clone();
-            let dev_names: Vec<String> = new_devs.iter().map(|d| d.name.clone()).collect();
-            let str_refs: Vec<&str> = dev_names.iter().map(|s| s.as_str()).collect();
-            let str_list = gtk::StringList::new(&str_refs);
-            dev_dd_name.set_model(Some(&str_list));
 
             if let Some(ref cb) = cb_name {
                 cb();
@@ -245,14 +243,14 @@ pub fn create_settings_window(
     // Manual Add Row
     let manual_row = ActionRow::builder()
         .title("Add Device Manually")
-        .subtitle("Enter IP address and port (e.g., 192.168.50.223:5343)")
+        .subtitle("Enter IP address and port (e.g., 192.168.1.50:5343)")
         .build();
 
     let manual_box = Box::new(Orientation::Horizontal, 8);
     manual_box.set_valign(gtk::Align::Center);
 
     let manual_entry = gtk::Entry::builder()
-        .placeholder_text("192.168.50.223:5343")
+        .placeholder_text("192.168.1.50:5343")
         .width_chars(20)
         .build();
 
@@ -269,12 +267,44 @@ pub fn create_settings_window(
     net_list_box.add_css_class("boxed-list");
     network_group.add(&net_list_box);
 
-    let refresh_net_list = {
+    let discovered_docks: Rc<RefCell<Vec<DiscoveredNetworkDock>>> = Rc::new(RefCell::new(Vec::new()));
+    let is_scanning = Rc::new(Cell::new(false));
+    let status_notice: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+
+    // Shared helper to refresh the Settings-local Device dropdown from `connected_devices`
+    let sync_settings_device_dropdown: Rc<dyn Fn()> = {
+        let conn_devs = connected_devices.clone();
+        let dev_dd = dev_dropdown.clone();
+        let sel_key = settings_device_key.clone();
+        Rc::new(move || {
+            let devs = conn_devs.borrow();
+            let prev_key = sel_key.borrow().clone();
+            let labels = build_device_display_labels(&devs);
+            let str_refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+            let str_list = gtk::StringList::new(&str_refs);
+            dev_dd.set_model(Some(&str_list));
+            let next_idx = prev_key
+                .as_deref()
+                .and_then(|pk| devs.iter().position(|d| d.stable_key() == pk))
+                .unwrap_or(0);
+            if next_idx < labels.len() {
+                dev_dd.set_selected(next_idx as u32);
+            }
+        })
+    };
+
+    // Self-referential holder so row callbacks (Connect / Forget) can re-render the list cleanly
+    let refresh_net_list_cell: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+
+    let refresh_net_list: Rc<dyn Fn()> = {
         let list_box = net_list_box.clone();
-        let hw_m = hardware_manager.clone();
         let conn_devs = connected_devices.clone();
         let on_dev_ref = on_devices_refreshed.clone();
-        let dev_dd = dev_dropdown.clone();
+        let sync_dd = sync_settings_device_dropdown.clone();
+        let disc_docks = discovered_docks.clone();
+        let scanning_flag = is_scanning.clone();
+        let notice_ref = status_notice.clone();
+        let self_cell = refresh_net_list_cell.clone();
 
         Rc::new(move || {
             while let Some(child) = list_box.first_child() {
@@ -282,199 +312,336 @@ pub fn create_settings_window(
             }
 
             let st = WindowState::load();
-            let all_endpoints = st.paired_network_decks.clone();
-            // Default detected dock if empty
-            if all_endpoints.is_empty() {
+            let paired_endpoints: Vec<String> = st
+                .paired_network_decks
+                .iter()
+                .filter_map(|e| normalize_endpoint(e))
+                .collect();
+            let discovered = disc_docks.borrow().clone();
+
+            // 1. Optional error / status notice banner (e.g. failed manual connect)
+            if let Some(ref msg) = *notice_ref.borrow() {
+                let notice_row = ActionRow::builder()
+                    .title("Connection Unreachable")
+                    .subtitle(msg)
+                    .icon_name("dialog-warning-symbolic")
+                    .build();
+                let dismiss_btn = Button::from_icon_name("window-close-symbolic");
+                dismiss_btn.add_css_class("flat");
+                dismiss_btn.set_valign(gtk::Align::Center);
+                let n_clr = notice_ref.clone();
+                let sc_clr = self_cell.clone();
+                dismiss_btn.connect_clicked(move |_| {
+                    *n_clr.borrow_mut() = None;
+                    if let Some(ref f) = *sc_clr.borrow() {
+                        f();
+                    }
+                });
+                notice_row.add_suffix(&dismiss_btn);
+                list_box.append(&notice_row);
+            }
+
+            // 2. Paired Network Docks (always show truthful live status: Paired / Idle / Offline)
+            for ep_str in &paired_endpoints {
+                let net_path = PathBuf::from(format!("net://{ep_str}"));
+                let devs = conn_devs.borrow();
+                let matched_dev = devs.iter().find(|d| d.dev_path == net_path).cloned();
+                drop(devs);
+
+                let matched_disc = discovered.iter().find(|d| &d.endpoint == ep_str);
+                let (subtitle, badge_text, badge_css) = if let Some(dev) = matched_dev {
+                    let serial_str = dev.serial.as_deref().unwrap_or("N/A");
+                    (
+                        format!(
+                            "Docked: {} · S/N: {} · Active in Device Selector",
+                            dev.name, serial_str
+                        ),
+                        "Paired",
+                        "success",
+                    )
+                } else if matched_disc.is_some() {
+                    (
+                        "Online on LAN · No Stream Deck docked".to_string(),
+                        "Idle",
+                        "dim-label",
+                    )
+                } else {
+                    (
+                        "Offline · Not detected on LAN".to_string(),
+                        "Offline",
+                        "dim-label",
+                    )
+                };
+
                 let row = ActionRow::builder()
-                    .title("Elgato Network Dock (192.168.50.223:5343)")
-                    .subtitle("Discovered on LAN · Click Connect to pair docked Stream Deck")
+                    .title(format!("Elgato Network Dock ({ep_str})"))
+                    .subtitle(subtitle)
                     .icon_name("network-wired-symbolic")
                     .build();
+
+                let btn_box = Box::new(Orientation::Horizontal, 6);
+                btn_box.set_valign(gtk::Align::Center);
+
+                let badge = gtk::Label::new(Some(badge_text));
+                badge.add_css_class(badge_css);
+                btn_box.append(&badge);
+
+                let remove_btn = Button::from_icon_name("user-trash-symbolic");
+                remove_btn.add_css_class("flat");
+                remove_btn.set_tooltip_text(Some("Disconnect & Forget Device"));
+
+                let ep_rem = ep_str.clone();
+                let cb_rem = on_dev_ref.clone();
+                let sync_dd_rem = sync_dd.clone();
+                let sc_rem = self_cell.clone();
+                remove_btn.connect_clicked(move |_| {
+                    let mut s = WindowState::load();
+                    s.paired_network_decks
+                        .retain(|x| normalize_endpoint(x).as_deref() != Some(ep_rem.as_str()));
+                    s.save();
+
+                    if let Some(ref cb) = cb_rem {
+                        cb();
+                    }
+                    sync_dd_rem();
+                    if let Some(ref f) = *sc_rem.borrow() {
+                        f();
+                    }
+                });
+
+                btn_box.append(&remove_btn);
+                row.add_suffix(&btn_box);
+                list_box.append(&row);
+            }
+
+            // 3. Unpaired Live Network Docks discovered on LAN via CORA scan
+            let mut unpaired_count = 0usize;
+            for dock in &discovered {
+                if paired_endpoints.iter().any(|p| p == &dock.endpoint) {
+                    continue;
+                }
+                unpaired_count += 1;
+                let subtitle = if dock.kind.is_some() {
+                    match dock.serial.as_deref() {
+                        Some(sn) => format!("Discovered on LAN · {} · S/N: {}", dock.model_name, sn),
+                        None => format!("Discovered on LAN · {}", dock.model_name),
+                    }
+                } else {
+                    "Discovered on LAN · No Stream Deck currently docked".to_string()
+                };
+
+                let row = ActionRow::builder()
+                    .title(format!("Elgato Network Dock ({})", dock.endpoint))
+                    .subtitle(subtitle)
+                    .icon_name("network-wired-symbolic")
+                    .build();
+
                 let pair_btn = Button::with_label("Connect");
                 pair_btn.add_css_class("suggested-action");
                 pair_btn.set_valign(gtk::Align::Center);
 
-                let list_re = list_box.clone();
-                let hw_re = hw_m.clone();
-                let cd_re = conn_devs.clone();
-                let cb_re = on_dev_ref.clone();
-                let dd_re = dev_dd.clone();
+                let ep_pair = dock.endpoint.clone();
+                let cb_pair = on_dev_ref.clone();
+                let sync_dd_pair = sync_dd.clone();
+                let sc_pair = self_cell.clone();
+                let n_pair = notice_ref.clone();
                 pair_btn.connect_clicked(move |_| {
+                    *n_pair.borrow_mut() = None;
                     let mut s = WindowState::load();
-                    if !s.paired_network_decks.contains(&"192.168.50.223:5343".to_string()) {
-                        s.paired_network_decks.push("192.168.50.223:5343".to_string());
+                    if !s
+                        .paired_network_decks
+                        .iter()
+                        .any(|x| normalize_endpoint(x).as_deref() == Some(ep_pair.as_str()))
+                    {
+                        s.paired_network_decks.push(ep_pair.clone());
                         s.save();
                     }
-                    let new_devs = hw_re.borrow().scan_devices();
-                    *cd_re.borrow_mut() = new_devs.clone();
-                    // Update settings local device dropdown
-                    let dev_names: Vec<String> = new_devs.iter().map(|d| d.name.clone()).collect();
-                    let str_refs: Vec<&str> = dev_names.iter().map(|s| s.as_str()).collect();
-                    let str_list = gtk::StringList::new(&str_refs);
-                    dd_re.set_model(Some(&str_list));
-
-                    if let Some(ref cb) = cb_re {
+                    if let Some(ref cb) = cb_pair {
                         cb();
                     }
-                    // Re-render
-                    while let Some(child) = list_re.first_child() {
-                        list_re.remove(&child);
+                    sync_dd_pair();
+                    if let Some(ref f) = *sc_pair.borrow() {
+                        f();
                     }
-                    let net_path = PathBuf::from("net://192.168.50.223:5343");
-                    let devs = cd_re.borrow();
-                    let matched_dev = devs.iter().find(|d| d.dev_path == net_path);
-                    let sub = if let Some(d) = matched_dev {
-                        let serial = d.serial.as_deref().unwrap_or("N/A");
-                        format!("Docked: {} · S/N: {} · Active in Device Selector", d.name, serial)
-                    } else {
-                        "Connected · Available in Device Selector".to_string()
-                    };
-                    let p_row = ActionRow::builder()
-                        .title("Elgato Network Dock (192.168.50.223:5343)")
-                        .subtitle(sub)
-                        .icon_name("network-wired-symbolic")
-                        .build();
-                    let paired_lbl = gtk::Label::new(Some("Paired"));
-                    paired_lbl.add_css_class("success");
-                    paired_lbl.set_valign(gtk::Align::Center);
-                    p_row.add_suffix(&paired_lbl);
-                    list_re.append(&p_row);
                 });
 
                 row.add_suffix(&pair_btn);
                 list_box.append(&row);
-            } else {
-                for ep in &all_endpoints {
-                    let ep_str = ep.clone();
-                    let net_path = PathBuf::from(format!("net://{ep_str}"));
-                    let devs = conn_devs.borrow();
-                    let matched_dev = devs.iter().find(|d| d.dev_path == net_path);
+            }
 
-                    let (subtitle, is_connected) = if let Some(dev) = matched_dev {
-                        let serial_str = dev.serial.as_deref().unwrap_or("N/A");
-                        (
-                            format!(
-                                "Docked: {} · S/N: {} · Active in Device Selector",
-                                dev.name, serial_str
-                            ),
-                            true,
-                        )
-                    } else {
-                        ("Unreachable · Not detected on LAN".to_string(), false)
-                    };
-
-                    let row = ActionRow::builder()
-                        .title(format!("Elgato Network Dock ({ep_str})"))
-                        .subtitle(subtitle)
-                        .icon_name("network-wired-symbolic")
-                        .build();
-
-                    let btn_box = Box::new(Orientation::Horizontal, 6);
-                    btn_box.set_valign(gtk::Align::Center);
-
-                    let badge = gtk::Label::new(Some(if is_connected { "Paired" } else { "Offline" }));
-                    badge.add_css_class(if is_connected { "success" } else { "dim-label" });
-                    btn_box.append(&badge);
-
-                    let remove_btn = Button::from_icon_name("user-trash-symbolic");
-                    remove_btn.add_css_class("flat");
-                    remove_btn.set_tooltip_text(Some("Disconnect & Forget Device"));
-
-                    let ep_rem = ep_str.clone();
-                    let hw_rem = hw_m.clone();
-                    let cd_rem = conn_devs.clone();
-                    let cb_rem = on_dev_ref.clone();
-                    let dd_rem = dev_dd.clone();
-                    let list_box_rem = list_box.clone();
-                    remove_btn.connect_clicked(move |_| {
-                        let mut s = WindowState::load();
-                        s.paired_network_decks.retain(|x| x != &ep_rem);
-                        s.save();
-
-                        let new_devs = hw_rem.borrow().scan_devices();
-                        *cd_rem.borrow_mut() = new_devs.clone();
-                        let dev_names: Vec<String> = new_devs.iter().map(|d| d.name.clone()).collect();
-                        let str_refs: Vec<&str> = dev_names.iter().map(|s| s.as_str()).collect();
-                        let str_list = gtk::StringList::new(&str_refs);
-                        dd_rem.set_model(Some(&str_list));
-
-                        if let Some(ref cb) = cb_rem {
-                            cb();
-                        }
-
-                        // Re-render
-                        while let Some(child) = list_box_rem.first_child() {
-                            list_box_rem.remove(&child);
-                        }
-                    });
-
-                    btn_box.append(&remove_btn);
-                    row.add_suffix(&btn_box);
-                    list_box.append(&row);
-                }
+            // 4. Honest Empty State when nothing is paired and nothing answered on LAN
+            if paired_endpoints.is_empty() && unpaired_count == 0 {
+                let (title, subtitle, icon) = if scanning_flag.get() {
+                    (
+                        "Scanning local network...",
+                        "Probing LAN subnets for Elgato Network Docks (TCP 5343)",
+                        "network-wired-acquiring-symbolic",
+                    )
+                } else {
+                    (
+                        "No network docks detected",
+                        "Connect an Elgato Network Dock to your network and click Scan, or enter its IP above",
+                        "network-wired-disconnected-symbolic",
+                    )
+                };
+                let empty_row = ActionRow::builder()
+                    .title(title)
+                    .subtitle(subtitle)
+                    .icon_name(icon)
+                    .build();
+                empty_row.set_activatable(false);
+                list_box.append(&empty_row);
             }
         })
     };
+    *refresh_net_list_cell.borrow_mut() = Some(refresh_net_list.clone());
 
-    // Render initial list
-    refresh_net_list();
+    // Register external hotplug refresh hook so Preferences updates live when USB devices are plugged/unplugged
+    if let Some(ref slot) = external_refresh_slot {
+        let sync_dd_ext = sync_settings_device_dropdown.clone();
+        let ref_net_ext = refresh_net_list.clone();
+        *slot.borrow_mut() = Some(Rc::new(move || {
+            sync_dd_ext();
+            ref_net_ext();
+        }));
+    }
 
-    // Hook up manual Add / Connect button
+    // Async real LAN scan launcher (used on Scan button click and automatically on Preferences open)
+    let start_lan_scan: Rc<dyn Fn()> = {
+        let spin_c = scan_spinner.clone();
+        let btn_c = scan_button.clone();
+        let scanning_c = is_scanning.clone();
+        let disc_c = discovered_docks.clone();
+        let notice_c = status_notice.clone();
+        let ref_c = refresh_net_list.clone();
+        let cb_c = on_devices_refreshed.clone();
+        let sync_dd_c = sync_settings_device_dropdown.clone();
+
+        Rc::new(move || {
+            if scanning_c.get() {
+                return;
+            }
+            scanning_c.set(true);
+            *notice_c.borrow_mut() = None;
+            spin_c.set_visible(true);
+            spin_c.start();
+            btn_c.set_sensitive(false);
+            ref_c();
+
+            let (tx, rx) = async_channel::bounded::<Vec<DiscoveredNetworkDock>>(1);
+            std::thread::spawn(move || {
+                let found = discover_network_docks();
+                let _ = tx.send_blocking(found);
+            });
+
+            let spin_done = spin_c.clone();
+            let btn_done = btn_c.clone();
+            let scanning_done = scanning_c.clone();
+            let disc_done = disc_c.clone();
+            let ref_done = ref_c.clone();
+            let cb_done = cb_c.clone();
+            let sync_dd_done = sync_dd_c.clone();
+
+            glib::spawn_future_local(async move {
+                if let Ok(found) = rx.recv().await {
+                    *disc_done.borrow_mut() = found;
+                }
+                scanning_done.set(false);
+                spin_done.stop();
+                spin_done.set_visible(false);
+                btn_done.set_sensitive(true);
+
+                // If any paired docks exist, refresh hardware state so offline/online changes sync
+                if !WindowState::load().paired_network_decks.is_empty() {
+                    if let Some(ref cb) = cb_done {
+                        cb();
+                    }
+                    sync_dd_done();
+                }
+                ref_done();
+            });
+        })
+    };
+
+    // Kick off a live LAN scan immediately when Preferences opens (never shows stale hardcoded IPs)
+    start_lan_scan();
+
+    // Hook up manual Add / Connect button (probes endpoint first — never pairs dead IPs blindly)
     let man_entry_clone = manual_entry.clone();
-    let hw_m_man = hardware_manager.clone();
-    let cd_man = connected_devices.clone();
+    let add_btn_clone = add_button.clone();
+    let spin_man = scan_spinner.clone();
     let cb_man = on_devices_refreshed.clone();
-    let dd_man = dev_dropdown.clone();
+    let sync_dd_man = sync_settings_device_dropdown.clone();
+    let disc_man = discovered_docks.clone();
+    let notice_man = status_notice.clone();
     let ref_list_man = refresh_net_list.clone();
 
     add_button.connect_clicked(move |_| {
-        let ep = man_entry_clone.text().to_string();
-        let target_ep = if ep.trim().is_empty() {
-            "192.168.50.223:5343".to_string()
-        } else {
-            ep.trim().to_string()
+        let Some(target_ep) = normalize_endpoint(&man_entry_clone.text()) else {
+            return;
         };
 
-        let mut s = WindowState::load();
-        if !s.paired_network_decks.contains(&target_ep) {
-            s.paired_network_decks.push(target_ep);
-            s.save();
-        }
+        add_btn_clone.set_sensitive(false);
+        spin_man.set_visible(true);
+        spin_man.start();
+        *notice_man.borrow_mut() = None;
 
-        let new_devs = hw_m_man.borrow().scan_devices();
-        *cd_man.borrow_mut() = new_devs.clone();
-        let dev_names: Vec<String> = new_devs.iter().map(|d| d.name.clone()).collect();
-        let str_refs: Vec<&str> = dev_names.iter().map(|s| s.as_str()).collect();
-        let str_list = gtk::StringList::new(&str_refs);
-        dd_man.set_model(Some(&str_list));
+        let (tx, rx) = async_channel::bounded::<Option<DiscoveredNetworkDock>>(1);
+        let probe_ep = target_ep.clone();
+        std::thread::spawn(move || {
+            let res = probe_endpoint(&probe_ep, Duration::from_millis(800));
+            let _ = tx.send_blocking(res);
+        });
 
-        if let Some(ref cb) = cb_man {
-            cb();
-        }
+        let entry_done = man_entry_clone.clone();
+        let btn_done = add_btn_clone.clone();
+        let spin_done = spin_man.clone();
+        let cb_done = cb_man.clone();
+        let sync_dd_done = sync_dd_man.clone();
+        let disc_done = disc_man.clone();
+        let notice_done = notice_man.clone();
+        let ref_done = ref_list_man.clone();
 
-        ref_list_man();
-    });
-
-    // Connect scan button action
-    let spin_c = scan_spinner.clone();
-    let btn_c = scan_button.clone();
-    let ref_scan = refresh_net_list.clone();
-    scan_button.connect_clicked(move |_| {
-        spin_c.set_visible(true);
-        spin_c.start();
-        btn_c.set_sensitive(false);
-
-        let spin_done = spin_c.clone();
-        let btn_done = btn_c.clone();
-        let ref_done = ref_scan.clone();
-
-        glib::timeout_add_local_once(std::time::Duration::from_millis(500), move || {
+        glib::spawn_future_local(async move {
+            let probe_res = rx.recv().await.ok().flatten();
             spin_done.stop();
             spin_done.set_visible(false);
             btn_done.set_sensitive(true);
 
+            if let Some(dock) = probe_res {
+                entry_done.set_text("");
+                {
+                    let mut list = disc_done.borrow_mut();
+                    list.retain(|d| d.endpoint != dock.endpoint);
+                    list.push(dock.clone());
+                }
+                let mut s = WindowState::load();
+                if !s
+                    .paired_network_decks
+                    .iter()
+                    .any(|x| normalize_endpoint(x).as_deref() == Some(dock.endpoint.as_str()))
+                {
+                    s.paired_network_decks.push(dock.endpoint.clone());
+                    s.save();
+                }
+                if let Some(ref cb) = cb_done {
+                    cb();
+                }
+                sync_dd_done();
+            } else {
+                *notice_done.borrow_mut() = Some(format!(
+                    "Could not reach {target_ep}. Ensure the Network Dock is powered on and connected to your LAN."
+                ));
+            }
+
             ref_done();
         });
+    });
+
+    // Connect scan button action to real async LAN discovery
+    let scan_trigger = start_lan_scan.clone();
+    scan_button.connect_clicked(move |_| {
+        scan_trigger();
     });
 
     decks_page.add(&network_group);
@@ -752,6 +919,38 @@ pub fn create_settings_window(
         .title("System")
         .icon_name("preferences-system-symbolic")
         .build();
+
+    let appearance_group = PreferencesGroup::builder()
+        .title("Appearance")
+        .description("Choose between Midnight Dark and your desktop system theme")
+        .build();
+
+    let theme_options = gtk::StringList::new(&[
+        "Midnight Dark",
+        "Follow System",
+    ]);
+    let initial_theme_idx = match WindowState::load().app_theme {
+        AppTheme::MidnightDark => 0,
+        AppTheme::System => 1,
+    };
+    let theme_row = ComboRow::builder()
+        .title("Application Theme")
+        .subtitle("Midnight Dark follows your system accent color; Follow System matches your desktop light or dark style")
+        .model(&theme_options)
+        .selected(initial_theme_idx)
+        .build();
+    theme_row.connect_selected_notify(|row| {
+        let theme = match row.selected() {
+            1 => AppTheme::System,
+            _ => AppTheme::MidnightDark,
+        };
+        let mut st = WindowState::load();
+        st.app_theme = theme;
+        st.save();
+        crate::ui::theme::apply_theme(theme);
+    });
+    appearance_group.add(&theme_row);
+    system_page.add(&appearance_group);
 
     let system_group = PreferencesGroup::builder()
         .title("System Integration")
