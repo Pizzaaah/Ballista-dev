@@ -148,7 +148,7 @@ impl PropertyInspector {
         });
 
         let delete_button = Button::from_icon_name("user-trash-symbolic");
-        delete_button.set_tooltip_text(Some("Clear Key Action"));
+        delete_button.set_tooltip_text(Some("Clear Action (Delete / Backspace)"));
         delete_button.add_css_class("flat");
         delete_button.set_sensitive(false);
 

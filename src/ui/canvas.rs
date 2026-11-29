@@ -795,6 +795,7 @@ impl Canvas {
     pub fn new(initial_kind: DeviceKind) -> Self {
         let container = Box::new(Orientation::Vertical, 16);
         container.add_css_class("deck-canvas");
+        container.set_focusable(true);
         container.set_valign(gtk::Align::Center);
         container.set_halign(gtk::Align::Center);
         container.set_vexpand(true);

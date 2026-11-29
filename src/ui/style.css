@@ -79,6 +79,12 @@ headerbar.ballista-headerbar {
     padding: 24px;
 }
 
+.deck-canvas:focus,
+.deck-canvas:focus-visible {
+    outline: none;
+    box-shadow: none;
+}
+
 /* Suppress Libadwaita's raw square :drop(active) outline/box-shadow so every target uses shape-matched indicators */
 .deck-canvas *:drop(active),
 .deck-canvas *:drop(active):focus,

@@ -4250,10 +4250,25 @@ impl MainWindow {
 
         inspector.delete_button.connect_clicked(move |_| {
             let target = *insp_del_key.current_target.borrow();
+            // Protect a Folder's internal Back navigation key from accidental deletion
+            let is_protected_back = {
+                let prof = prof_del_key.borrow();
+                get_target_ref(&prof, target)
+                    .map(|a| a.action_id == "ballista.folder_back")
+                    .unwrap_or(false)
+            };
+            if is_protected_back {
+                return;
+            }
             let dkey = active_device_key_for(&devs_del, &act_del, prof_del_key.borrow().device_kind);
             let slot = format_target_slot(target);
             let scoped_slot = scoped_bridge_slot(&dkey, &slot);
             nh_del_key.destroy_slot(&dkey, &slot);
+            let stamp_prefix = format!("{scoped_slot}#s");
+            BRIDGE_MEDIA_STAMPS.with(|m| {
+                m.borrow_mut()
+                    .retain(|k, _| k != &scoped_slot && !k.starts_with(&stamp_prefix));
+            });
             {
                 let pm = pm_del_key.borrow();
                 pm.bridge.destroy_action(&scoped_slot);
@@ -4276,6 +4291,32 @@ impl MainWindow {
             drop(prof);
             Self::sync_hardware(&devs_del, *act_del.borrow(), &hw_del, &prof_del_key.borrow());
         });
+
+        // Keyboard Shortcut: Delete / BackSpace clears the highlighted Key or Dial action
+        // (safely ignored whenever any text entry / spinbox / search field has keyboard focus)
+        {
+            let key_ctrl = gtk::EventControllerKey::new();
+            let win_kb = window.clone();
+            let insp_kb = inspector.clone();
+            let prof_kb = profile.clone();
+            key_ctrl.connect_key_pressed(move |_ctrl, keyval, _keycode, state| {
+                if !is_delete_shortcut(keyval, state) || is_text_input_focused(&win_kb) {
+                    return glib::Propagation::Proceed;
+                }
+                let target = *insp_kb.current_target.borrow();
+                let eligible = {
+                    let prof = prof_kb.borrow();
+                    can_keyboard_delete_target(target, get_target_ref(&prof, target))
+                };
+                if eligible && insp_kb.delete_button.is_sensitive() {
+                    insp_kb.delete_button.emit_clicked();
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            });
+            window.add_controller(key_ctrl);
+        }
 
         // Populate Dynamic Sidebar using unified helper
         refresh_sidebar();
@@ -4524,6 +4565,7 @@ impl MainWindow {
             key_click.connect_pressed(move |_gesture, n_press, _x, _y| {
                 let prev_target = *insp_ref.current_target.borrow();
                 let new_target = InspectorTarget::Key(idx);
+                can_ref.container.grab_focus();
                 can_ref.select_key(idx);
                 insp_ref.set_target(new_target);
 
@@ -4600,6 +4642,7 @@ impl MainWindow {
         let insp_dial = inspector.clone();
         let prof_dial = profile.clone();
         canvas.set_dial_click_callback(move |dial_idx| {
+            can_dial.container.grab_focus();
             can_dial.select_dial_and_touch(dial_idx);
             insp_dial.set_target(InspectorTarget::Dial(dial_idx));
             let prof = prof_dial.borrow();
@@ -4646,6 +4689,7 @@ impl MainWindow {
         let insp_capsule = inspector.clone();
         let prof_capsule = profile.clone();
         canvas.set_touch_capsule_click_callback(move || {
+            can_capsule.container.grab_focus();
             can_capsule.select_touchscreen_panoramic();
             insp_capsule.set_target(InspectorTarget::Touchscreen);
             let prof = prof_capsule.borrow();
@@ -4970,4 +5014,84 @@ pub fn resolve_possible_ellipsis_path(path_str: &str) -> String {
         }
     }
     path_str.to_string()
+}
+
+fn is_delete_shortcut(keyval: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
+    let blocked_mods = gtk::gdk::ModifierType::CONTROL_MASK
+        | gtk::gdk::ModifierType::ALT_MASK
+        | gtk::gdk::ModifierType::SUPER_MASK
+        | gtk::gdk::ModifierType::META_MASK;
+    if state.intersects(blocked_mods) {
+        return false;
+    }
+    matches!(
+        keyval,
+        gtk::gdk::Key::Delete | gtk::gdk::Key::KP_Delete | gtk::gdk::Key::BackSpace
+    )
+}
+
+fn is_text_input_focused(window: &adw::ApplicationWindow) -> bool {
+    let mut cur = gtk::prelude::GtkWindowExt::focus(window);
+    while let Some(w) = cur {
+        if w.is::<gtk::Editable>()
+            || w.is::<gtk::Text>()
+            || w.is::<gtk::TextView>()
+            || w.is::<gtk::SpinButton>()
+            || w.is::<adw::EntryRow>()
+            || w.is::<adw::PasswordEntryRow>()
+        {
+            return true;
+        }
+        cur = w.parent();
+    }
+    false
+}
+
+fn can_keyboard_delete_target(target: InspectorTarget, action: Option<&KeyAction>) -> bool {
+    if !matches!(target, InspectorTarget::Key(_) | InspectorTarget::Dial(_)) {
+        return false;
+    }
+    match action {
+        Some(act) => act.action_id != "ballista.folder_back",
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod keyboard_delete_tests {
+    use super::*;
+
+    #[test]
+    fn delete_and_backspace_shortcuts_respect_modifiers() {
+        let none = gtk::gdk::ModifierType::empty();
+        assert!(is_delete_shortcut(gtk::gdk::Key::Delete, none));
+        assert!(is_delete_shortcut(gtk::gdk::Key::KP_Delete, none));
+        assert!(is_delete_shortcut(gtk::gdk::Key::BackSpace, none));
+        assert!(!is_delete_shortcut(gtk::gdk::Key::a, none));
+        assert!(!is_delete_shortcut(
+            gtk::gdk::Key::Delete,
+            gtk::gdk::ModifierType::CONTROL_MASK
+        ));
+        assert!(!is_delete_shortcut(
+            gtk::gdk::Key::BackSpace,
+            gtk::gdk::ModifierType::ALT_MASK
+        ));
+    }
+
+    #[test]
+    fn keyboard_delete_allows_keys_and_dials_only_and_protects_folder_back() {
+        let scene = KeyAction::new(
+            "com_oparada_BallistaOBS",
+            "OBS Studio",
+            "com_oparada_BallistaOBS::SceneAction",
+            "Scene",
+        );
+        let folder_back = KeyAction::new("ballista", "Ballista", "ballista.folder_back", "Back");
+
+        assert!(can_keyboard_delete_target(InspectorTarget::Key(0), Some(&scene)));
+        assert!(can_keyboard_delete_target(InspectorTarget::Dial(1), Some(&scene)));
+        assert!(!can_keyboard_delete_target(InspectorTarget::Touchscreen, Some(&scene)));
+        assert!(!can_keyboard_delete_target(InspectorTarget::Key(0), None));
+        assert!(!can_keyboard_delete_target(InspectorTarget::Key(0), Some(&folder_back)));
+    }
 }
