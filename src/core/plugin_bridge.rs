@@ -1,7 +1,7 @@
 use std::process::{Command, Stdio, Child, ChildStdin};
 use std::io::{BufReader, BufRead, Write};
 use std::sync::{Arc, Mutex};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use serde::{Serialize, Deserialize};
 
@@ -297,10 +297,31 @@ fn normalize_bridge_event(event: BridgeEvent) -> Option<BridgeEvent> {
     }
 }
 
+/// Computes a lightweight content/identity stamp for a native plugin executable so in-place
+/// marketplace updates (`inode`, `size`, or `mtime` changes) trigger an automatic hot-restart.
+pub fn binary_file_stamp(path: &Path) -> Option<(u64, u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    Some((ino, meta.len(), mtime_ns))
+}
+
 struct NativeProcessHandle {
     stdin: ChildStdin,
     child: Child,
     binary_path: PathBuf,
+    binary_stamp: Option<(u64, u64, u128)>,
 }
 
 #[derive(Clone)]
@@ -308,6 +329,7 @@ pub struct PluginBridge {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     child: Arc<Mutex<Option<Child>>>,
     native_plugins: Arc<Mutex<HashMap<String, NativeProcessHandle>>>,
+    restarted_plugins: Arc<Mutex<HashSet<String>>>,
     slot_owners: Arc<Mutex<HashMap<String, String>>>,
     event_callback: Arc<Mutex<Option<BridgeEventCallback>>>,
     pending_events: Arc<Mutex<Vec<BridgeEvent>>>,
@@ -319,10 +341,20 @@ impl PluginBridge {
             stdin: Arc::new(Mutex::new(None)),
             child: Arc::new(Mutex::new(None)),
             native_plugins: Arc::new(Mutex::new(HashMap::new())),
+            restarted_plugins: Arc::new(Mutex::new(HashSet::new())),
             slot_owners: Arc::new(Mutex::new(HashMap::new())),
             event_callback: Arc::new(Mutex::new(None)),
             pending_events: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Consumes and returns `true` if `plugin_id` was hot-restarted (e.g. after an in-app Store
+    /// update replaced its binary on disk) and its active slots need to be re-synced.
+    pub fn take_restarted_plugin(&self, plugin_id: &str) -> bool {
+        self.restarted_plugins
+            .lock()
+            .map(|mut set| set.remove(plugin_id))
+            .unwrap_or(false)
     }
 
     pub fn set_event_callback<F>(&self, cb: F)
@@ -486,11 +518,18 @@ impl PluginBridge {
             }
         }
 
-        // If already running from the exact same binary and alive, just re-send init_plugin
+        let current_stamp = binary_file_stamp(binary_path);
+
+        // If already running from the exact same unmodified binary and alive, just re-send init_plugin.
+        // If the binary on disk changed (e.g. Market update), terminate the stale child and hot-restart.
+        let mut was_restarted = false;
         if let Ok(mut natives) = self.native_plugins.lock() {
             if let Some(existing) = natives.get_mut(plugin_id) {
                 let alive = existing.child.try_wait().ok().flatten().is_none();
-                if alive && existing.binary_path == binary_path {
+                let same_binary = existing.binary_path == binary_path
+                    && existing.binary_stamp.is_some()
+                    && existing.binary_stamp == current_stamp;
+                if alive && same_binary {
                     Self::write_cmd_to_stdin(
                         &mut existing.stdin,
                         &BridgeCommand {
@@ -502,9 +541,25 @@ impl PluginBridge {
                     );
                     return Ok(());
                 }
+                tracing::info!(
+                    "Restarting updated/exited Native Ballista plugin '{}' ({})",
+                    plugin_id,
+                    binary_path.display()
+                );
+                if alive {
+                    Self::write_cmd_to_stdin(
+                        &mut existing.stdin,
+                        &BridgeCommand {
+                            cmd: "shutdown".into(),
+                            plugin_id: Some(plugin_id.into()),
+                            ..Default::default()
+                        },
+                    );
+                }
                 let _ = existing.child.kill();
                 let _ = existing.child.wait();
                 natives.remove(plugin_id);
+                was_restarted = true;
             }
         }
 
@@ -570,8 +625,14 @@ impl PluginBridge {
                     stdin,
                     child,
                     binary_path: binary_path.to_path_buf(),
+                    binary_stamp: current_stamp,
                 },
             );
+        }
+        if was_restarted {
+            if let Ok(mut restarted) = self.restarted_plugins.lock() {
+                restarted.insert(plugin_id.to_string());
+            }
         }
 
         let cb_lock = self.event_callback.clone();
@@ -999,5 +1060,37 @@ mod tests {
             serde_json::from_str(r##"{"title":"","font_family":"Cantarell","font_size":11,"text_color":"#ffffff","bg_color":null,"vertical_align":"Bottom","icon_path":null}"##)
                 .expect("legacy appearance without custom_icon_override");
         assert!(!app.custom_icon_override);
+    }
+
+    #[test]
+    fn binary_file_stamp_detects_in_place_replacement() {
+        let dir = std::env::temp_dir().join(format!(
+            "ballista_stamp_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("plugin-bin");
+
+        std::fs::write(&bin, b"v1.0.0-binary").unwrap();
+        let s1 = binary_file_stamp(&bin).expect("stamp v1");
+
+        // Replacing the file via remove+write (matching download_and_extract_plugin) changes stamp
+        std::fs::remove_file(&bin).unwrap();
+        std::fs::write(&bin, b"v1.0.2-updated-binary-payload").unwrap();
+        let s2 = binary_file_stamp(&bin).expect("stamp v2");
+        assert_ne!(s1, s2);
+
+        let bridge = PluginBridge::new();
+        assert!(!bridge.take_restarted_plugin("com_example_Test"));
+        bridge
+            .restarted_plugins
+            .lock()
+            .unwrap()
+            .insert("com_example_Test".into());
+        assert!(bridge.take_restarted_plugin("com_example_Test"));
+        assert!(!bridge.take_restarted_plugin("com_example_Test"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

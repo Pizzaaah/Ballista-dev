@@ -1868,6 +1868,93 @@ impl MainWindow {
                             if upgraded_active_gui {
                                 gui_preview_dirty = true;
                             }
+
+                            // If this native plugin just hot-restarted (e.g. after an in-app Store update),
+                            // re-register ONLY its active slots across all connected decks so keys/dials
+                            // re-render immediately from the new binary with zero app restart.
+                            let was_hot_restarted = pm_bridge.borrow().bridge.take_restarted_plugin(&plugin_id);
+                            if was_hot_restarted {
+                                tracing::info!(
+                                    "Hot-restarted plugin '{}' ready — re-syncing active slots across connected decks",
+                                    plugin_id
+                                );
+                                let active_gui_key = active_device_key_for(
+                                    &devs_bridge,
+                                    &act_bridge,
+                                    prof_bridge.borrow().device_kind,
+                                );
+                                let mut device_profiles: Vec<(String, Profile)> = Vec::new();
+                                device_profiles.push((active_gui_key.clone(), prof_bridge.borrow().clone()));
+                                {
+                                    let devs = devs_bridge.borrow();
+                                    let active_map = act_by_dev_bridge.borrow();
+                                    let all_profs = profs_bridge.borrow();
+                                    for dev in devs.iter() {
+                                        let dkey = dev.stable_key();
+                                        if dkey == active_gui_key {
+                                            continue;
+                                        }
+                                        if let Some(p_idx) = find_profile_idx_for_device(
+                                            &all_profs,
+                                            &active_map,
+                                            &dkey,
+                                            dev.kind,
+                                        ) {
+                                            device_profiles.push((dkey, all_profs[p_idx].clone()));
+                                        }
+                                    }
+                                }
+                                let pm = pm_bridge.borrow();
+                                for (dkey, prof) in device_profiles {
+                                    if let Some(page) = prof.current_page() {
+                                        for (k, act) in &page.keys {
+                                            if act.plugin_id == plugin_id {
+                                                let scoped = scoped_bridge_slot(&dkey, &format!("key_{k}"));
+                                                let prefix = format!("{scoped}#");
+                                                BRIDGE_MEDIA_STAMPS.with(|m| {
+                                                    m.borrow_mut().retain(|slot_k, _| !slot_k.starts_with(&prefix));
+                                                });
+                                                pm.bridge.create_action(
+                                                    &scoped,
+                                                    &act.plugin_id,
+                                                    &act.action_id,
+                                                    act.merged_settings_json(),
+                                                );
+                                            }
+                                        }
+                                        for (d, act) in &page.dial_actions {
+                                            if act.plugin_id == plugin_id {
+                                                let scoped = scoped_bridge_slot(&dkey, &format!("dial_{d}"));
+                                                let prefix = format!("{scoped}#");
+                                                BRIDGE_MEDIA_STAMPS.with(|m| {
+                                                    m.borrow_mut().retain(|slot_k, _| !slot_k.starts_with(&prefix));
+                                                });
+                                                pm.bridge.create_action(
+                                                    &scoped,
+                                                    &act.plugin_id,
+                                                    &act.action_id,
+                                                    act.merged_settings_json(),
+                                                );
+                                            }
+                                        }
+                                        if let Some(ref act) = page.touchscreen_action {
+                                            if act.plugin_id == plugin_id {
+                                                let scoped = scoped_bridge_slot(&dkey, "touchscreen");
+                                                let prefix = format!("{scoped}#");
+                                                BRIDGE_MEDIA_STAMPS.with(|m| {
+                                                    m.borrow_mut().retain(|slot_k, _| !slot_k.starts_with(&prefix));
+                                                });
+                                                pm.bridge.create_action(
+                                                    &scoped,
+                                                    &act.plugin_id,
+                                                    &act.action_id,
+                                                    act.merged_settings_json(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         crate::core::plugin_bridge::BridgeEvent::PluginSettingsRows { plugin_id, rows } => {
                             pm_bridge.borrow().set_live_plugin_settings_rows(&plugin_id, rows.clone());
