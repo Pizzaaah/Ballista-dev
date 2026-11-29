@@ -35,6 +35,8 @@ pub struct KeyAppearance {
     pub bottom_label: Option<String>,
     #[serde(default)]
     pub custom_title_override: bool,
+    #[serde(default)]
+    pub custom_icon_override: bool,
 }
 
 fn default_show_title() -> bool {
@@ -61,6 +63,7 @@ impl Default for KeyAppearance {
             center_label: None,
             bottom_label: None,
             custom_title_override: false,
+            custom_icon_override: false,
         }
     }
 }

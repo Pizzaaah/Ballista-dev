@@ -67,6 +67,8 @@ pub struct PluginActionInfo {
     pub config_rows: Vec<ActionConfigRow>,
     #[serde(default)]
     pub caps: Option<crate::native_sdk::TargetCaps>,
+    #[serde(default)]
+    pub states: Vec<super::plugin_bridge::BridgeActionStateMeta>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -258,6 +260,7 @@ impl PluginManager {
                         icon_name_or_file: icon,
                         config_rows: Vec::new(),
                         caps,
+                        states: am.states.clone(),
                     });
                 }
                 plugin.actions = updated_actions;
@@ -530,12 +533,31 @@ impl PluginManager {
                                                     dials: surfs.iter().any(|s| s == "dials" || s == "dial"),
                                                     touchscreen: surfs.iter().any(|s| s == "touchscreen" || s == "touch"),
                                                 });
+                                                let states_meta: Vec<super::plugin_bridge::BridgeActionStateMeta> = a
+                                                    .get("states")
+                                                    .and_then(|v| v.as_array())
+                                                    .map(|arr| {
+                                                        arr.iter()
+                                                            .filter_map(|item| {
+                                                                if let Some(s) = item.as_str() {
+                                                                    Some(super::plugin_bridge::BridgeActionStateMeta {
+                                                                        label: s.to_string(),
+                                                                        default_icon: String::new(),
+                                                                    })
+                                                                } else {
+                                                                    serde_json::from_value(item.clone()).ok()
+                                                                }
+                                                            })
+                                                            .collect()
+                                                    })
+                                                    .unwrap_or_default();
                                                 actions.push(PluginActionInfo {
                                                     id: a_id.to_string(),
                                                     name: a_name,
                                                     icon_name_or_file: icon_str,
                                                     config_rows: Vec::new(),
                                                     caps,
+                                                    states: states_meta,
                                                 });
                                             }
                                         }
@@ -580,6 +602,7 @@ impl PluginManager {
                                                         icon_name_or_file: icon_str,
                                                         config_rows,
                                                         caps: None,
+                                                        states: Vec::new(),
                                                     });
                                                 }
                                             }
@@ -596,6 +619,7 @@ impl PluginManager {
                                                 icon_name_or_file: icon_str,
                                                 config_rows: Vec::new(),
                                                 caps: None,
+                                                states: Vec::new(),
                                             });
                                         } else {
                                             let icon_str = find_action_icon(&p, "action");
@@ -605,6 +629,7 @@ impl PluginManager {
                                                 icon_name_or_file: icon_str,
                                                 config_rows: Vec::new(),
                                                 caps: None,
+                                                states: Vec::new(),
                                             });
                                         }
                                     }
@@ -1009,6 +1034,35 @@ impl PluginManager {
             }
         };
 
+        // 0. Prefer explicit multi-state metadata declared by native / bridge plugins
+        let full_id = format!("{plugin_id}::{action_stem}");
+        if let Some(act_meta) = plugin.actions.iter().find(|a| {
+            a.id == action_stem
+                || a.id == full_id
+                || a.id.rsplit("::").next() == Some(action_stem)
+        }) {
+            if act_meta.states.len() > 1 {
+                return act_meta
+                    .states
+                    .iter()
+                    .map(|st| {
+                        let icon = if !st.default_icon.is_empty()
+                            && Path::new(&st.default_icon).exists()
+                        {
+                            Some(st.default_icon.clone())
+                        } else {
+                            None
+                        };
+                        let mut app = KeyAppearance::default();
+                        app.title = String::new();
+                        app.show_title = true;
+                        app.icon_path = icon;
+                        app
+                    })
+                    .collect();
+            }
+        }
+
         let assets = plugin.path.join("assets");
         if !assets.exists() {
             let mut app = KeyAppearance::default();
@@ -1132,6 +1186,24 @@ impl PluginManager {
             for act in &plugin.actions {
                 if act.id == action_id || act.id.ends_with(action_id) || action_id.ends_with(&act.id) {
                     return act.config_rows.clone();
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn get_action_states_meta(
+        &self,
+        plugin_id: &str,
+        action_id: &str,
+    ) -> Vec<super::plugin_bridge::BridgeActionStateMeta> {
+        let stem = action_id.rsplit("::").next().unwrap_or(action_id);
+        if let Some(plugin) = self.plugins.get(plugin_id) {
+            for act in &plugin.actions {
+                if act.id == action_id
+                    || act.id.rsplit("::").next() == Some(stem)
+                {
+                    return act.states.clone();
                 }
             }
         }

@@ -1528,8 +1528,9 @@ impl MainWindow {
                 let slot = format_target_slot(target);
                 let scoped_slot = scoped_bridge_slot(&dkey, &slot);
                 nh_assign.destroy_slot(&dkey, &slot);
+                let stamp_prefix = format!("{scoped_slot}#s");
                 BRIDGE_MEDIA_STAMPS.with(|m| {
-                    m.borrow_mut().remove(&scoped_slot);
+                    m.borrow_mut().retain(|k, _| k != &scoped_slot && !k.starts_with(&stamp_prefix));
                 });
                 {
                     let pm = pm_assign.borrow();
@@ -1550,7 +1551,10 @@ impl MainWindow {
                     }
                 } else {
                     let action_stem = sel.action_id.split("::").last().unwrap_or(&sel.action_id);
-                    let states = pm_assign.borrow().resolve_action_states(&sel.plugin_id, action_stem);
+                    let mut states = pm_assign.borrow().resolve_action_states(&sel.plugin_id, action_stem);
+                    if !matches!(target, InspectorTarget::Key(_)) && states.len() > 1 {
+                        states.truncate(1);
+                    }
                     if !states.is_empty() {
                         action.appearance = states[0].clone();
                         action.states = states;
@@ -1645,6 +1649,17 @@ impl MainWindow {
             let _ = bridge_sender.send_blocking(event);
         });
 
+        // Push live Ballista/system accent color changes to all running native plugins
+        {
+            let bridge_accent = plugin_manager.borrow().bridge.clone();
+            let initial_accent = crate::ui::theme::accent_hex();
+            bridge_accent.broadcast_accent_color(&initial_accent);
+            adw::StyleManager::default().connect_accent_color_rgba_notify(move |_| {
+                let hex = crate::ui::theme::accent_hex();
+                bridge_accent.broadcast_accent_color(&hex);
+            });
+        }
+
         let prof_bridge = profile.clone();
         let profs_bridge = profiles.clone();
         let act_by_dev_bridge = active_by_device.clone();
@@ -1683,6 +1698,10 @@ impl MainWindow {
                 let mut latest_config_rows: HashMap<
                     String,
                     Vec<crate::core::plugin_bridge::BridgeConfigRow>,
+                > = HashMap::new();
+                let mut latest_live_frames: HashMap<
+                    String,
+                    (std::sync::Arc<Vec<u8>>, u32, u32),
                 > = HashMap::new();
 
                 for event in batch {
@@ -1801,7 +1820,54 @@ impl MainWindow {
                                 let mut pm = pm_bridge.borrow_mut();
                                 pm.apply_bridge_plugin_metadata(&plugin_id, &plugin_name, has_settings, &actions);
                             }
+                            // Auto-upgrade any existing saved keys for this plugin that declared multi-state metadata
+                            let mut upgraded_active_gui = false;
+                            let upgrade_profile_states = |prof: &mut Profile| -> bool {
+                                let mut changed = false;
+                                for page in &mut prof.pages {
+                                    for act in page.keys.values_mut() {
+                                        if act.plugin_id != plugin_id {
+                                            continue;
+                                        }
+                                        let stem = act.action_id.rsplit("::").next().unwrap_or(&act.action_id);
+                                        if let Some(meta) = actions.iter().find(|a| {
+                                            a.action_id == act.action_id
+                                                || a.action_id.rsplit("::").next() == Some(stem)
+                                        }) {
+                                            let desired_len = meta.states.len().max(1);
+                                            if desired_len > 1 && act.states.len() < desired_len {
+                                                if act.states.is_empty() {
+                                                    act.states.push(act.appearance.clone());
+                                                }
+                                                while act.states.len() < desired_len {
+                                                    let mut st_app = crate::models::KeyAppearance::default();
+                                                    st_app.title = String::new();
+                                                    st_app.show_title = true;
+                                                    act.states.push(st_app);
+                                                }
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                changed
+                            };
+                            if upgrade_profile_states(&mut prof_bridge.borrow_mut()) {
+                                upgraded_active_gui = true;
+                                need_persist_gui = true;
+                            }
+                            {
+                                let mut list = profs_bridge.borrow_mut();
+                                for p in list.iter_mut() {
+                                    if upgrade_profile_states(p) {
+                                        need_persist_bg = true;
+                                    }
+                                }
+                            }
                             need_sidebar_refresh = true;
+                            if upgraded_active_gui {
+                                gui_preview_dirty = true;
+                            }
                         }
                         crate::core::plugin_bridge::BridgeEvent::PluginSettingsRows { plugin_id, rows } => {
                             pm_bridge.borrow().set_live_plugin_settings_rows(&plugin_id, rows.clone());
@@ -1811,7 +1877,15 @@ impl MainWindow {
                                 }
                             }
                         }
-                        crate::core::plugin_bridge::BridgeEvent::SetMedia { slot, media_path, size, .. } => {
+                        crate::core::plugin_bridge::BridgeEvent::DecodedFrame {
+                            slot,
+                            width,
+                            height,
+                            rgba,
+                        } => {
+                            latest_live_frames.insert(slot, (rgba, width, height));
+                        }
+                        crate::core::plugin_bridge::BridgeEvent::SetMedia { slot, media_path, size, state, .. } => {
                             let new_icon = if media_path.is_empty() {
                                 None
                             } else {
@@ -1827,26 +1901,37 @@ impl MainWindow {
                                 prof_bridge.borrow().device_kind,
                             );
                             let (opt_dkey, base_slot) = split_bridge_slot(&slot);
-                            let stamp_key = scoped_bridge_slot(
+                            let base_stamp_key = scoped_bridge_slot(
                                 opt_dkey.unwrap_or(&active_gui_key),
                                 base_slot,
                             );
                             apply_bridge_slot_update(
                                 &slot,
                                 &mut |action| {
-                                    let target_scale = new_pct.unwrap_or(action.appearance.icon_scale);
+                                    if action.states.is_empty() {
+                                        action.states.push(action.appearance.clone());
+                                    }
+                                    let cur_st = action.current_state.min(action.states.len().saturating_sub(1));
+                                    let target_st = match state {
+                                        Some(s) if s < action.states.len() => s,
+                                        Some(_) => return false,
+                                        None => cur_st,
+                                    };
+                                    // Never overwrite a state where the user explicitly chose a custom icon
+                                    if action.states[target_st].custom_icon_override {
+                                        return false;
+                                    }
+                                    let is_active_state = target_st == cur_st;
+                                    let target_scale = new_pct.unwrap_or(action.states[target_st].icon_scale);
+                                    let stamp_key = format!("{base_stamp_key}#s{target_st}");
                                     let prev_stamp = BRIDGE_MEDIA_STAMPS
                                         .with(|m| m.borrow().get(&stamp_key).cloned());
-                                    let cur_st = action.current_state;
-                                    let state_matches = if cur_st < action.states.len() {
-                                        action.states[cur_st].icon_path == new_icon
-                                            && action.states[cur_st].icon_scale == target_scale
-                                    } else {
-                                        true
-                                    };
-                                    let same_appearance = action.appearance.icon_path == new_icon
-                                        && action.appearance.icon_scale == target_scale
-                                        && state_matches;
+                                    let state_matches = action.states[target_st].icon_path == new_icon
+                                        && action.states[target_st].icon_scale == target_scale;
+                                    let same_appearance = state_matches
+                                        && (!is_active_state
+                                            || (action.appearance.icon_path == new_icon
+                                                && action.appearance.icon_scale == target_scale));
                                     let same_file = prev_stamp
                                         .as_ref()
                                         .map(|(p, sc, st)| {
@@ -1856,19 +1941,20 @@ impl MainWindow {
                                     if same_appearance && same_file {
                                         return false;
                                     }
-                                    action.appearance.icon_path = new_icon.clone();
-                                    action.appearance.icon_scale = target_scale;
-                                    if cur_st < action.states.len() {
-                                        action.states[cur_st].icon_path = new_icon.clone();
-                                        action.states[cur_st].icon_scale = target_scale;
+                                    action.states[target_st].icon_path = new_icon.clone();
+                                    action.states[target_st].icon_scale = target_scale;
+                                    if is_active_state {
+                                        action.appearance.icon_path = new_icon.clone();
+                                        action.appearance.icon_scale = target_scale;
                                     }
                                     BRIDGE_MEDIA_STAMPS.with(|m| {
                                         m.borrow_mut().insert(
-                                            stamp_key.clone(),
+                                            stamp_key,
                                             (new_icon.clone(), target_scale, new_stamp),
                                         );
                                     });
-                                    true
+                                    // Only trigger visible canvas/HW refresh if we modified the active state
+                                    is_active_state
                                 },
                                 true,
                             );
@@ -1989,6 +2075,9 @@ impl MainWindow {
                             apply_bridge_slot_update(
                                 &slot,
                                 &mut |action| {
+                                    if action.active_appearance().custom_icon_override {
+                                        return false;
+                                    }
                                     let mut changed = false;
                                     if action.appearance.bg_color != hex_color {
                                         action.appearance.bg_color = hex_color.clone();
@@ -2079,6 +2168,12 @@ impl MainWindow {
                             insp_bridge.update_preview_only(act);
                         }
                     }
+                } else if gui_preview_dirty {
+                    let prof = prof_bridge.borrow();
+                    let cur_target = *insp_bridge.current_target.borrow();
+                    if let Some(act) = get_target_ref(&prof, cur_target) {
+                        insp_bridge.set_key_action(Some(act));
+                    }
                 }
 
                 if need_persist_gui {
@@ -2106,6 +2201,86 @@ impl MainWindow {
                                     &slot_name,
                                 );
                             }
+                        }
+                    }
+                }
+
+                // High-frequency volatile live frames (SetFrame): zero disk persistence,
+                // zero full-page GTK re-render, zero texture-cache churn, direct single-slot USB push.
+                if !latest_live_frames.is_empty() {
+                    let active_gui_key = active_device_key_for(
+                        &devs_bridge,
+                        &act_bridge,
+                        prof_bridge.borrow().device_kind,
+                    );
+                    let cur_target = *insp_bridge.current_target.borrow();
+                    let hw = hw_bridge.borrow();
+                    for (raw_slot, (rgba, width, height)) in latest_live_frames {
+                        let (opt_dkey, base_slot) = split_bridge_slot(&raw_slot);
+                        let dkey = opt_dkey.unwrap_or(&active_gui_key);
+                        let is_gui = dkey == active_gui_key;
+                        let target = parse_slot_target(base_slot);
+
+                        let target_dev = devs_bridge
+                            .borrow()
+                            .iter()
+                            .find(|d| d.stable_key() == dkey)
+                            .cloned();
+
+                        // Cross-page & custom-icon guard: only paint if slot still hosts an active
+                        // plugin action AND its active state does NOT have a user-chosen custom icon.
+                        let valid_slot = if is_gui {
+                            let prof = prof_bridge.borrow();
+                            get_target_ref(&prof, target)
+                                .map(|a| {
+                                    !a.plugin_id.is_empty()
+                                        && a.plugin_id != "system"
+                                        && !a.active_appearance().custom_icon_override
+                                })
+                                .unwrap_or(false)
+                        } else {
+                            let target_kind = target_dev
+                                .as_ref()
+                                .map(|d| d.kind)
+                                .unwrap_or_else(|| prof_bridge.borrow().device_kind);
+                            let list = profs_bridge.borrow();
+                            find_profile_idx_for_device(
+                                &list,
+                                &act_by_dev_bridge.borrow(),
+                                dkey,
+                                target_kind,
+                            )
+                            .and_then(|idx| get_target_ref(&list[idx], target))
+                            .map(|a| {
+                                !a.plugin_id.is_empty()
+                                    && a.plugin_id != "system"
+                                    && !a.active_appearance().custom_icon_override
+                            })
+                            .unwrap_or(false)
+                        };
+                        if !valid_slot {
+                            continue;
+                        }
+
+                        if is_gui {
+                            if let Some(tex) = canvas_bridge
+                                .update_live_slot_frame(base_slot, &rgba, width, height)
+                            {
+                                if target == cur_target {
+                                    insp_bridge.update_live_preview_texture(&tex);
+                                }
+                            }
+                        }
+
+                        if let Some(dev) = target_dev {
+                            hw.push_live_frame(
+                                &dev.dev_path,
+                                dev.kind,
+                                base_slot,
+                                rgba,
+                                width,
+                                height,
+                            );
                         }
                     }
                 }
@@ -3672,7 +3847,37 @@ impl MainWindow {
                         {
                             let mut p = prof_c.borrow_mut();
                             if let Some(page) = p.current_page_mut() {
-                                mutate_target_appearance(page, target, st, |app| app.icon_path = Some(path_str.clone()));
+                                let is_plugin_action = match target {
+                                    InspectorTarget::Key(k) => page
+                                        .keys
+                                        .get(&k)
+                                        .map(|a| !a.plugin_id.is_empty() && a.plugin_id != "system")
+                                        .unwrap_or(false),
+                                    InspectorTarget::Dial(d) => page
+                                        .dial_actions
+                                        .get(&d)
+                                        .map(|a| !a.plugin_id.is_empty() && a.plugin_id != "system")
+                                        .unwrap_or(false),
+                                    InspectorTarget::Touchscreen => page
+                                        .touchscreen_action
+                                        .as_ref()
+                                        .map(|a| !a.plugin_id.is_empty() && a.plugin_id != "system")
+                                        .unwrap_or(false),
+                                };
+                                mutate_target_appearance(page, target, st, |app| {
+                                    app.icon_path = Some(path_str.clone());
+                                    app.custom_icon_override = true;
+                                    // Clear plugin-managed bg tint & auto-labels so custom icon renders cleanly
+                                    if is_plugin_action {
+                                        app.bg_color = None;
+                                        if !app.custom_title_override {
+                                            app.title.clear();
+                                            app.top_label = None;
+                                            app.center_label = None;
+                                            app.bottom_label = None;
+                                        }
+                                    }
+                                });
                             }
                         }
                         persist_c();
@@ -3699,22 +3904,59 @@ impl MainWindow {
         let hw_rst_icon = hardware_manager.clone();
         let devs_rst_icon = connected_devices.clone();
         let act_rst_icon = active_device_idx.clone();
+        let pm_rst_icon = plugin_manager.clone();
         let persist_rst_icon = persist_profiles.clone();
 
         inspector.clear_icon_btn.connect_clicked(move |_| {
             let target = *insp_rst_icon.current_target.borrow();
             let st = insp_rst_icon.selected_state_idx.get();
+            let mut is_plugin_action = false;
             {
                 let mut p = prof_rst_icon.borrow_mut();
                 if let Some(page) = p.current_page_mut() {
-                    mutate_target_appearance(page, target, st, |app| app.icon_path = None);
+                    is_plugin_action = match target {
+                        InspectorTarget::Key(k) => page
+                            .keys
+                            .get(&k)
+                            .map(|a| !a.plugin_id.is_empty() && a.plugin_id != "system")
+                            .unwrap_or(false),
+                        InspectorTarget::Dial(d) => page
+                            .dial_actions
+                            .get(&d)
+                            .map(|a| !a.plugin_id.is_empty() && a.plugin_id != "system")
+                            .unwrap_or(false),
+                        InspectorTarget::Touchscreen => page
+                            .touchscreen_action
+                            .as_ref()
+                            .map(|a| !a.plugin_id.is_empty() && a.plugin_id != "system")
+                            .unwrap_or(false),
+                    };
+                    mutate_target_appearance(page, target, st, |app| {
+                        app.icon_path = None;
+                        app.custom_icon_override = false;
+                    });
                 }
             }
             persist_rst_icon();
-            insp_rst_icon.preview_icon.set_visible(false);
             let p = prof_rst_icon.borrow();
+            let act_opt = p.current_page().and_then(|pg| match target {
+                InspectorTarget::Key(k) => pg.keys.get(&k),
+                InspectorTarget::Dial(d) => pg.dial_actions.get(&d),
+                InspectorTarget::Touchscreen => pg.touchscreen_action.as_ref(),
+            });
+            insp_rst_icon.set_key_action(act_opt);
             canvas_rst_icon.render_profile_page(&p);
+            let dev_kind = p.device_kind;
             drop(p);
+            if is_plugin_action {
+                let dkey = active_device_key_for(&devs_rst_icon, &act_rst_icon, dev_kind);
+                let slot = format_target_slot(target);
+                let scoped_slot = scoped_bridge_slot(&dkey, &slot);
+                BRIDGE_MEDIA_STAMPS.with(|m| {
+                    m.borrow_mut().remove(&format!("{scoped_slot}#s{st}"));
+                });
+                pm_rst_icon.borrow().bridge.refresh_slot(&scoped_slot);
+            }
             Self::sync_hardware(&devs_rst_icon, *act_rst_icon.borrow(), &hw_rst_icon, &prof_rst_icon.borrow());
         });
 
@@ -4590,14 +4832,20 @@ fn sync_device_runtime(
                 && !native_host.is_native_plugin(&act.plugin_id)
             {
                 let scoped = scoped_bridge_slot(device_key, &format!("key_{k}"));
-                let app = act.active_appearance();
-                let stamp = app
-                    .icon_path
-                    .as_deref()
-                    .and_then(super::canvas::file_content_stamp);
+                let states_slice: Vec<&crate::models::KeyAppearance> = if act.states.is_empty() {
+                    vec![&act.appearance]
+                } else {
+                    act.states.iter().collect()
+                };
                 BRIDGE_MEDIA_STAMPS.with(|m| {
-                    m.borrow_mut()
-                        .insert(scoped.clone(), (app.icon_path.clone(), app.icon_scale, stamp));
+                    let mut map = m.borrow_mut();
+                    for (si, app) in states_slice.iter().enumerate() {
+                        let stamp = app
+                            .icon_path
+                            .as_deref()
+                            .and_then(super::canvas::file_content_stamp);
+                        map.insert(format!("{scoped}#s{si}"), (app.icon_path.clone(), app.icon_scale, stamp));
+                    }
                 });
                 pm.bridge.create_action(
                     &scoped,
@@ -4620,7 +4868,7 @@ fn sync_device_runtime(
                     .and_then(super::canvas::file_content_stamp);
                 BRIDGE_MEDIA_STAMPS.with(|m| {
                     m.borrow_mut()
-                        .insert(scoped.clone(), (app.icon_path.clone(), app.icon_scale, stamp));
+                        .insert(format!("{scoped}#s0"), (app.icon_path.clone(), app.icon_scale, stamp));
                 });
                 pm.bridge.create_action(
                     &scoped,
@@ -4643,7 +4891,7 @@ fn sync_device_runtime(
                     .and_then(super::canvas::file_content_stamp);
                 BRIDGE_MEDIA_STAMPS.with(|m| {
                     m.borrow_mut()
-                        .insert(scoped.clone(), (app.icon_path.clone(), app.icon_scale, stamp));
+                        .insert(format!("{scoped}#s0"), (app.icon_path.clone(), app.icon_scale, stamp));
                 });
                 pm.bridge.create_action(
                     &scoped,

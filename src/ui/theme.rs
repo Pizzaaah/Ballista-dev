@@ -143,6 +143,21 @@ pub fn accent_rgba() -> (f64, f64, f64) {
     (rgba.red() as f64, rgba.green() as f64, rgba.blue() as f64)
 }
 
+/// Returns the live system/Ballista accent color as a `#RRGGBB` hex string (safe from any thread).
+pub fn accent_hex() -> String {
+    if gtk::is_initialized_main_thread() {
+        let (r, g, b) = accent_rgba();
+        format!(
+            "#{:02x}{:02x}{:02x}",
+            (r * 255.0).round().clamp(0.0, 255.0) as u8,
+            (g * 255.0).round().clamp(0.0, 255.0) as u8,
+            (b * 255.0).round().clamp(0.0, 255.0) as u8
+        )
+    } else {
+        "#9146ff".to_string()
+    }
+}
+
 /// Returns a slightly brightened variant of the live system accent color for pressed/drop highlights.
 pub fn accent_bright_rgba() -> (f64, f64, f64) {
     let (r, g, b) = accent_rgba();

@@ -232,10 +232,18 @@ pub enum HardwareEvent {
     DeviceLost { dev_path: PathBuf },
 }
 
+struct PendingLiveFrame {
+    kind: DeviceKind,
+    rgba: Arc<Vec<u8>>,
+    width: u32,
+    height: u32,
+}
+
 #[derive(Default)]
 struct PendingSyncWork {
     full_page: Option<(String, DeviceKind, Profile, u64)>,
     single_slots: HashMap<String, (String, DeviceKind, Profile)>,
+    live_frames: HashMap<String, PendingLiveFrame>,
     stopped: bool,
 }
 
@@ -780,6 +788,7 @@ impl HardwareManager {
             let mut st = q.state.lock().unwrap();
             st.full_page = None;
             st.single_slots.clear();
+            st.live_frames.clear();
             st.stopped = true;
             q.cv.notify_all();
         }
@@ -794,6 +803,7 @@ impl HardwareManager {
             let mut st = q.state.lock().unwrap();
             st.full_page = None;
             st.single_slots.clear();
+            st.live_frames.clear();
         }
     }
 
@@ -819,9 +829,13 @@ impl HardwareManager {
         let q_w = queue.clone();
         thread::spawn(move || {
             loop {
-                let (full_job, slot_jobs) = {
+                let (full_job, slot_jobs, frame_jobs) = {
                     let mut st = q_w.state.lock().unwrap();
-                    while !st.stopped && st.full_page.is_none() && st.single_slots.is_empty() {
+                    while !st.stopped
+                        && st.full_page.is_none()
+                        && st.single_slots.is_empty()
+                        && st.live_frames.is_empty()
+                    {
                         st = q_w.cv.wait(st).unwrap();
                     }
                     if st.stopped {
@@ -829,11 +843,14 @@ impl HardwareManager {
                     }
                     if let Some(full) = st.full_page.take() {
                         st.single_slots.clear();
-                        (Some(full), Vec::new())
+                        st.live_frames.clear();
+                        (Some(full), Vec::new(), Vec::new())
                     } else {
                         let slots: Vec<(String, (String, DeviceKind, Profile))> =
                             st.single_slots.drain().collect();
-                        (None, slots)
+                        let frames: Vec<(String, PendingLiveFrame)> =
+                            st.live_frames.drain().collect();
+                        (None, slots, frames)
                     }
                 };
 
@@ -854,6 +871,22 @@ impl HardwareManager {
                             break;
                         }
                         hw_w.sync_single_slot_blocking(&path_w, &device_key, kind, &profile, &slot);
+                    }
+                    for (slot, frame) in frame_jobs {
+                        if hw_w.is_suspended() || hw_w.is_branding_locked() {
+                            break;
+                        }
+                        if q_w.state.lock().unwrap().full_page.is_some() {
+                            break;
+                        }
+                        hw_w.push_live_frame_blocking(
+                            &path_w,
+                            frame.kind,
+                            &slot,
+                            &frame.rgba,
+                            frame.width,
+                            frame.height,
+                        );
                     }
                 }
             }
@@ -1621,9 +1654,17 @@ impl HardwareManager {
         const PAYLOAD_LEN: usize = REPORT_LEN - HEADER_LEN; // 1008 bytes
 
         // Per python-elgato-streamdeck StreamDeckPlusXL.py:
-        // Stream Deck + XL hardware panel is mounted rotated 90°, so x/y and width/height swap in header!
+        // Stream Deck + XL hardware panel is mounted rotated 90° CCW, so logical (x, y, w, h)
+        // maps to physical (y, total_w - (x + w), h, w). For full-strip (0, 0, 1200, 100) this
+        // yields (0, 0, 100, 1200), and for partial 200x100 dial slices it targets the exact rect.
         let (int_x, int_y, int_w, int_h) = if kind == DeviceKind::StreamDeckPlusXL {
-            (y_pos, x_pos, height, width)
+            let total_w = kind.touchscreen_size().map(|(w, _)| w as u16).unwrap_or(1200);
+            (
+                y_pos,
+                total_w.saturating_sub(x_pos.saturating_add(width)),
+                height,
+                width,
+            )
         } else {
             (x_pos, y_pos, width, height)
         };
@@ -1901,6 +1942,267 @@ impl HardwareManager {
         encoded
     }
 
+    fn has_panoramic_touchscreen_content(page: &crate::models::Page) -> bool {
+        page.touchscreen_action.as_ref().map_or(false, |act| {
+            let app = act.active_appearance();
+            !app.title.is_empty()
+                || app.bg_color.is_some()
+                || app.icon_path.is_some()
+                || (act.action_id != "custom"
+                    && act.action_id != "touchscreen"
+                    && act.action_id != "switch_pages"
+                    && act.action_id != "disabled"
+                    && !act.action_name.is_empty())
+        })
+    }
+
+    fn paint_touchscreen_dial_slot(
+        cr: &Context,
+        device_key: &str,
+        page: &crate::models::Page,
+        i: usize,
+        slot_x: f64,
+        slot_w: f64,
+        height: f64,
+        native_host: Option<&crate::native_sdk::NativePluginHost>,
+    ) {
+        if let Some(action) = page.dial_actions.get(&i) {
+            let app = action.active_appearance();
+            let summary_title = app.combined_display_summary();
+            let title = summary_title.as_str();
+
+            let has_custom_path = app
+                .icon_path
+                .as_deref()
+                .filter(|p| !p.is_empty() && Path::new(p).exists())
+                .is_some();
+
+            if let Some(ref bg_hex) = app.bg_color {
+                if let Some((bg_r, bg_g, bg_b)) = parse_hex_color(bg_hex) {
+                    cr.set_source_rgb(bg_r, bg_g, bg_b);
+                    cr.rectangle(slot_x, 0.0, slot_w, height);
+                    let _ = cr.fill();
+                }
+            }
+
+            if !has_custom_path {
+                if let Some(host) = native_host {
+                    let _ = cr.save();
+                    cr.rectangle(slot_x, 0.0, slot_w, height);
+                    cr.clip();
+                    cr.translate(slot_x, 0.0);
+                    let painted = host.render_slot_visual(
+                        device_key,
+                        &format!("dial_{i}"),
+                        cr,
+                        slot_w,
+                        height,
+                    );
+                    let _ = cr.restore();
+                    if painted {
+                        return;
+                    }
+                }
+            }
+
+            let mut has_card_icon = false;
+            if let Some(ref path) = app.icon_path {
+                if Path::new(path).exists() {
+                    let scale_pct = (app.icon_scale.clamp(20, 100) as f64) / 100.0;
+                    let is_svg = path.to_lowercase().ends_with(".svg");
+
+                    let loaded_pb: Option<(gdk_pixbuf::Pixbuf, bool)> = if is_svg {
+                        let aspect = gdk_pixbuf::Pixbuf::from_file(path)
+                            .map(|p| p.width().max(1) as f64 / p.height().max(1) as f64)
+                            .unwrap_or(1.0);
+                        let is_wide = aspect > 1.35;
+                        let (tw, th) = if is_wide {
+                            (
+                                (slot_w * scale_pct).round().max(16.0) as i32,
+                                (height * scale_pct).round().max(16.0) as i32,
+                            )
+                        } else {
+                            let base = if title.is_empty() { height - 12.0 } else { height - 36.0 };
+                            let sq = (base * scale_pct).round().max(16.0) as i32;
+                            (sq, sq)
+                        };
+                        gdk_pixbuf::Pixbuf::from_file_at_scale(path, tw, th, true)
+                            .ok()
+                            .map(|pb| (pb, is_wide))
+                    } else if let Ok(raw_pb) = gdk_pixbuf::Pixbuf::from_file(path) {
+                        let src_w = raw_pb.width().max(1) as f64;
+                        let src_h = raw_pb.height().max(1) as f64;
+                        let aspect = src_w / src_h;
+                        let is_wide = aspect > 1.35;
+
+                        let (max_w, max_h) = if is_wide {
+                            (
+                                (slot_w * scale_pct).max(16.0),
+                                (height * scale_pct).max(16.0),
+                            )
+                        } else {
+                            let base = if title.is_empty() { height - 12.0 } else { height - 36.0 };
+                            let sq = (base * scale_pct).max(16.0);
+                            (sq, sq)
+                        };
+
+                        let fit_scale = (max_w / src_w).min(max_h / src_h);
+                        let dst_w = (src_w * fit_scale).round().max(1.0) as i32;
+                        let dst_h = (src_h * fit_scale).round().max(1.0) as i32;
+
+                        let scaled = if dst_w == raw_pb.width() && dst_h == raw_pb.height() {
+                            Some(raw_pb)
+                        } else {
+                            raw_pb.scale_simple(dst_w, dst_h, gdk_pixbuf::InterpType::Hyper)
+                        };
+                        scaled.map(|pb| (pb, is_wide))
+                    } else {
+                        None
+                    };
+
+                    if let Some((pixbuf, is_wide_card)) = loaded_pb {
+                        has_card_icon = true;
+                        let pw = pixbuf.width() as f64;
+                        let ph = pixbuf.height() as f64;
+                        let px = slot_x + (slot_w - pw) / 2.0;
+                        let py = if is_wide_card || title.is_empty() {
+                            (height - ph) / 2.0
+                        } else {
+                            8.0
+                        };
+                        cr.set_source_pixbuf(&pixbuf, px, py);
+                        let _ = cr.paint();
+                    }
+                }
+            }
+
+            let draw_dial_label = |text: &str, y_pos: f64| {
+                let clean: String = text
+                    .replace('\r', "")
+                    .split('\n')
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if clean.is_empty() {
+                    return;
+                }
+                let layout = pc::create_layout(cr);
+                let mut font_desc = pango::FontDescription::new();
+                font_desc.set_family(&app.font_family);
+                font_desc.set_absolute_size((app.font_size.max(8) as f64) * pango::SCALE as f64);
+                font_desc.set_weight(pango::Weight::Bold);
+                layout.set_font_description(Some(&font_desc));
+                layout.set_single_paragraph_mode(true);
+                layout.set_ellipsize(pango::EllipsizeMode::End);
+                layout.set_text(&clean);
+                layout.set_alignment(pango::Alignment::Center);
+                layout.set_width(((slot_w - 8.0).max(16.0) as i32) * pango::SCALE);
+
+                cr.set_source_rgba(0.0, 0.0, 0.0, 0.85);
+                cr.move_to(slot_x + 4.0 + 1.0, y_pos + 1.0);
+                pc::show_layout(cr, &layout);
+
+                let (fg_r, fg_g, fg_b) =
+                    parse_hex_color(&app.text_color).unwrap_or((1.0, 1.0, 1.0));
+                cr.set_source_rgb(fg_r, fg_g, fg_b);
+                cr.move_to(slot_x + 4.0, y_pos);
+                pc::show_layout(cr, &layout);
+            };
+
+            if !app.show_title {
+                // User explicitly hid labels on this slot
+            } else if app.has_plugin_labels() {
+                if let Some(ref t) = app.top_label {
+                    draw_dial_label(t, 6.0);
+                }
+                if let Some(ref c) = app.center_label {
+                    draw_dial_label(c, 38.0);
+                }
+                if let Some(ref b) = app.bottom_label {
+                    draw_dial_label(b, 72.0);
+                }
+            } else if !title.is_empty() {
+                let title_y = match app.vertical_align {
+                    TextVerticalAlign::Top => 12.0,
+                    TextVerticalAlign::Center => {
+                        if has_card_icon {
+                            44.0
+                        } else {
+                            36.0
+                        }
+                    }
+                    TextVerticalAlign::Bottom => 64.0,
+                };
+                draw_dial_label(title, title_y);
+            }
+        }
+    }
+
+    /// Renders a single dial segment (e.g. 200x100) for partial USB touchscreen updates
+    /// (4x faster on Stream Deck +, 6x faster on Stream Deck + XL). Returns `None` when a
+    /// panoramic touchscreen action spans the whole strip so caller can fall back to full-strip render.
+    pub fn render_touchscreen_segment_jpeg(
+        &self,
+        device_key: &str,
+        kind: DeviceKind,
+        profile: &Profile,
+        dial_idx: usize,
+    ) -> Option<(u16, u16, u16, u16, Vec<u8>)> {
+        let (tw, th) = kind.touchscreen_size()?;
+        let dial_count = kind.dial_count();
+        if dial_count == 0 || dial_idx >= dial_count {
+            return None;
+        }
+        let page = profile.current_page()?;
+        if Self::has_panoramic_touchscreen_content(page) {
+            return None;
+        }
+
+        let slot_w = tw / (dial_count as u32);
+        let x_pos = (dial_idx as u32) * slot_w;
+
+        let surface = ImageSurface::create(Format::Rgb24, slot_w as i32, th as i32).ok()?;
+        let cr = Context::new(&surface).ok()?;
+        cr.set_source_rgb(0.0, 0.0, 0.0);
+        let _ = cr.paint();
+
+        let native_host = self.get_native_host();
+        Self::paint_touchscreen_dial_slot(
+            &cr,
+            device_key,
+            page,
+            dial_idx,
+            0.0,
+            slot_w as f64,
+            th as f64,
+            native_host.as_ref(),
+        );
+        drop(cr);
+
+        let stride = surface.stride() as usize;
+        let surface_data = surface.take_data().ok()?;
+        let mut img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::new(slot_w, th);
+        for y in 0..th {
+            for x in 0..slot_w {
+                let offset = y as usize * stride + x as usize * 4;
+                img.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        surface_data[offset + 2],
+                        surface_data[offset + 1],
+                        surface_data[offset],
+                    ]),
+                );
+            }
+        }
+        let transformed =
+            apply_hardware_transform(img, kind.touchscreen_rotation_ccw(), false, false);
+        let jpeg = encode_hardware_image(&transformed, KeyImageFormat::Jpeg, 92);
+        Some((x_pos as u16, 0, slot_w as u16, th as u16, jpeg))
+    }
+
     /// Renders the touchscreen strip JPEG for Stream Deck + (800x100) or Stream Deck + XL (1200x100 -> rotated 90° CCW)
     pub fn render_touchscreen_jpeg(&self, device_key: &str, kind: DeviceKind, profile: &Profile) -> Vec<u8> {
         let (width, height) = kind.touchscreen_size().unwrap_or((800, 100));
@@ -1915,17 +2217,7 @@ impl HardwareManager {
         let _ = cr.paint();
 
         if let Some(page) = profile.current_page() {
-            let has_panoramic_content = page.touchscreen_action.as_ref().map_or(false, |act| {
-                let app = act.active_appearance();
-                !app.title.is_empty()
-                    || app.bg_color.is_some()
-                    || app.icon_path.is_some()
-                    || (act.action_id != "custom"
-                        && act.action_id != "touchscreen"
-                        && act.action_id != "switch_pages"
-                        && act.action_id != "disabled"
-                        && !act.action_name.is_empty())
-            });
+            let has_panoramic_content = Self::has_panoramic_touchscreen_content(page);
 
             if has_panoramic_content {
                 if let Some(ref action) = page.touchscreen_action {
@@ -1983,181 +2275,17 @@ impl HardwareManager {
             } else {
                 let native_host = self.get_native_host();
                 for i in 0..dial_count {
-                    if let Some(action) = page.dial_actions.get(&i) {
-                        let slot_x = (i as f64) * slot_w;
-                        let app = action.active_appearance();
-                        let summary_title = app.combined_display_summary();
-                        let title = summary_title.as_str();
-
-                        let has_custom_path = app
-                            .icon_path
-                            .as_deref()
-                            .filter(|p| !p.is_empty() && Path::new(p).exists())
-                            .is_some();
-
-                        if let Some(ref bg_hex) = app.bg_color {
-                            if let Some((bg_r, bg_g, bg_b)) = parse_hex_color(bg_hex) {
-                                cr.set_source_rgb(bg_r, bg_g, bg_b);
-                                cr.rectangle(slot_x, 0.0, slot_w, height as f64);
-                                let _ = cr.fill();
-                            }
-                        }
-
-                        if !has_custom_path {
-                            if let Some(ref host) = native_host {
-                                let _ = cr.save();
-                                cr.rectangle(slot_x, 0.0, slot_w, height as f64);
-                                cr.clip();
-                                cr.translate(slot_x, 0.0);
-                                let painted = host.render_slot_visual(
-                                    device_key,
-                                    &format!("dial_{i}"),
-                                    &cr,
-                                    slot_w,
-                                    height as f64,
-                                );
-                                let _ = cr.restore();
-                                if painted {
-                                    continue;
-                                }
-                            }
-                        }
-
-                        let mut has_card_icon = false;
-                        if let Some(ref path) = app.icon_path {
-                            if Path::new(path).exists() {
-                                let scale_pct = (app.icon_scale.clamp(20, 100) as f64) / 100.0;
-                                let is_svg = path.to_lowercase().ends_with(".svg");
-
-                                let loaded_pb: Option<(gdk_pixbuf::Pixbuf, bool)> = if is_svg {
-                                    // Probe natural aspect via unscaled load, then rasterize cleanly at target size
-                                    let aspect = gdk_pixbuf::Pixbuf::from_file(path)
-                                        .map(|p| p.width().max(1) as f64 / p.height().max(1) as f64)
-                                        .unwrap_or(1.0);
-                                    let is_wide = aspect > 1.35;
-                                    let (tw, th) = if is_wide {
-                                        (
-                                            (slot_w * scale_pct).round().max(16.0) as i32,
-                                            (height as f64 * scale_pct).round().max(16.0) as i32,
-                                        )
-                                    } else {
-                                        let base = if title.is_empty() { height as f64 - 12.0 } else { height as f64 - 36.0 };
-                                        let sq = (base * scale_pct).round().max(16.0) as i32;
-                                        (sq, sq)
-                                    };
-                                    gdk_pixbuf::Pixbuf::from_file_at_scale(path, tw, th, true)
-                                        .ok()
-                                        .map(|pb| (pb, is_wide))
-                                } else if let Ok(raw_pb) = gdk_pixbuf::Pixbuf::from_file(path) {
-                                    let src_w = raw_pb.width().max(1) as f64;
-                                    let src_h = raw_pb.height().max(1) as f64;
-                                    let aspect = src_w / src_h;
-                                    let is_wide = aspect > 1.35;
-
-                                    // Wide dial cards (200x100 on Stream Deck + & Stream Deck + XL) fill
-                                    // their full slot_w x height LCD zone; square icons stay cleanly proportioned.
-                                    let (max_w, max_h) = if is_wide {
-                                        (
-                                            (slot_w * scale_pct).max(16.0),
-                                            (height as f64 * scale_pct).max(16.0),
-                                        )
-                                    } else {
-                                        let base = if title.is_empty() { height as f64 - 12.0 } else { height as f64 - 36.0 };
-                                        let sq = (base * scale_pct).max(16.0);
-                                        (sq, sq)
-                                    };
-
-                                    let fit_scale = (max_w / src_w).min(max_h / src_h);
-                                    let dst_w = (src_w * fit_scale).round().max(1.0) as i32;
-                                    let dst_h = (src_h * fit_scale).round().max(1.0) as i32;
-
-                                    let scaled = if dst_w == raw_pb.width() && dst_h == raw_pb.height() {
-                                        Some(raw_pb)
-                                    } else {
-                                        raw_pb.scale_simple(dst_w, dst_h, gdk_pixbuf::InterpType::Hyper)
-                                    };
-                                    scaled.map(|pb| (pb, is_wide))
-                                } else {
-                                    None
-                                };
-
-                                if let Some((pixbuf, is_wide_card)) = loaded_pb {
-                                    has_card_icon = true;
-                                    let pw = pixbuf.width() as f64;
-                                    let ph = pixbuf.height() as f64;
-                                    let px = slot_x + (slot_w - pw) / 2.0;
-                                    let py = if is_wide_card || title.is_empty() {
-                                        (height as f64 - ph) / 2.0
-                                    } else {
-                                        8.0
-                                    };
-                                    cr.set_source_pixbuf(&pixbuf, px, py);
-                                    let _ = cr.paint();
-                                }
-                            }
-                        }
-
-                        let draw_dial_label = |text: &str, y_pos: f64| {
-                            let clean: String = text
-                                .replace('\r', "")
-                                .split('\n')
-                                .map(|s| s.trim())
-                                .filter(|s| !s.is_empty())
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            if clean.is_empty() {
-                                return;
-                            }
-                            let layout = pc::create_layout(&cr);
-                            let mut font_desc = pango::FontDescription::new();
-                            font_desc.set_family(&app.font_family);
-                            font_desc.set_absolute_size((app.font_size.max(8) as f64) * pango::SCALE as f64);
-                            font_desc.set_weight(pango::Weight::Bold);
-                            layout.set_font_description(Some(&font_desc));
-                            layout.set_single_paragraph_mode(true);
-                            layout.set_ellipsize(pango::EllipsizeMode::End);
-                            layout.set_text(&clean);
-                            layout.set_alignment(pango::Alignment::Center);
-                            layout.set_width(((slot_w - 8.0).max(16.0) as i32) * pango::SCALE);
-
-                            cr.set_source_rgba(0.0, 0.0, 0.0, 0.85);
-                            cr.move_to(slot_x + 4.0 + 1.0, y_pos + 1.0);
-                            pc::show_layout(&cr, &layout);
-
-                            let (fg_r, fg_g, fg_b) =
-                                parse_hex_color(&app.text_color).unwrap_or((1.0, 1.0, 1.0));
-                            cr.set_source_rgb(fg_r, fg_g, fg_b);
-                            cr.move_to(slot_x + 4.0, y_pos);
-                            pc::show_layout(&cr, &layout);
-                        };
-
-                        if !app.show_title {
-                            // User explicitly hid labels on this slot
-                        } else if app.has_plugin_labels() {
-                            if let Some(ref t) = app.top_label {
-                                draw_dial_label(t, 6.0);
-                            }
-                            if let Some(ref c) = app.center_label {
-                                draw_dial_label(c, 38.0);
-                            }
-                            if let Some(ref b) = app.bottom_label {
-                                draw_dial_label(b, 72.0);
-                            }
-                        } else if !title.is_empty() {
-                            let title_y = match app.vertical_align {
-                                TextVerticalAlign::Top => 12.0,
-                                TextVerticalAlign::Center => {
-                                    if has_card_icon {
-                                        44.0
-                                    } else {
-                                        36.0
-                                    }
-                                }
-                                TextVerticalAlign::Bottom => 64.0,
-                            };
-                            draw_dial_label(title, title_y);
-                        }
-                    }
+                    let slot_x = (i as f64) * slot_w;
+                    Self::paint_touchscreen_dial_slot(
+                        &cr,
+                        device_key,
+                        page,
+                        i,
+                        slot_x,
+                        slot_w,
+                        height as f64,
+                        native_host.as_ref(),
+                    );
                 }
             }
         }
@@ -2254,6 +2382,7 @@ impl HardwareManager {
         }
         st.full_page = Some((device_key.to_string(), kind, profile.clone(), my_gen));
         st.single_slots.clear();
+        st.live_frames.clear();
         q.cv.notify_one();
     }
 
@@ -2568,10 +2697,151 @@ impl HardwareManager {
         if let Some((_, _, ref mut pending_prof, _)) = st.full_page {
             *pending_prof = profile.clone();
         } else {
+            st.live_frames.remove(slot);
             st.single_slots
                 .insert(slot.to_string(), (device_key.to_string(), kind, profile.clone()));
         }
         q.cv.notify_one();
+    }
+
+    /// Ultra-fast volatile live frame push (e.g. 25–30 FPS VU meters & live animations).
+    /// Coalesced latest-wins per `(dev_path, slot)` on the device's background USB worker thread;
+    /// bypasses profile cloning, disk reads, Cairo compositing, and full-strip touchscreen redraws.
+    pub fn push_live_frame(
+        &self,
+        dev_path: &Path,
+        kind: DeviceKind,
+        slot: &str,
+        rgba: Arc<Vec<u8>>,
+        width: u32,
+        height: u32,
+    ) {
+        if !kind.is_visual() || self.is_suspended() || self.is_branding_locked() {
+            return;
+        }
+        if width == 0 || height == 0 {
+            return;
+        }
+        let q = self.get_or_spawn_sync_worker(dev_path);
+        let mut st = q.state.lock().unwrap();
+        if st.stopped || st.full_page.is_some() {
+            return;
+        }
+        st.live_frames.insert(
+            slot.to_string(),
+            PendingLiveFrame {
+                kind,
+                rgba,
+                width,
+                height,
+            },
+        );
+        q.cv.notify_one();
+    }
+
+    fn rgba_to_rgb_resized(rgba: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Option<ImageBuffer<Rgb<u8>, Vec<u8>>> {
+        let expected = (src_w as usize).checked_mul(src_h as usize)?.checked_mul(4)?;
+        if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || rgba.len() != expected {
+            return None;
+        }
+        let mut raw_rgb = Vec::with_capacity((src_w as usize) * (src_h as usize) * 3);
+        for px in rgba.chunks_exact(4) {
+            raw_rgb.push(px[0]);
+            raw_rgb.push(px[1]);
+            raw_rgb.push(px[2]);
+        }
+        let rgb = ImageBuffer::<Rgb<u8>, Vec<u8>>::from_raw(src_w, src_h, raw_rgb)?;
+        if src_w == dst_w && src_h == dst_h {
+            Some(rgb)
+        } else {
+            Some(image::imageops::resize(
+                &rgb,
+                dst_w,
+                dst_h,
+                image::imageops::FilterType::Triangle,
+            ))
+        }
+    }
+
+    fn push_live_frame_blocking(
+        &self,
+        dev_path: &Path,
+        kind: DeviceKind,
+        slot: &str,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) {
+        if !kind.is_visual() || self.is_suspended() || self.is_branding_locked() {
+            return;
+        }
+        let Ok(dev_arc) = self.get_or_open_device(dev_path) else {
+            return;
+        };
+
+        if let Some(key_str) = slot.strip_prefix("key_") {
+            if let Ok(key) = key_str.parse::<usize>() {
+                if key >= kind.total_keys() {
+                    return;
+                }
+                let Some((kw, kh)) = kind.key_image_size() else {
+                    return;
+                };
+                // Cancel any legacy GIF/marquee worker on this key only if one exists
+                {
+                    let mut anim_lock = self.active_animations.lock().unwrap();
+                    if !anim_lock.is_empty() {
+                        let key_anim_id = format!("key_{}_{}", dev_path.display(), key);
+                        if let Some((_, stop_flag)) = anim_lock.remove(&key_anim_id) {
+                            stop_flag.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+                let Some(rgb) = Self::rgba_to_rgb_resized(rgba, width, height, kw, kh) else {
+                    return;
+                };
+                let (rot_ccw, flip_x, flip_y) = kind.key_image_transform();
+                let transformed = apply_hardware_transform(rgb, rot_ccw, flip_x, flip_y);
+                let encoded = encode_hardware_image(&transformed, kind.key_image_format(), 84);
+                if let Err(e) = Self::write_key_image_direct(dev_arc.as_ref(), kind, key, &encoded) {
+                    tracing::debug!("Live frame write failed for key {} on {}: {}", key, dev_path.display(), e);
+                }
+            }
+        } else if let Some(dial_str) = slot.strip_prefix("dial_") {
+            if let Ok(dial_idx) = dial_str.parse::<usize>() {
+                let dial_count = kind.dial_count();
+                let Some((tw, th)) = kind.touchscreen_size() else {
+                    return;
+                };
+                if dial_count == 0 || dial_idx >= dial_count {
+                    return;
+                }
+                let slot_w = tw / (dial_count as u32);
+                let x_pos = (dial_idx as u32) * slot_w;
+                let Some(rgb) = Self::rgba_to_rgb_resized(rgba, width, height, slot_w, th) else {
+                    return;
+                };
+                let transformed =
+                    apply_hardware_transform(rgb, kind.touchscreen_rotation_ccw(), false, false);
+                let encoded = encode_hardware_image(&transformed, KeyImageFormat::Jpeg, 86);
+                if let Err(e) = Self::write_touchscreen_image_direct(
+                    dev_arc.as_ref(),
+                    kind,
+                    x_pos as u16,
+                    0,
+                    slot_w as u16,
+                    th as u16,
+                    &encoded,
+                ) {
+                    tracing::debug!(
+                        "Live frame write failed for dial {} on {}: {}",
+                        dial_idx,
+                        dev_path.display(),
+                        e
+                    );
+                }
+            }
+        }
     }
 
     fn sync_single_slot_blocking(&self, dev_path: &Path, device_key: &str, kind: DeviceKind, profile: &Profile, slot: &str) {
@@ -2694,7 +2964,30 @@ impl HardwareManager {
                     );
                 }
             }
-        } else if slot.starts_with("dial_") {
+        } else if let Some(dial_str) = slot.strip_prefix("dial_") {
+            if let Ok(dial_idx) = dial_str.parse::<usize>() {
+                if let Some((x_pos, y_pos, seg_w, seg_h, seg_jpeg)) =
+                    self.render_touchscreen_segment_jpeg(device_key, kind, profile, dial_idx)
+                {
+                    if let Err(e) = Self::write_touchscreen_image_direct(
+                        dev_arc.as_ref(),
+                        kind,
+                        x_pos,
+                        y_pos,
+                        seg_w,
+                        seg_h,
+                        &seg_jpeg,
+                    ) {
+                        tracing::warn!(
+                            "Failed to update touchscreen dial {} on {}: {}",
+                            dial_idx,
+                            dev_path.display(),
+                            e
+                        );
+                    }
+                    return;
+                }
+            }
             if let Some((tw, th)) = kind.touchscreen_size() {
                 let touch_jpeg = self.render_touchscreen_jpeg(device_key, kind, profile);
                 if let Err(e) = Self::write_touchscreen_image_direct(

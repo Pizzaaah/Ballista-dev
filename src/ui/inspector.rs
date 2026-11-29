@@ -1044,7 +1044,8 @@ impl PropertyInspector {
                 self.multi_action_box.set_visible(false);
             }
 
-            if act.states.len() > 1 {
+            let cur_target = *self.current_target.borrow();
+            if matches!(cur_target, InspectorTarget::Key(_)) && act.states.len() > 1 {
                 self.state_dots_box.set_visible(true);
                 let st = act.current_state.min(act.states.len() - 1);
                 self.selected_state_idx.set(st);
@@ -1053,6 +1054,24 @@ impl PropertyInspector {
                 } else {
                     self.radio_state_1.set_active(true);
                 }
+                let state_labels = self
+                    .plugin_manager
+                    .borrow()
+                    .as_ref()
+                    .map(|pm| pm.get_action_states_meta(&act.plugin_id, &act.action_id))
+                    .unwrap_or_default();
+                let tip0 = state_labels
+                    .first()
+                    .filter(|s| !s.label.is_empty())
+                    .map(|s| format!("State 1 — {}", s.label))
+                    .unwrap_or_else(|| "State 1".into());
+                let tip1 = state_labels
+                    .get(1)
+                    .filter(|s| !s.label.is_empty())
+                    .map(|s| format!("State 2 — {}", s.label))
+                    .unwrap_or_else(|| "State 2".into());
+                self.radio_state_0.set_tooltip_text(Some(&tip0));
+                self.radio_state_1.set_tooltip_text(Some(&tip1));
             } else {
                 self.state_dots_box.set_visible(false);
                 self.selected_state_idx.set(0);
@@ -1359,11 +1378,36 @@ impl PropertyInspector {
         self.is_updating.set(false);
     }
 
+    /// Zero-allocation live frame preview refresh for animated plugins (reuses the exact GPU texture
+    /// already created for the canvas slot).
+    pub fn update_live_preview_texture(&self, texture: &gtk::gdk::Texture) {
+        if self.preview_native_da.is_visible() {
+            self.preview_native_da.set_visible(false);
+        }
+        self.preview_icon.set_overflow(gtk::Overflow::Hidden);
+        self.preview_icon.set_paintable(Some(texture));
+        if !self.preview_icon.is_visible() {
+            self.preview_icon.set_visible(true);
+        }
+    }
+
     /// Lightweight visual-only preview refresh (called on bridge SetMedia/SetLabel/SetBackgroundColor)
     /// without tearing down or resetting dynamic_settings_box!
     pub fn update_preview_only(&self, act: &KeyAction) {
         self.is_updating.set(true);
         let target = *self.current_target.borrow();
+        if matches!(target, InspectorTarget::Key(_)) && act.states.len() > 1 {
+            self.state_dots_box.set_visible(true);
+            let st = act.current_state.min(act.states.len() - 1);
+            self.selected_state_idx.set(st);
+            if st == 0 {
+                self.radio_state_0.set_active(true);
+            } else {
+                self.radio_state_1.set_active(true);
+            }
+        } else {
+            self.state_dots_box.set_visible(false);
+        }
         let app = act.active_appearance();
 
         if let Some(ref bg) = app.bg_color {

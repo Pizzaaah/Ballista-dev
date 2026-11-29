@@ -51,6 +51,13 @@ pub struct BridgeConfigRow {
     pub suggested: bool,
 }
 
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct BridgeActionStateMeta {
+    pub label: String,
+    #[serde(default)]
+    pub default_icon: String,
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct BridgeActionMeta {
     pub action_id: String,
@@ -65,6 +72,8 @@ pub struct BridgeActionMeta {
     pub supports_dial: bool,
     #[serde(default = "default_true")]
     pub supports_touchscreen: bool,
+    #[serde(default)]
+    pub states: Vec<BridgeActionStateMeta>,
 }
 
 #[derive(Debug, Serialize, Default)]
@@ -132,6 +141,29 @@ pub enum BridgeEvent {
         valign: Option<f64>,
         #[serde(default)]
         halign: Option<f64>,
+        #[serde(default)]
+        state: Option<usize>,
+    },
+    /// High-frequency volatile live frame (e.g. 20-30 FPS VU meters, waveforms, live stats).
+    /// Decoded off the GTK main thread into `DecodedFrame` and rendered directly to the target
+    /// slot + hardware without disk writes, profile persistence, or full-page redraws.
+    #[serde(rename = "set_frame")]
+    SetFrame {
+        slot: String,
+        data: String,
+        #[serde(default)]
+        format: Option<String>,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+    },
+    #[serde(skip)]
+    DecodedFrame {
+        slot: String,
+        width: u32,
+        height: u32,
+        rgba: Arc<Vec<u8>>,
     },
     #[serde(rename = "set_label")]
     SetLabel {
@@ -175,6 +207,95 @@ pub enum BridgeEvent {
 }
 
 pub type BridgeEventCallback = Arc<dyn Fn(BridgeEvent) + Send + Sync + 'static>;
+
+/// Fast zero-dependency RFC 4648 base64 decoder for `BridgeEvent::SetFrame` payloads.
+pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    const TABLE: [i8; 256] = {
+        let mut t = [-1i8; 256];
+        let mut i = 0u8;
+        while i < 26 {
+            t[(b'A' + i) as usize] = i as i8;
+            t[(b'a' + i) as usize] = (i + 26) as i8;
+            i += 1;
+        }
+        let mut d = 0u8;
+        while d < 10 {
+            t[(b'0' + d) as usize] = (d + 52) as i8;
+            d += 1;
+        }
+        t[b'+' as usize] = 62;
+        t[b'/' as usize] = 63;
+        t[b'-' as usize] = 62;
+        t[b'_' as usize] = 63;
+        t
+    };
+
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+
+    for &b in bytes {
+        if b == b'=' || b == b'\n' || b == b'\r' || b == b' ' || b == b'\t' {
+            continue;
+        }
+        let val = TABLE[b as usize];
+        if val < 0 {
+            return None;
+        }
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Decodes a `BridgeEvent::SetFrame` off the GTK main thread into `BridgeEvent::DecodedFrame`.
+/// Other events pass through untouched.
+fn normalize_bridge_event(event: BridgeEvent) -> Option<BridgeEvent> {
+    match event {
+        BridgeEvent::SetFrame {
+            slot,
+            data,
+            format,
+            width,
+            height,
+        } => {
+            let raw = decode_base64(&data)?;
+            let fmt = format
+                .as_deref()
+                .unwrap_or("jpeg")
+                .trim()
+                .to_ascii_lowercase();
+            let (w, h, rgba) = if fmt == "rgba" {
+                let w = width?;
+                let h = height?;
+                let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+                if w == 0 || h == 0 || raw.len() != expected {
+                    return None;
+                }
+                (w, h, raw)
+            } else {
+                let img = image::load_from_memory(&raw).ok()?.to_rgba8();
+                let (w, h) = img.dimensions();
+                if w == 0 || h == 0 {
+                    return None;
+                }
+                (w, h, img.into_raw())
+            };
+            Some(BridgeEvent::DecodedFrame {
+                slot,
+                width: w,
+                height: h,
+                rgba: Arc::new(rgba),
+            })
+        }
+        other => Some(other),
+    }
+}
 
 struct NativeProcessHandle {
     stdin: ChildStdin,
@@ -255,12 +376,14 @@ impl PluginBridge {
                         if l_trimmed.is_empty() {
                             continue;
                         }
-                        if let Ok(event) = serde_json::from_str::<BridgeEvent>(l_trimmed) {
-                            let cb_opt = cb_lock.lock().unwrap().clone();
-                            if let Some(cb) = cb_opt {
-                                cb(event);
-                            } else {
-                                pending_lock.lock().unwrap().push(event);
+                        if let Ok(raw_event) = serde_json::from_str::<BridgeEvent>(l_trimmed) {
+                            if let Some(event) = normalize_bridge_event(raw_event) {
+                                let cb_opt = cb_lock.lock().unwrap().clone();
+                                if let Some(cb) = cb_opt {
+                                    cb(event);
+                                } else {
+                                    pending_lock.lock().unwrap().push(event);
+                                }
                             }
                         }
                     }
@@ -330,6 +453,17 @@ impl PluginBridge {
         }
     }
 
+    /// Broadcasts the current Ballista/system accent color (`#RRGGBB`) to all running native plugins
+    /// so active keys and gauges automatically match the user's accent color in real time.
+    pub fn broadcast_accent_color(&self, hex: &str) {
+        let cmd = BridgeCommand {
+            cmd: "theme_changed".into(),
+            color: Some(hex.to_string()),
+            ..Default::default()
+        };
+        self.broadcast_to_all_natives(&cmd);
+    }
+
     /// Spawns (or restarts if updated) an out-of-process Native Ballista Rust plugin binary
     /// speaking Ballista's newline-delimited JSONL IPC protocol.
     pub fn init_native_plugin(
@@ -397,6 +531,7 @@ impl PluginBridge {
             .env("BALLISTA_PLUGIN_DIR", plugin_path)
             .env("BALLISTA_DATA_DIR", &data_dir)
             .env("BALLISTA_CACHE_DIR", &cache_dir)
+            .env("BALLISTA_ACCENT_COLOR", crate::ui::theme::accent_hex())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -452,12 +587,14 @@ impl PluginBridge {
                         if l_trimmed.is_empty() {
                             continue;
                         }
-                        if let Ok(event) = serde_json::from_str::<BridgeEvent>(l_trimmed) {
-                            let cb_opt = cb_lock.lock().unwrap().clone();
-                            if let Some(cb) = cb_opt {
-                                cb(event);
-                            } else {
-                                pending_lock.lock().unwrap().push(event);
+                        if let Ok(raw_event) = serde_json::from_str::<BridgeEvent>(l_trimmed) {
+                            if let Some(event) = normalize_bridge_event(raw_event) {
+                                let cb_opt = cb_lock.lock().unwrap().clone();
+                                if let Some(cb) = cb_opt {
+                                    cb(event);
+                                } else {
+                                    pending_lock.lock().unwrap().push(event);
+                                }
                             }
                         }
                     }
@@ -717,6 +854,17 @@ impl PluginBridge {
         );
     }
 
+    pub fn refresh_slot(&self, slot: &str) {
+        self.send_to_slot_owner_or_python(
+            slot,
+            BridgeCommand {
+                cmd: "refresh_slot".into(),
+                slot: Some(slot.into()),
+                ..Default::default()
+            },
+        );
+    }
+
     pub fn shutdown(&self) {
         let cmd = BridgeCommand {
             cmd: "shutdown".into(),
@@ -801,5 +949,55 @@ impl PluginBridge {
         }
 
         Err("Could not locate Ballista bridge runner.py in known installation or source paths".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_base64_and_set_frame_rgba_roundtrip() {
+        // 2x1 RGBA = [255, 0, 128, 255, 10, 20, 30, 255] -> base64 "/wCA/woUHv8="
+        let decoded = decode_base64("/wCA/woUHv8=").expect("valid base64");
+        assert_eq!(decoded, vec![255, 0, 128, 255, 10, 20, 30, 255]);
+
+        let ev = BridgeEvent::SetFrame {
+            slot: "dev::key_0".into(),
+            data: "/wCA/woUHv8=".into(),
+            format: Some("rgba".into()),
+            width: Some(2),
+            height: Some(1),
+        };
+        match normalize_bridge_event(ev) {
+            Some(BridgeEvent::DecodedFrame { slot, width, height, rgba }) => {
+                assert_eq!(slot, "dev::key_0");
+                assert_eq!((width, height), (2, 1));
+                assert_eq!(&*rgba, &[255, 0, 128, 255, 10, 20, 30, 255]);
+            }
+            other => panic!("Expected DecodedFrame, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn action_meta_states_and_custom_icon_override_defaults() {
+        let json = r#"{
+            "action_id": "com_oparada_BallistaOBS::SceneAction",
+            "action_name": "Scene",
+            "states": [
+                {"label": "Inactive"},
+                {"label": "Active"}
+            ]
+        }"#;
+        let meta: BridgeActionMeta = serde_json::from_str(json).expect("valid action meta");
+        assert_eq!(meta.states.len(), 2);
+        assert_eq!(meta.states[0].label, "Inactive");
+        assert_eq!(meta.states[1].label, "Active");
+        assert!(meta.states[0].default_icon.is_empty());
+
+        let app: crate::models::KeyAppearance =
+            serde_json::from_str(r##"{"title":"","font_family":"Cantarell","font_size":11,"text_color":"#ffffff","bg_color":null,"vertical_align":"Bottom","icon_path":null}"##)
+                .expect("legacy appearance without custom_icon_override");
+        assert!(!app.custom_icon_override);
     }
 }

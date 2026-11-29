@@ -3297,4 +3297,98 @@ impl Canvas {
             *prev_css = css;
         }
     }
+
+    /// Ultra-fast volatile live frame update for a single key or dial slot (e.g. 30 FPS VU meters).
+    /// Bypasses full-page traversal, CSS regeneration, disk I/O, and texture cache churn by
+    /// wrapping decoded RGBA bytes straight into a GPU-clipped `gdk::MemoryTexture`.
+    pub fn update_live_slot_frame(
+        &self,
+        base_slot: &str,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Option<gtk::gdk::Texture> {
+        use gtk::prelude::Cast;
+        let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        if width == 0 || height == 0 || rgba.len() != expected {
+            return None;
+        }
+
+        let bytes = glib::Bytes::from(rgba);
+        let texture: gtk::gdk::Texture = gtk::gdk::MemoryTexture::new(
+            width as i32,
+            height as i32,
+            gtk::gdk::MemoryFormat::R8g8b8a8,
+            &bytes,
+            (width * 4) as usize,
+        )
+        .upcast();
+
+        if let Some(key_str) = base_slot.strip_prefix("key_") {
+            if let Ok(idx) = key_str.parse::<usize>() {
+                if let Some(src) = self.active_ui_animations.borrow_mut().remove(&idx) {
+                    src.remove();
+                }
+                if let Some(nda) = self.key_native_canvases.borrow().get(idx) {
+                    if nda.is_visible() {
+                        nda.set_visible(false);
+                    }
+                }
+                if let Some(icon) = self.key_icons.borrow().get(idx) {
+                    let mut key_sigs = self.key_visual_sigs.borrow_mut();
+                    let need_layout_setup = key_sigs
+                        .get(idx)
+                        .and_then(|s| s.as_deref())
+                        != Some("__live_frame__");
+                    if need_layout_setup {
+                        icon.set_margin_start(0);
+                        icon.set_margin_end(0);
+                        icon.set_margin_top(0);
+                        icon.set_margin_bottom(0);
+                        icon.set_size_request(-1, -1);
+                        icon.set_content_fit(gtk::ContentFit::Fill);
+                        icon.set_overflow(gtk::Overflow::Hidden);
+                        if idx < key_sigs.len() {
+                            key_sigs[idx] = Some("__live_frame__".to_string());
+                        }
+                    }
+                    icon.set_paintable(Some(&texture));
+                    if !icon.is_visible() {
+                        icon.set_visible(true);
+                    }
+                    return Some(texture);
+                }
+            }
+        } else if let Some(dial_str) = base_slot.strip_prefix("dial_") {
+            if let Ok(idx) = dial_str.parse::<usize>() {
+                if let Some(nda) = self.touch_native_canvases.borrow().get(idx) {
+                    if nda.is_visible() {
+                        nda.set_visible(false);
+                    }
+                }
+                if let Some(icon) = self.touch_icons.borrow().get(idx) {
+                    let mut touch_sigs = self.touch_visual_sigs.borrow_mut();
+                    let need_layout_setup = touch_sigs
+                        .get(idx)
+                        .and_then(|s| s.as_deref())
+                        != Some("__live_frame__");
+                    if need_layout_setup {
+                        icon.set_content_fit(gtk::ContentFit::Fill);
+                        icon.set_halign(gtk::Align::Fill);
+                        icon.set_valign(gtk::Align::Fill);
+                        icon.set_size_request(-1, -1);
+                        if idx < touch_sigs.len() {
+                            touch_sigs[idx] = Some("__live_frame__".to_string());
+                        }
+                    }
+                    icon.set_paintable(Some(&texture));
+                    if !icon.is_visible() {
+                        icon.set_visible(true);
+                    }
+                    return Some(texture);
+                }
+            }
+        }
+        None
+    }
 }
