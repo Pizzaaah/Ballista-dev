@@ -11,7 +11,7 @@ use std::rc::Rc;
 const APP_ID: &str = "io.github.oparada1988.Ballista";
 
 fn main() -> glib::ExitCode {
-    tracing_subscriber::fmt::init();
+    core::logging::init_logging();
 
     // Headless boot/branding CLI modes — run BEFORE GTK/Wayland/D-Bus initialization
     // so early systemd boot (ballista-boot.service) can paint Ballista branding with no display server.
@@ -43,6 +43,11 @@ fn main() -> glib::ExitCode {
         .build();
 
     app.connect_startup(|_| {
+        tracing::info!(
+            "Ballista v{} initialized (log file: {})",
+            env!("CARGO_PKG_VERSION"),
+            core::logging::log_file_path().display()
+        );
         ui::theme::init_theme();
     });
 

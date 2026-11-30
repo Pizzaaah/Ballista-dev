@@ -3079,16 +3079,12 @@ impl Canvas {
             }
             drop(dial_meta);
 
-            let has_panoramic = page.touchscreen_action.as_ref().map_or(false, |act| {
-                let app = act.active_appearance();
-                !app.title.is_empty()
-                    || app.bg_color.is_some()
-                    || app.icon_path.is_some()
-            });
-
-            // Update Touch Strip Wallpaper if configured
+            // Layer 1 (Bottom): Touch Strip Wallpaper & Background Color
             if let Some(ref pic) = *self.touch_wallpaper_pic.borrow() {
-                let wallpaper_path = page.touchscreen_action.as_ref().and_then(|a| a.active_appearance().icon_path.as_deref());
+                let wallpaper_path = page
+                    .touchscreen_action
+                    .as_ref()
+                    .and_then(|a| a.active_appearance().icon_path.as_deref());
                 if let Some(path) = wallpaper_path {
                     if std::path::Path::new(path).exists() {
                         let kind = *self.current_kind.borrow();
@@ -3127,38 +3123,24 @@ impl Canvas {
                 }
             }
 
+            if let Some(bg) = page
+                .touchscreen_action
+                .as_ref()
+                .and_then(|a| a.active_appearance().bg_color.as_deref())
+            {
+                css.push_str(&format!(
+                    ".deck-touchscreen-capsule {{ background-color: {}; }}\n",
+                    bg
+                ));
+            }
+
             let mut touch_sigs = self.touch_visual_sigs.borrow_mut();
             if touch_sigs.len() != touch_segs.len() {
                 touch_sigs.resize(touch_segs.len(), None);
             }
 
-            if has_panoramic {
-                for sig in touch_sigs.iter_mut() {
-                    *sig = None;
-                }
-                if let Some(ref act) = page.touchscreen_action {
-                    let app = act.active_appearance();
-                    let bg = app.bg_color.as_deref().unwrap_or("transparent");
-                    css.push_str(&format!(
-                        ".deck-touchscreen-capsule {{ background-color: {}; }}\n",
-                        bg
-                    ));
-                    if let Some(label) = touch_labels.first() {
-                        label.set_text(&app.title);
-                        label.set_visible(!app.title.is_empty());
-                    }
-                    for label in touch_labels.iter().skip(1) {
-                        label.set_text("");
-                        label.set_visible(false);
-                    }
-                    for icon in touch_icons.iter() {
-                        icon.set_visible(false);
-                    }
-                    for nda in touch_native_canvases.iter() {
-                        nda.set_visible(false);
-                    }
-                }
-            } else {
+            // Layer 2 (Top): Dial Actions ALWAYS render on top of the Touch Strip wallpaper/background
+            {
                 let kind = *self.current_kind.borrow();
                 let btn_size = self.current_btn_size.get();
                 let spacing = match kind {

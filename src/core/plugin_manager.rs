@@ -469,7 +469,7 @@ impl PluginManager {
 
                                     let name = json.get("name").and_then(|v| v.as_str()).unwrap_or("Unnamed Plugin").to_string();
                                     let author = json.get("author").and_then(|v| v.as_str()).unwrap_or("Unknown").to_string();
-                                    let version = json.get("version").and_then(|v| v.as_str()).unwrap_or("0.1.0").to_string();
+                                    let version = json.get("version").and_then(|v| v.as_str()).unwrap_or("0.1.1").to_string();
                                     let description = json.get("description")
                                         .or_else(|| json.get("short-description"))
                                         .and_then(|v| v.as_str())

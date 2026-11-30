@@ -84,7 +84,11 @@ if [[ "$SYSTEM_INSTALL" == true ]]; then
     ICONS_DIR="$PREFIX/share/icons/hicolor"
     SUDO_CMD=""
     if [[ $EUID -ne 0 ]]; then
-        SUDO_CMD="sudo"
+        if [[ -n "${SUDO_ASKPASS:-}" ]]; then
+            SUDO_CMD="sudo -A"
+        else
+            SUDO_CMD="sudo"
+        fi
     fi
 else
     PREFIX="${XDG_DATA_HOME:-$HOME/.local/share}"

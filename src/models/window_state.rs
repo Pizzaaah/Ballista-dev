@@ -45,6 +45,9 @@ pub struct WindowState {
     /// Paired Network Deck endpoints (e.g. ["192.168.50.223:5343"])
     #[serde(default)]
     pub paired_network_decks: Vec<String>,
+    /// Whether to show automatic update-check popups on startup
+    #[serde(default = "default_auto_update_check")]
+    pub auto_update_check: bool,
 }
 
 fn default_store_width() -> i32 {
@@ -53,6 +56,10 @@ fn default_store_width() -> i32 {
 
 fn default_store_height() -> i32 {
     840
+}
+
+fn default_auto_update_check() -> bool {
+    true
 }
 
 impl Default for WindowState {
@@ -70,6 +77,7 @@ impl Default for WindowState {
             device_names: HashMap::new(),
             collapsed_sidebar_plugins: HashSet::new(),
             paired_network_decks: Vec::new(),
+            auto_update_check: true,
         }
     }
 }
