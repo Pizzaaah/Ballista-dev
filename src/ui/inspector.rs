@@ -91,6 +91,8 @@ pub struct PropertyInspector {
     pub rendered_live_rows: Rc<RefCell<Vec<crate::core::plugin_bridge::BridgeConfigRow>>>,
     pub rendered_live_widgets: Rc<RefCell<Vec<gtk::Widget>>>,
     pub is_live_syncing: Rc<Cell<bool>>,
+    pub preview_css_provider: gtk::CssProvider,
+    pub last_preview_css: Rc<RefCell<String>>,
 }
 
 pub fn rgba_to_hex(rgba: &RGBA) -> String {
@@ -218,6 +220,7 @@ impl PropertyInspector {
         left_preview_col.set_vexpand(false);
 
         let preview_tile = Overlay::new();
+        preview_tile.add_css_class("inspector-preview-tile");
         preview_tile.add_css_class("inspector-key-tile");
         preview_tile.set_size_request(80, 80);
         preview_tile.set_overflow(gtk::Overflow::Hidden);
@@ -595,6 +598,15 @@ impl PropertyInspector {
         stack.set_visible_child_name("action_settings");
         tab_action_btn.add_css_class("suggested-action");
 
+        let preview_css_provider = gtk::CssProvider::new();
+        if let Some(display) = gtk::gdk::Display::default() {
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &preview_css_provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2,
+            );
+        }
+
         Self {
             container,
             title_label,
@@ -670,6 +682,21 @@ impl PropertyInspector {
             rendered_live_rows: Rc::new(RefCell::new(Vec::new())),
             rendered_live_widgets: Rc::new(RefCell::new(Vec::new())),
             is_live_syncing: Rc::new(Cell::new(false)),
+            preview_css_provider,
+            last_preview_css: Rc::new(RefCell::new(String::new())),
+        }
+    }
+
+    pub fn apply_preview_bg_color(&self, bg_hex: Option<&str>) {
+        let css = if let Some(hex) = bg_hex.filter(|s| !s.trim().is_empty()) {
+            format!(".inspector-preview-tile {{ background-color: {}; }}\n", hex.trim())
+        } else {
+            String::new()
+        };
+        let mut prev = self.last_preview_css.borrow_mut();
+        if *prev != css {
+            self.preview_css_provider.load_from_data(&css);
+            *prev = css;
         }
     }
 
@@ -1130,12 +1157,13 @@ impl PropertyInspector {
                 TextVerticalAlign::Bottom => self.pos_bot_btn.add_css_class("suggested-action"),
             }
 
-            // Update Color pickers
+            // Update Color pickers & preview tile background
             if let Some(ref bg) = app.bg_color {
                 self.btn_color_picker.set_rgba(&hex_to_rgba(bg));
             } else {
                 self.btn_color_picker.set_rgba(&RGBA::new(0.098, 0.098, 0.125, 1.0));
             }
+            self.apply_preview_bg_color(app.bg_color.as_deref());
             self.text_color_picker.set_rgba(&hex_to_rgba(&app.text_color));
 
             if target == InspectorTarget::Touchscreen {
@@ -1399,6 +1427,7 @@ impl PropertyInspector {
             self.preview_center_label.set_text("");
             self.preview_center_label.set_visible(false);
             self.btn_color_picker.set_rgba(&RGBA::new(0.098, 0.098, 0.125, 1.0));
+            self.apply_preview_bg_color(None);
             self.text_color_picker.set_rgba(&RGBA::new(1.0, 1.0, 1.0, 1.0));
             self.font_size_spin.set_value(11.0);
             self.icon_scale_spin.set_value(100.0);
@@ -1446,6 +1475,7 @@ impl PropertyInspector {
         } else {
             self.btn_color_picker.set_rgba(&RGBA::new(0.098, 0.098, 0.125, 1.0));
         }
+        self.apply_preview_bg_color(app.bg_color.as_deref());
 
         let scale_pct = (app.icon_scale.clamp(20, 100) as f64) / 100.0;
         let (base_w, base_h, radius) = match target {

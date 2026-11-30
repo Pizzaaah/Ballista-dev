@@ -526,6 +526,7 @@ impl NetworkDeckClient {
     }
 
     pub fn write_packet(&self, data: &[u8]) -> Result<(), String> {
+        let mut stream = self.child_write_stream.lock().map_err(|e| e.to_string())?;
         let mut pkt = Vec::with_capacity(16 + data.len());
         pkt.extend_from_slice(CORA_MAGIC);
         pkt.extend_from_slice(&FLAG_VERBATIM.to_le_bytes());
@@ -536,10 +537,33 @@ impl NetworkDeckClient {
         pkt.extend_from_slice(&(data.len() as u32).to_le_bytes());
         pkt.extend_from_slice(data);
 
-        let mut stream = self.child_write_stream.lock().map_err(|e| e.to_string())?;
         stream
             .write_all(&pkt)
             .map_err(|e| format!("NetworkDeck write_packet failed: {e}"))?;
+        let _ = stream.flush();
+        Ok(())
+    }
+
+    pub fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), String> {
+        if packets.is_empty() {
+            return Ok(());
+        }
+        let mut stream = self.child_write_stream.lock().map_err(|e| e.to_string())?;
+        let total_cap: usize = packets.iter().map(|p| 16 + p.len()).sum();
+        let mut batch = Vec::with_capacity(total_cap);
+        for data in packets {
+            batch.extend_from_slice(CORA_MAGIC);
+            batch.extend_from_slice(&FLAG_VERBATIM.to_le_bytes());
+            batch.push(HID_OP_WRITE);
+            batch.push(0x00);
+            let mid = self.msg_id.fetch_add(1, Ordering::SeqCst);
+            batch.extend_from_slice(&mid.to_le_bytes());
+            batch.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            batch.extend_from_slice(data);
+        }
+        stream
+            .write_all(&batch)
+            .map_err(|e| format!("NetworkDeck write_packets failed: {e}"))?;
         let _ = stream.flush();
         Ok(())
     }
@@ -598,6 +622,10 @@ impl Drop for NetworkDeckClient {
 impl DeckDevice for NetworkDeckClient {
     fn write_packet(&self, data: &[u8]) -> Result<(), String> {
         self.write_packet(data)
+    }
+
+    fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), String> {
+        self.write_packets(packets)
     }
 
     fn send_feature_report(&self, data: &[u8]) -> Result<(), String> {

@@ -386,12 +386,20 @@ impl PluginBridge {
             .arg(&runner_script)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("Failed to spawn Python bridge with {}: {e}", python_bin.display()))?;
 
         let stdout = child.stdout.take().ok_or_else(|| "Failed to capture bridge stdout".to_string())?;
         let stdin = child.stdin.take().ok_or_else(|| "Failed to capture bridge stdin".to_string())?;
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    crate::core::logging::append_child_stderr_line("bridge", &line);
+                }
+            });
+        }
 
         *self.stdin.lock().unwrap() = Some(stdin);
         *self.child.lock().unwrap() = Some(child);
@@ -589,7 +597,7 @@ impl PluginBridge {
             .env("BALLISTA_ACCENT_COLOR", crate::ui::theme::accent_hex())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| {
                 format!(
@@ -607,6 +615,15 @@ impl PluginBridge {
             .stdin
             .take()
             .ok_or_else(|| format!("Failed to capture stdin for native plugin '{plugin_id}'"))?;
+        if let Some(stderr) = child.stderr.take() {
+            let tag = format!("plugin:{plugin_id}");
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    crate::core::logging::append_child_stderr_line(&tag, &line);
+                }
+            });
+        }
 
         Self::write_cmd_to_stdin(
             &mut stdin,

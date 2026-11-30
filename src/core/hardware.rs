@@ -249,6 +249,15 @@ struct PendingSyncWork {
 
 pub trait DeckDevice: Send + Sync {
     fn write_packet(&self, data: &[u8]) -> Result<(), String>;
+    /// Atomically transmits all packets belonging to a single multi-packet transfer
+    /// (e.g., all 1024-byte chunks of one key or touchscreen JPEG) while holding the
+    /// underlying transport lock so concurrent threads can never interleave chunks.
+    fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), String> {
+        for packet in packets {
+            self.write_packet(packet)?;
+        }
+        Ok(())
+    }
     fn send_feature_report(&self, data: &[u8]) -> Result<(), String>;
     fn read_input_report(&self, buf: &mut [u8]) -> Result<usize, String>;
     fn is_alive(&self) -> bool {
@@ -259,7 +268,34 @@ pub trait DeckDevice: Send + Sync {
 impl DeckDevice for Mutex<HidDevice> {
     fn write_packet(&self, data: &[u8]) -> Result<(), String> {
         let dev = self.lock().map_err(|e| e.to_string())?;
-        dev.write(data).map(|_| ()).map_err(|e| e.to_string())
+        let written = dev.write(data).map_err(|e| e.to_string())?;
+        if written != data.len() {
+            return Err(format!(
+                "Short USB HID write: wrote {written} of {} bytes",
+                data.len()
+            ));
+        }
+        Ok(())
+    }
+
+    fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), String> {
+        if packets.is_empty() {
+            return Ok(());
+        }
+        let dev = self.lock().map_err(|e| e.to_string())?;
+        let total = packets.len();
+        for (idx, packet) in packets.iter().enumerate() {
+            let written = dev
+                .write(packet)
+                .map_err(|e| format!("USB HID write failed at chunk {idx}/{total}: {e}"))?;
+            if written != packet.len() {
+                return Err(format!(
+                    "Short USB HID write at chunk {idx}/{total}: wrote {written} of {} bytes",
+                    packet.len()
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn send_feature_report(&self, data: &[u8]) -> Result<(), String> {
@@ -279,6 +315,18 @@ struct DeviceSyncQueue {
     sync_gen: AtomicU64,
 }
 
+#[derive(Clone, Default)]
+struct LiveBackdropCache {
+    /// Per-key custom background RGB (`bg_color`); absent keys default to pure `#000000` black.
+    key_bgs: HashMap<usize, [u8; 3]>,
+    /// Signature of the current Touch Strip wallpaper, strip `bg_color`, and per-dial `bg_color`s
+    /// so 1 Hz single-slot updates skip rebuilding `touch_strip_rgb` when unchanged.
+    touch_sig: String,
+    /// Pre-rendered Touch Strip backdrop (strip `bg_color` + wallpaper + per-dial `bg_color`),
+    /// sized to `kind.touchscreen_size()` (e.g., 800x100 or 1200x100).
+    touch_strip_rgb: Option<Arc<ImageBuffer<Rgb<u8>, Vec<u8>>>>,
+}
+
 #[derive(Clone)]
 pub struct HardwareManager {
     hid_api: Arc<Mutex<Option<HidApi>>>,
@@ -288,6 +336,7 @@ pub struct HardwareManager {
     listener_stops: Arc<Mutex<HashMap<PathBuf, Arc<AtomicBool>>>>,
     active_animations: Arc<Mutex<HashMap<String, (String, Arc<AtomicBool>)>>>,
     sync_workers: Arc<Mutex<HashMap<PathBuf, Arc<DeviceSyncQueue>>>>,
+    live_backdrops: Arc<Mutex<HashMap<PathBuf, LiveBackdropCache>>>,
     native_host: Arc<Mutex<Option<crate::native_sdk::NativePluginHost>>>,
     suspended: Arc<AtomicBool>,
     branding_locked: Arc<AtomicBool>,
@@ -310,15 +359,28 @@ fn sleep_interruptible(stop_flag: &AtomicBool, duration: Duration) {
 }
 
 fn parse_hex_color(hex: &str) -> Option<(f64, f64, f64)> {
+    let [r, g, b] = parse_hex_rgb_u8(hex)?;
+    Some((r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0))
+}
+
+fn parse_hex_rgb_u8(hex: &str) -> Option<[u8; 3]> {
     let hex = hex.trim().trim_start_matches('#');
     if hex.len() == 6 {
         let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
         let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
         let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-        Some((r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0))
+        Some([r, g, b])
     } else {
         None
     }
+}
+
+#[inline]
+fn blend_channel(fg: u8, bg: u8, a: u8) -> u8 {
+    let fg = fg as u32;
+    let bg = bg as u32;
+    let a = a as u32;
+    ((fg * a + bg * (255 - a) + 127) / 255) as u8
 }
 
 fn convert_original_key_index(key: usize) -> usize {
@@ -389,6 +451,7 @@ impl HardwareManager {
             listener_stops: Arc::new(Mutex::new(HashMap::new())),
             active_animations: Arc::new(Mutex::new(HashMap::new())),
             sync_workers: Arc::new(Mutex::new(HashMap::new())),
+            live_backdrops: Arc::new(Mutex::new(HashMap::new())),
             native_host: Arc::new(Mutex::new(None)),
             suspended: Arc::new(AtomicBool::new(false)),
             branding_locked: Arc::new(AtomicBool::new(false)),
@@ -1524,6 +1587,9 @@ impl HardwareManager {
         key: usize,
         image_data: &[u8],
     ) -> Result<(), String> {
+        if image_data.is_empty() {
+            return Ok(());
+        }
         match kind {
             DeviceKind::StreamDeckPedal => Ok(()),
             DeviceKind::StreamDeckOriginal => {
@@ -1532,6 +1598,7 @@ impl HardwareManager {
                 let hw_key = convert_original_key_index(key);
                 let mut bytes_remaining = image_data.len();
                 let mut page_number: usize = 0;
+                let mut packets: Vec<Vec<u8>> = Vec::with_capacity(2);
 
                 while bytes_remaining > 0 {
                     let this_length = std::cmp::min(bytes_remaining, payload_len);
@@ -1549,14 +1616,13 @@ impl HardwareManager {
                     let copy_len = this_length.min(REPORT_LEN - 16);
                     packet[16..16 + copy_len]
                         .copy_from_slice(&image_data[bytes_sent..bytes_sent + copy_len]);
-
-                    dev.write_packet(&packet)
-                        .map_err(|e| format!("StreamDeckOriginal write_key_image failed: {e}"))?;
+                    packets.push(packet);
 
                     bytes_remaining -= this_length;
                     page_number += 1;
                 }
-                Ok(())
+                dev.write_packets(&packets)
+                    .map_err(|e| format!("StreamDeckOriginal write_key_image failed: {e}"))
             }
             DeviceKind::StreamDeckMini => {
                 const REPORT_LEN: usize = 1024;
@@ -1565,13 +1631,15 @@ impl HardwareManager {
 
                 let mut bytes_remaining = image_data.len();
                 let mut page_number: usize = 0;
+                let mut packets: Vec<Vec<u8>> =
+                    Vec::with_capacity((image_data.len() + PAYLOAD_LEN - 1) / PAYLOAD_LEN);
 
                 while bytes_remaining > 0 {
                     let this_length = std::cmp::min(bytes_remaining, PAYLOAD_LEN);
                     let is_last: u8 = if this_length == bytes_remaining { 1 } else { 0 };
                     let bytes_sent = page_number * PAYLOAD_LEN;
 
-                    let mut packet = [0u8; REPORT_LEN];
+                    let mut packet = vec![0u8; REPORT_LEN];
                     packet[0] = 0x02;
                     packet[1] = 0x01;
                     packet[2] = (page_number & 0xFF) as u8;
@@ -1581,14 +1649,13 @@ impl HardwareManager {
 
                     packet[HEADER_LEN..HEADER_LEN + this_length]
                         .copy_from_slice(&image_data[bytes_sent..bytes_sent + this_length]);
-
-                    dev.write_packet(&packet)
-                        .map_err(|e| format!("StreamDeckMini write_key_image failed: {e}"))?;
+                    packets.push(packet);
 
                     bytes_remaining -= this_length;
                     page_number += 1;
                 }
-                Ok(())
+                dev.write_packets(&packets)
+                    .map_err(|e| format!("StreamDeckMini write_key_image failed: {e}"))
             }
             _ => {
                 // Gen2 JPEG protocol: MK.2, Original V2, XL, XL V2, Neo, Plus, Plus XL, Studio
@@ -1598,13 +1665,15 @@ impl HardwareManager {
 
                 let mut bytes_remaining = image_data.len();
                 let mut page_number: u16 = 0;
+                let mut packets: Vec<Vec<u8>> =
+                    Vec::with_capacity((image_data.len() + PAYLOAD_LEN - 1) / PAYLOAD_LEN);
 
                 while bytes_remaining > 0 {
                     let this_length = std::cmp::min(bytes_remaining, PAYLOAD_LEN);
                     let is_last: u8 = if this_length == bytes_remaining { 1 } else { 0 };
                     let bytes_sent = page_number as usize * PAYLOAD_LEN;
 
-                    let mut packet = [0u8; REPORT_LEN];
+                    let mut packet = vec![0u8; REPORT_LEN];
                     packet[0] = 0x02; // Output Report ID
                     packet[1] = 0x07; // Set key image command
                     packet[2] = (key & 0xFF) as u8;
@@ -1616,14 +1685,13 @@ impl HardwareManager {
 
                     packet[HEADER_LEN..HEADER_LEN + this_length]
                         .copy_from_slice(&image_data[bytes_sent..bytes_sent + this_length]);
-
-                    dev.write_packet(&packet)
-                        .map_err(|e| format!("Gen2 write_key_image failed: {e}"))?;
+                    packets.push(packet);
 
                     page_number += 1;
                     bytes_remaining -= this_length;
                 }
-                Ok(())
+                dev.write_packets(&packets)
+                    .map_err(|e| format!("Gen2 write_key_image failed: {e}"))
             }
         }
     }
@@ -1669,15 +1737,20 @@ impl HardwareManager {
             (x_pos, y_pos, width, height)
         };
 
+        if jpeg_data.is_empty() {
+            return Ok(());
+        }
         let mut bytes_remaining = jpeg_data.len();
         let mut page_number: u16 = 0;
+        let mut packets: Vec<Vec<u8>> =
+            Vec::with_capacity((jpeg_data.len() + PAYLOAD_LEN - 1) / PAYLOAD_LEN);
 
         while bytes_remaining > 0 {
             let this_length = std::cmp::min(bytes_remaining, PAYLOAD_LEN);
             let is_last: u8 = if this_length == bytes_remaining { 1 } else { 0 };
             let bytes_sent = page_number as usize * PAYLOAD_LEN;
 
-            let mut packet = [0u8; REPORT_LEN];
+            let mut packet = vec![0u8; REPORT_LEN];
             packet[0] = 0x02; // Output Report ID
             packet[1] = 0x0C; // Set touchscreen image command
             packet[2] = (int_x & 0xFF) as u8;
@@ -1697,15 +1770,14 @@ impl HardwareManager {
 
             packet[HEADER_LEN..HEADER_LEN + this_length]
                 .copy_from_slice(&jpeg_data[bytes_sent..bytes_sent + this_length]);
-
-            dev.write_packet(&packet)
-                .map_err(|e| format!("write_touchscreen_image failed: {e}"))?;
+            packets.push(packet);
 
             page_number += 1;
             bytes_remaining -= this_length;
         }
 
-        Ok(())
+        dev.write_packets(&packets)
+            .map_err(|e| format!("write_touchscreen_image failed: {e}"))
     }
 
     pub fn write_touchscreen_image(
@@ -1724,19 +1796,24 @@ impl HardwareManager {
 
     /// Write the 248x58 JPEG Info Bar image to Stream Deck Neo (command 0x02 0x0B)
     pub fn write_neo_screen_image_direct(dev: &dyn DeckDevice, jpeg_data: &[u8]) -> Result<(), String> {
+        if jpeg_data.is_empty() {
+            return Ok(());
+        }
         const REPORT_LEN: usize = 1024;
         const HEADER_LEN: usize = 8;
         const PAYLOAD_LEN: usize = REPORT_LEN - HEADER_LEN;
 
         let mut bytes_remaining = jpeg_data.len();
         let mut page_number: u16 = 0;
+        let mut packets: Vec<Vec<u8>> =
+            Vec::with_capacity((jpeg_data.len() + PAYLOAD_LEN - 1) / PAYLOAD_LEN);
 
         while bytes_remaining > 0 {
             let this_length = std::cmp::min(bytes_remaining, PAYLOAD_LEN);
             let is_last: u8 = if this_length == bytes_remaining { 1 } else { 0 };
             let bytes_sent = page_number as usize * PAYLOAD_LEN;
 
-            let mut packet = [0u8; REPORT_LEN];
+            let mut packet = vec![0u8; REPORT_LEN];
             packet[0] = 0x02;
             packet[1] = 0x0B; // Neo Info Bar screen image command
             packet[2] = 0x00;
@@ -1748,14 +1825,13 @@ impl HardwareManager {
 
             packet[HEADER_LEN..HEADER_LEN + this_length]
                 .copy_from_slice(&jpeg_data[bytes_sent..bytes_sent + this_length]);
-
-            dev.write_packet(&packet)
-                .map_err(|e| format!("write_neo_screen_image failed: {e}"))?;
+            packets.push(packet);
 
             page_number += 1;
             bytes_remaining -= this_length;
         }
-        Ok(())
+        dev.write_packets(&packets)
+            .map_err(|e| format!("write_neo_screen_image failed: {e}"))
     }
 
     /// Pre-renders the static key background + icon (or native Cairo vector visual) layer
@@ -1942,18 +2018,232 @@ impl HardwareManager {
         encoded
     }
 
-    fn has_panoramic_touchscreen_content(page: &crate::models::Page) -> bool {
-        page.touchscreen_action.as_ref().map_or(false, |act| {
+    fn wallpaper_cache_key(path: &str, width: u32, height: u32) -> Option<String> {
+        let meta = std::fs::metadata(path).ok()?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Some(format!("{path}:{mtime}:{}:{width}x{height}", meta.len()))
+    }
+
+    fn load_touch_wallpaper_bgrx(path: &str, width: u32, height: u32) -> Option<Arc<Vec<u8>>> {
+        static CACHE: std::sync::OnceLock<Mutex<Option<(String, Arc<Vec<u8>>)>>> =
+            std::sync::OnceLock::new();
+        let key = Self::wallpaper_cache_key(path, width, height)?;
+        let cell = CACHE.get_or_init(|| Mutex::new(None));
+        if let Some((ref cached_key, ref bytes)) = *cell.lock().unwrap() {
+            if cached_key == &key {
+                return Some(bytes.clone());
+            }
+        }
+        let pixbuf = gdk_pixbuf::Pixbuf::from_file_at_scale(
+            path,
+            width as i32,
+            height as i32,
+            false,
+        )
+        .ok()?;
+        let surf = ImageSurface::create(Format::ARgb32, width as i32, height as i32).ok()?;
+        {
+            let cr = Context::new(&surf).ok()?;
+            cr.set_source_pixbuf(&pixbuf, 0.0, 0.0);
+            let _ = cr.paint();
+        }
+        let stride = surf.stride() as usize;
+        let data = surf.take_data().ok()?;
+        let row_bytes = (width as usize) * 4;
+        let mut tight = Vec::with_capacity(row_bytes * (height as usize));
+        for y in 0..(height as usize) {
+            let start = y * stride;
+            tight.extend_from_slice(&data[start..start + row_bytes]);
+        }
+        let arc = Arc::new(tight);
+        *cell.lock().unwrap() = Some((key, arc.clone()));
+        Some(arc)
+    }
+
+    /// Paints the Touch Strip base backdrop (solid pure black -> optional strip `bg_color` ->
+    /// optional full-width wallpaper image). Always painted underneath all dial action slots.
+    fn paint_touchscreen_strip_background(
+        cr: &Context,
+        page: &crate::models::Page,
+        width: u32,
+        height: u32,
+    ) {
+        cr.set_source_rgb(0.0, 0.0, 0.0);
+        cr.rectangle(0.0, 0.0, width as f64, height as f64);
+        let _ = cr.fill();
+
+        if let Some(ref action) = page.touchscreen_action {
+            let app = action.active_appearance();
+            if let Some(ref bg_hex) = app.bg_color {
+                if let Some((bg_r, bg_g, bg_b)) = parse_hex_color(bg_hex) {
+                    cr.set_source_rgb(bg_r, bg_g, bg_b);
+                    cr.rectangle(0.0, 0.0, width as f64, height as f64);
+                    let _ = cr.fill();
+                }
+            }
+
+            if let Some(ref icon_path) = app.icon_path {
+                if Path::new(icon_path).exists() {
+                    if let Some(bgrx) = Self::load_touch_wallpaper_bgrx(icon_path, width, height) {
+                        if let Ok(wp_surf) = ImageSurface::create_for_data(
+                            (*bgrx).clone(),
+                            Format::ARgb32,
+                            width as i32,
+                            height as i32,
+                            (width * 4) as i32,
+                        ) {
+                            let _ = cr.set_source_surface(&wp_surf, 0.0, 0.0);
+                            let _ = cr.paint();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn compute_touch_backdrop_sig(kind: DeviceKind, page: &crate::models::Page) -> String {
+        let Some((tw, th)) = kind.touchscreen_size() else {
+            return String::new();
+        };
+        let mut sig = format!("{tw}x{th}|");
+        if let Some(ref act) = page.touchscreen_action {
             let app = act.active_appearance();
-            !app.title.is_empty()
-                || app.bg_color.is_some()
-                || app.icon_path.is_some()
-                || (act.action_id != "custom"
-                    && act.action_id != "touchscreen"
-                    && act.action_id != "switch_pages"
-                    && act.action_id != "disabled"
-                    && !act.action_name.is_empty())
-        })
+            if let Some(ref bg) = app.bg_color {
+                sig.push_str(bg);
+            }
+            sig.push('|');
+            if let Some(ref p) = app.icon_path {
+                if let Some(k) = Self::wallpaper_cache_key(p, tw, th) {
+                    sig.push_str(&k);
+                }
+            }
+        }
+        let dial_count = kind.dial_count();
+        for i in 0..dial_count {
+            sig.push('|');
+            if let Some(act) = page.dial_actions.get(&i) {
+                if let Some(ref bg) = act.active_appearance().bg_color {
+                    sig.push_str(bg);
+                }
+            }
+        }
+        sig
+    }
+
+    fn build_live_backdrop_cache(
+        kind: DeviceKind,
+        page: &crate::models::Page,
+        prev: Option<&LiveBackdropCache>,
+    ) -> LiveBackdropCache {
+        let mut key_bgs = HashMap::new();
+        for (&k, act) in &page.keys {
+            if let Some(rgb) = act
+                .active_appearance()
+                .bg_color
+                .as_deref()
+                .and_then(parse_hex_rgb_u8)
+            {
+                key_bgs.insert(k, rgb);
+            }
+        }
+
+        let touch_sig = Self::compute_touch_backdrop_sig(kind, page);
+        if let Some(p) = prev {
+            if p.touch_sig == touch_sig {
+                return LiveBackdropCache {
+                    key_bgs,
+                    touch_sig,
+                    touch_strip_rgb: p.touch_strip_rgb.clone(),
+                };
+            }
+        }
+
+        let touch_strip_rgb = if let Some((tw, th)) = kind.touchscreen_size() {
+            let has_strip_bg = page.touchscreen_action.as_ref().map_or(false, |act| {
+                let app = act.active_appearance();
+                app.bg_color.as_deref().and_then(parse_hex_rgb_u8).is_some()
+                    || app
+                        .icon_path
+                        .as_deref()
+                        .map_or(false, |p| !p.is_empty() && Path::new(p).exists())
+            });
+            let has_dial_bg = page.dial_actions.values().any(|act| {
+                act.active_appearance()
+                    .bg_color
+                    .as_deref()
+                    .and_then(parse_hex_rgb_u8)
+                    .is_some()
+            });
+
+            if has_strip_bg || has_dial_bg {
+                if let Ok(surface) = ImageSurface::create(Format::Rgb24, tw as i32, th as i32) {
+                    if let Ok(cr) = Context::new(&surface) {
+                        Self::paint_touchscreen_strip_background(&cr, page, tw, th);
+                        let dial_count = kind.dial_count().max(1);
+                        let slot_w = (tw as f64) / (dial_count as f64);
+                        for i in 0..dial_count {
+                            if let Some(act) = page.dial_actions.get(&i) {
+                                if let Some(ref bg_hex) = act.active_appearance().bg_color {
+                                    if let Some((r, g, b)) = parse_hex_color(bg_hex) {
+                                        cr.set_source_rgb(r, g, b);
+                                        cr.rectangle((i as f64) * slot_w, 0.0, slot_w, th as f64);
+                                        let _ = cr.fill();
+                                    }
+                                }
+                            }
+                        }
+                        drop(cr);
+                        let stride = surface.stride() as usize;
+                        if let Ok(data) = surface.take_data() {
+                            let mut img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::new(tw, th);
+                            for y in 0..th {
+                                for x in 0..tw {
+                                    let offset = y as usize * stride + x as usize * 4;
+                                    img.put_pixel(
+                                        x,
+                                        y,
+                                        Rgb([data[offset + 2], data[offset + 1], data[offset]]),
+                                    );
+                                }
+                            }
+                            Some(Arc::new(img))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        LiveBackdropCache {
+            key_bgs,
+            touch_sig,
+            touch_strip_rgb,
+        }
+    }
+
+    fn refresh_live_backdrops(&self, dev_path: &Path, kind: DeviceKind, profile: &Profile) {
+        if let Some(page) = profile.current_page() {
+            let prev = self.live_backdrops.lock().unwrap().get(dev_path).cloned();
+            let cache = Self::build_live_backdrop_cache(kind, page, prev.as_ref());
+            self.live_backdrops
+                .lock()
+                .unwrap()
+                .insert(dev_path.to_path_buf(), cache);
+        }
     }
 
     fn paint_touchscreen_dial_slot(
@@ -2140,8 +2430,8 @@ impl HardwareManager {
     }
 
     /// Renders a single dial segment (e.g. 200x100) for partial USB touchscreen updates
-    /// (4x faster on Stream Deck +, 6x faster on Stream Deck + XL). Returns `None` when a
-    /// panoramic touchscreen action spans the whole strip so caller can fall back to full-strip render.
+    /// (4x faster on Stream Deck +, 6x faster on Stream Deck + XL), preserving that dial's
+    /// pixel-aligned slice of any Touch Strip wallpaper or background color underneath.
     pub fn render_touchscreen_segment_jpeg(
         &self,
         device_key: &str,
@@ -2155,18 +2445,20 @@ impl HardwareManager {
             return None;
         }
         let page = profile.current_page()?;
-        if Self::has_panoramic_touchscreen_content(page) {
-            return None;
-        }
 
         let slot_w = tw / (dial_count as u32);
         let x_pos = (dial_idx as u32) * slot_w;
 
         let surface = ImageSurface::create(Format::Rgb24, slot_w as i32, th as i32).ok()?;
         let cr = Context::new(&surface).ok()?;
-        cr.set_source_rgb(0.0, 0.0, 0.0);
-        let _ = cr.paint();
 
+        // Layer 1 (Bottom): Pixel-aligned slice of the full Touch Strip backdrop (bg_color + wallpaper)
+        let _ = cr.save();
+        cr.translate(-(x_pos as f64), 0.0);
+        Self::paint_touchscreen_strip_background(&cr, page, tw, th);
+        let _ = cr.restore();
+
+        // Layer 2 (Top): Dial action content on top of the Touch Strip backdrop
         let native_host = self.get_native_host();
         Self::paint_touchscreen_dial_slot(
             &cr,
@@ -2203,7 +2495,8 @@ impl HardwareManager {
         Some((x_pos as u16, 0, slot_w as u16, th as u16, jpeg))
     }
 
-    /// Renders the touchscreen strip JPEG for Stream Deck + (800x100) or Stream Deck + XL (1200x100 -> rotated 90° CCW)
+    /// Renders the touchscreen strip JPEG for Stream Deck + (800x100) or Stream Deck + XL (1200x100 -> rotated 90° CCW).
+    /// Always paints the Touch Strip wallpaper / background first, then composites all dial actions on top.
     pub fn render_touchscreen_jpeg(&self, device_key: &str, kind: DeviceKind, profile: &Profile) -> Vec<u8> {
         let (width, height) = kind.touchscreen_size().unwrap_or((800, 100));
         let dial_count = kind.dial_count().max(1);
@@ -2217,51 +2510,37 @@ impl HardwareManager {
         let _ = cr.paint();
 
         if let Some(page) = profile.current_page() {
-            let has_panoramic_content = Self::has_panoramic_touchscreen_content(page);
+            // Layer 1 (Bottom): Touch Strip background color & wallpaper image
+            Self::paint_touchscreen_strip_background(&cr, page, width, height);
 
-            if has_panoramic_content {
+            // Layer 2 (Top): Dial actions ALWAYS render on top of the wallpaper
+            let native_host = self.get_native_host();
+            for i in 0..dial_count {
+                let slot_x = (i as f64) * slot_w;
+                Self::paint_touchscreen_dial_slot(
+                    &cr,
+                    device_key,
+                    page,
+                    i,
+                    slot_x,
+                    slot_w,
+                    height as f64,
+                    native_host.as_ref(),
+                );
+            }
+
+            // Optional legacy strip title only when no dial actions are placed on the page
+            if page.dial_actions.is_empty() {
                 if let Some(ref action) = page.touchscreen_action {
                     let app = action.active_appearance();
-                    let title = if !app.show_title || app.title.is_empty() {
-                        ""
-                    } else {
-                        &app.title
-                    };
-
-                    if let Some(ref bg_hex) = app.bg_color {
-                        if let Some((bg_r, bg_g, bg_b)) = parse_hex_color(bg_hex) {
-                            cr.set_source_rgb(bg_r, bg_g, bg_b);
-                            cr.rectangle(0.0, 0.0, width as f64, height as f64);
-                            let _ = cr.fill();
-                        }
-                    }
-
-                    if let Some(ref icon_path) = app.icon_path {
-                        if Path::new(icon_path).exists() {
-                            let scale_pct = (app.icon_scale.clamp(20, 100) as f64) / 100.0;
-                            let target_w = (width as f64 * scale_pct) as i32;
-                            let target_h = (height as f64 * scale_pct) as i32;
-                            if let Ok(pixbuf) = gdk_pixbuf::Pixbuf::from_file_at_scale(
-                                icon_path, target_w, target_h, false,
-                            ) {
-                                let pw = pixbuf.width() as f64;
-                                let ph = pixbuf.height() as f64;
-                                let px = (width as f64 - pw) / 2.0;
-                                let py = (height as f64 - ph) / 2.0;
-                                cr.set_source_pixbuf(&pixbuf, px, py);
-                                let _ = cr.paint();
-                            }
-                        }
-                    }
-
-                    if !title.is_empty() {
+                    if app.show_title && !app.title.is_empty() {
                         let layout = pc::create_layout(&cr);
                         let mut font_desc = pango::FontDescription::new();
                         font_desc.set_family(&app.font_family);
                         font_desc.set_size(15 * pango::SCALE);
                         font_desc.set_weight(pango::Weight::Bold);
                         layout.set_font_description(Some(&font_desc));
-                        layout.set_text(title);
+                        layout.set_text(&app.title);
                         layout.set_alignment(pango::Alignment::Center);
                         layout.set_width((width as i32) * pango::SCALE);
 
@@ -2271,21 +2550,6 @@ impl HardwareManager {
                         cr.move_to(0.0, 36.0);
                         pc::show_layout(&cr, &layout);
                     }
-                }
-            } else {
-                let native_host = self.get_native_host();
-                for i in 0..dial_count {
-                    let slot_x = (i as f64) * slot_w;
-                    Self::paint_touchscreen_dial_slot(
-                        &cr,
-                        device_key,
-                        page,
-                        i,
-                        slot_x,
-                        slot_w,
-                        height as f64,
-                        native_host.as_ref(),
-                    );
                 }
             }
         }
@@ -2412,6 +2676,7 @@ impl HardwareManager {
             .lock()
             .unwrap()
             .insert(dev_path.to_path_buf(), false);
+        self.refresh_live_backdrops(dev_path, kind, profile);
 
         let dev_arc = match self.get_or_open_device(dev_path) {
             Ok(d) => d,
@@ -2461,14 +2726,29 @@ impl HardwareManager {
                         thread::spawn(move || {
                             if let Some(anim) = GifAnimation::load_key_gif(&path_str, kind) {
                                 let mut frame_idx = 0;
+                                let mut err_count: u32 = 0;
                                 while !stop_flag.load(Ordering::SeqCst) {
                                     let (ref frame_bytes, delay_ms) = anim.frames[frame_idx];
-                                    let _ = Self::write_key_image_direct(
+                                    match Self::write_key_image_direct(
                                         dev_arc_anim.as_ref(),
                                         kind,
                                         key,
                                         frame_bytes,
-                                    );
+                                    ) {
+                                        Ok(()) => err_count = 0,
+                                        Err(e) if !stop_flag.load(Ordering::SeqCst) => {
+                                            err_count += 1;
+                                            if err_count == 1 || err_count % 25 == 0 {
+                                                tracing::warn!(
+                                                    "GIF key {} write failed (error #{}): {}",
+                                                    key,
+                                                    err_count,
+                                                    e
+                                                );
+                                            }
+                                        }
+                                        Err(_) => {}
+                                    }
                                     frame_idx = (frame_idx + 1) % anim.frames.len();
                                     sleep_interruptible(&stop_flag, Duration::from_millis(delay_ms as u64));
                                 }
@@ -2540,13 +2820,16 @@ impl HardwareManager {
                         drop(anim_lock);
 
                         // Immediately push initial static frame (t=0.0) so key renders with zero delay
-                        let _ = Self::write_key_image_direct(dev_arc.as_ref(), kind, key, &encoded_0);
+                        if let Err(e) = Self::write_key_image_direct(dev_arc.as_ref(), kind, key, &encoded_0) {
+                            tracing::warn!("Marquee initial write failed for key {}: {}", key, e);
+                        }
 
                         // Lightweight marquee ticker (~12 FPS) reusing the pre-rendered icon/bg base buffer
                         let dev_arc_anim = dev_arc.clone();
                         let app_owned = app.clone();
                         thread::spawn(move || {
                             let started = std::time::Instant::now();
+                            let mut err_count: u32 = 0;
                             while !stop_flag.load(Ordering::SeqCst) {
                                 sleep_interruptible(&stop_flag, Duration::from_millis(85));
                                 if stop_flag.load(Ordering::SeqCst) {
@@ -2563,7 +2846,21 @@ impl HardwareManager {
                                     true,
                                     elapsed,
                                 );
-                                let _ = Self::write_key_image_direct(dev_arc_anim.as_ref(), kind, key, &frame_bytes);
+                                match Self::write_key_image_direct(dev_arc_anim.as_ref(), kind, key, &frame_bytes) {
+                                    Ok(()) => err_count = 0,
+                                    Err(e) if !stop_flag.load(Ordering::SeqCst) => {
+                                        err_count += 1;
+                                        if err_count == 1 || err_count % 25 == 0 {
+                                            tracing::warn!(
+                                                "Marquee key {} write failed (error #{}): {}",
+                                                key,
+                                                err_count,
+                                                e
+                                            );
+                                        }
+                                    }
+                                    Err(_) => {}
+                                }
                             }
                         });
                         continue;
@@ -2597,6 +2894,7 @@ impl HardwareManager {
 
             let touch_gif_path = profile
                 .current_page()
+                .filter(|p| p.dial_actions.is_empty())
                 .and_then(|p| p.touchscreen_action.as_ref())
                 .and_then(|a| a.active_appearance().icon_path.as_deref())
                 .filter(|p| p.to_lowercase().ends_with(".gif") && Path::new(p).exists());
@@ -2620,9 +2918,10 @@ impl HardwareManager {
                     thread::spawn(move || {
                         if let Some(anim) = GifAnimation::load_touchscreen_gif(&path_str, kind) {
                             let mut frame_idx = 0;
+                            let mut err_count: u32 = 0;
                             while !stop_flag.load(Ordering::SeqCst) {
                                 let (ref jpeg, delay_ms) = anim.frames[frame_idx];
-                                let _ = Self::write_touchscreen_image_direct(
+                                match Self::write_touchscreen_image_direct(
                                     dev_arc_anim.as_ref(),
                                     kind,
                                     0,
@@ -2630,7 +2929,20 @@ impl HardwareManager {
                                     tw as u16,
                                     th as u16,
                                     jpeg,
-                                );
+                                ) {
+                                    Ok(()) => err_count = 0,
+                                    Err(e) if !stop_flag.load(Ordering::SeqCst) => {
+                                        err_count += 1;
+                                        if err_count == 1 || err_count % 25 == 0 {
+                                            tracing::warn!(
+                                                "Touchscreen GIF write failed (error #{}): {}",
+                                                err_count,
+                                                e
+                                            );
+                                        }
+                                    }
+                                    Err(_) => {}
+                                }
                                 frame_idx = (frame_idx + 1) % anim.frames.len();
                                 sleep_interruptible(&stop_flag, Duration::from_millis(delay_ms as u64));
                             }
@@ -2739,28 +3051,129 @@ impl HardwareManager {
         q.cv.notify_one();
     }
 
-    fn rgba_to_rgb_resized(rgba: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Option<ImageBuffer<Rgb<u8>, Vec<u8>>> {
+    fn resize_rgba_if_needed<'a>(
+        rgba: &'a [u8],
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Option<std::borrow::Cow<'a, [u8]>> {
         let expected = (src_w as usize).checked_mul(src_h as usize)?.checked_mul(4)?;
         if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || rgba.len() != expected {
             return None;
         }
-        let mut raw_rgb = Vec::with_capacity((src_w as usize) * (src_h as usize) * 3);
-        for px in rgba.chunks_exact(4) {
-            raw_rgb.push(px[0]);
-            raw_rgb.push(px[1]);
-            raw_rgb.push(px[2]);
-        }
-        let rgb = ImageBuffer::<Rgb<u8>, Vec<u8>>::from_raw(src_w, src_h, raw_rgb)?;
         if src_w == dst_w && src_h == dst_h {
-            Some(rgb)
+            Some(std::borrow::Cow::Borrowed(rgba))
         } else {
-            Some(image::imageops::resize(
-                &rgb,
+            let src_img = image::RgbaImage::from_raw(src_w, src_h, rgba.to_vec())?;
+            let resized = image::imageops::resize(
+                &src_img,
                 dst_w,
                 dst_h,
                 image::imageops::FilterType::Triangle,
-            ))
+            );
+            Some(std::borrow::Cow::Owned(resized.into_raw()))
         }
+    }
+
+    /// Straight-alpha composites a live `SetFrame` RGBA buffer onto a key's custom background color
+    /// (or pure `#000000` black when unset), matching `render_key_base_layer`'s subtle 2px edge
+    /// highlight for custom-colored keys so static and live frames stay visually seamless.
+    fn composite_rgba_over_key_bg(
+        rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        custom_bg: Option<[u8; 3]>,
+    ) -> Option<ImageBuffer<Rgb<u8>, Vec<u8>>> {
+        let pixels = Self::resize_rgba_if_needed(rgba, src_w, src_h, dst_w, dst_h)?;
+        let bg = custom_bg.unwrap_or([0, 0, 0]);
+        let border_bg = custom_bg.map(|[r, g, b]| [
+            r.saturating_add(38),
+            g.saturating_add(38),
+            b.saturating_add(38),
+        ]);
+        let mut out = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 3);
+        let mut chunks = pixels.chunks_exact(4);
+        for y in 0..dst_h {
+            let y_border = y < 2 || y + 2 >= dst_h;
+            for x in 0..dst_w {
+                let px = chunks.next()?;
+                let a = px[3];
+                let base = if let Some(b_col) = border_bg {
+                    if y_border || x < 2 || x + 2 >= dst_w {
+                        b_col
+                    } else {
+                        bg
+                    }
+                } else {
+                    bg
+                };
+                if a == 255 {
+                    out.push(px[0]);
+                    out.push(px[1]);
+                    out.push(px[2]);
+                } else if a == 0 {
+                    out.push(base[0]);
+                    out.push(base[1]);
+                    out.push(base[2]);
+                } else {
+                    out.push(blend_channel(px[0], base[0], a));
+                    out.push(blend_channel(px[1], base[1], a));
+                    out.push(blend_channel(px[2], base[2], a));
+                }
+            }
+        }
+        ImageBuffer::<Rgb<u8>, Vec<u8>>::from_raw(dst_w, dst_h, out)
+    }
+
+    /// Straight-alpha composites a live `SetFrame` dial RGBA buffer onto the matching horizontal
+    /// slice `[x_offset .. x_offset + dst_w]` of the cached Touch Strip backdrop (or pure `#000000`).
+    fn composite_rgba_over_touch_backdrop(
+        rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        backdrop: Option<&ImageBuffer<Rgb<u8>, Vec<u8>>>,
+        x_offset: u32,
+    ) -> Option<ImageBuffer<Rgb<u8>, Vec<u8>>> {
+        let pixels = Self::resize_rgba_if_needed(rgba, src_w, src_h, dst_w, dst_h)?;
+        let mut out = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 3);
+        let mut chunks = pixels.chunks_exact(4);
+        for y in 0..dst_h {
+            for x in 0..dst_w {
+                let px = chunks.next()?;
+                let a = px[3];
+                if a == 255 {
+                    out.push(px[0]);
+                    out.push(px[1]);
+                    out.push(px[2]);
+                } else {
+                    let base = backdrop
+                        .and_then(|b| {
+                            let bx = x_offset + x;
+                            if bx < b.width() && y < b.height() {
+                                Some(b.get_pixel(bx, y).0)
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or([0, 0, 0]);
+                    if a == 0 {
+                        out.push(base[0]);
+                        out.push(base[1]);
+                        out.push(base[2]);
+                    } else {
+                        out.push(blend_channel(px[0], base[0], a));
+                        out.push(blend_channel(px[1], base[1], a));
+                        out.push(blend_channel(px[2], base[2], a));
+                    }
+                }
+            }
+        }
+        ImageBuffer::<Rgb<u8>, Vec<u8>>::from_raw(dst_w, dst_h, out)
     }
 
     fn push_live_frame_blocking(
@@ -2797,7 +3210,15 @@ impl HardwareManager {
                         }
                     }
                 }
-                let Some(rgb) = Self::rgba_to_rgb_resized(rgba, width, height, kw, kh) else {
+                let custom_bg = self
+                    .live_backdrops
+                    .lock()
+                    .unwrap()
+                    .get(dev_path)
+                    .and_then(|c| c.key_bgs.get(&key).copied());
+                let Some(rgb) = Self::composite_rgba_over_key_bg(
+                    rgba, width, height, kw, kh, custom_bg,
+                ) else {
                     return;
                 };
                 let (rot_ccw, flip_x, flip_y) = kind.key_image_transform();
@@ -2818,7 +3239,21 @@ impl HardwareManager {
                 }
                 let slot_w = tw / (dial_count as u32);
                 let x_pos = (dial_idx as u32) * slot_w;
-                let Some(rgb) = Self::rgba_to_rgb_resized(rgba, width, height, slot_w, th) else {
+                let touch_backdrop = self
+                    .live_backdrops
+                    .lock()
+                    .unwrap()
+                    .get(dev_path)
+                    .and_then(|c| c.touch_strip_rgb.clone());
+                let Some(rgb) = Self::composite_rgba_over_touch_backdrop(
+                    rgba,
+                    width,
+                    height,
+                    slot_w,
+                    th,
+                    touch_backdrop.as_deref(),
+                    x_pos,
+                ) else {
                     return;
                 };
                 let transformed =
@@ -2848,6 +3283,7 @@ impl HardwareManager {
         if !kind.is_visual() || self.is_suspended() || self.is_branding_locked() {
             return;
         }
+        self.refresh_live_backdrops(dev_path, kind, profile);
         let Ok(dev_arc) = self.get_or_open_device(dev_path) else {
             return;
         };
@@ -2923,11 +3359,14 @@ impl HardwareManager {
                         anim_lock.insert(key_anim_id.clone(), (marquee_sig, stop_flag.clone()));
                         drop(anim_lock);
 
-                        let _ = Self::write_key_image_direct(dev_arc.as_ref(), kind, key, &encoded_0);
+                        if let Err(e) = Self::write_key_image_direct(dev_arc.as_ref(), kind, key, &encoded_0) {
+                            tracing::warn!("Marquee initial write failed for key {}: {}", key, e);
+                        }
                         let dev_arc_anim = dev_arc.clone();
                         let app_owned = app.clone();
                         thread::spawn(move || {
                             let started = std::time::Instant::now();
+                            let mut err_count: u32 = 0;
                             while !stop_flag.load(Ordering::SeqCst) {
                                 sleep_interruptible(&stop_flag, Duration::from_millis(85));
                                 if stop_flag.load(Ordering::SeqCst) {
@@ -2944,7 +3383,21 @@ impl HardwareManager {
                                     true,
                                     elapsed,
                                 );
-                                let _ = Self::write_key_image_direct(dev_arc_anim.as_ref(), kind, key, &frame_bytes);
+                                match Self::write_key_image_direct(dev_arc_anim.as_ref(), kind, key, &frame_bytes) {
+                                    Ok(()) => err_count = 0,
+                                    Err(e) if !stop_flag.load(Ordering::SeqCst) => {
+                                        err_count += 1;
+                                        if err_count == 1 || err_count % 25 == 0 {
+                                            tracing::warn!(
+                                                "Marquee key {} write failed (error #{}): {}",
+                                                key,
+                                                err_count,
+                                                e
+                                            );
+                                        }
+                                    }
+                                    Err(_) => {}
+                                }
                             }
                         });
                         return;
@@ -3231,5 +3684,170 @@ impl HardwareManager {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RecordingDeck {
+        /// Stores `(cmd, key_or_zero, is_last, page_num)` under one transport mutex,
+        /// mirroring `Mutex<HidDevice>`'s atomic `write_packets` serialization.
+        log: Mutex<Vec<(u8, u8, u8, u16)>>,
+    }
+
+    impl RecordingDeck {
+        fn new() -> Self {
+            Self {
+                log: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl DeckDevice for RecordingDeck {
+        fn write_packet(&self, data: &[u8]) -> Result<(), String> {
+            let mut log = self.log.lock().unwrap();
+            let page = u16::from_le_bytes([data[6], data[7]]);
+            log.push((data[1], data[2], data[3], page));
+            Ok(())
+        }
+
+        fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), String> {
+            let mut log = self.log.lock().unwrap();
+            for data in packets {
+                let page = u16::from_le_bytes([data[6], data[7]]);
+                log.push((data[1], data[2], data[3], page));
+                // Deliberately yield inside the atomic lock to prove another thread
+                // cannot interleave packets mid-transfer!
+                thread::yield_now();
+            }
+            Ok(())
+        }
+
+        fn send_feature_report(&self, _data: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn read_input_report(&self, _buf: &mut [u8]) -> Result<usize, String> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn concurrent_gen2_key_uploads_never_interleave_chunks() {
+        let dev = Arc::new(RecordingDeck::new());
+        let keys = [0usize, 4, 7, 31];
+        let payload = vec![0xABu8; 4800]; // 5 consecutive 1024-byte HID packets per image
+
+        thread::scope(|s| {
+            for &key in &keys {
+                let d = dev.clone();
+                let img = payload.clone();
+                s.spawn(move || {
+                    for _ in 0..40 {
+                        HardwareManager::write_key_image_direct(
+                            d.as_ref(),
+                            DeviceKind::StreamDeckXL,
+                            key,
+                            &img,
+                        )
+                        .expect("write_key_image_direct must succeed");
+                    }
+                });
+            }
+        });
+
+        let packets = dev.log.lock().unwrap();
+        assert_eq!(packets.len(), keys.len() * 40 * 5);
+
+        // Verify every 5-packet group belongs to one key with strictly ordered pages 0..=4
+        for transfer in packets.chunks_exact(5) {
+            let key_id = transfer[0].1;
+            for (expected_page, &(cmd, k, is_last, page)) in transfer.iter().enumerate() {
+                assert_eq!(cmd, 0x07);
+                assert_eq!(k, key_id, "chunks from different keys interleaved mid-transfer!");
+                assert_eq!(page, expected_page as u16);
+                assert_eq!(is_last, if expected_page == 4 { 1 } else { 0 });
+            }
+        }
+    }
+
+    #[test]
+    fn live_frame_key_alpha_composites_over_custom_bg_color() {
+        // 6x6 RGBA frame: transparent interior, opaque white center pixel, 50% red pixel
+        let mut rgba = vec![0u8; 6 * 6 * 4];
+        // Pixel (3, 3): opaque white
+        let p_white = (3 * 6 + 3) * 4;
+        rgba[p_white..p_white + 4].copy_from_slice(&[255, 255, 255, 255]);
+        // Pixel (2, 2): ~50% alpha pure red (255, 0, 0, 128)
+        let p_blend = (2 * 6 + 2) * 4;
+        rgba[p_blend..p_blend + 4].copy_from_slice(&[255, 0, 0, 128]);
+
+        // With custom blue background #1040C0
+        let comp = HardwareManager::composite_rgba_over_key_bg(
+            &rgba,
+            6,
+            6,
+            6,
+            6,
+            Some([0x10, 0x40, 0xC0]),
+        )
+        .expect("composite must succeed");
+
+        // Transparent interior pixel (3, 2) reveals custom bg color
+        assert_eq!(comp.get_pixel(3, 2).0, [0x10, 0x40, 0xC0]);
+        // Transparent border pixel (0, 0) gets subtle +38 edge highlight matching render_key_base_layer
+        assert_eq!(comp.get_pixel(0, 0).0, [0x10 + 38, 0x40 + 38, 0xC0 + 38]);
+        // Opaque foreground pixel stays pure white
+        assert_eq!(comp.get_pixel(3, 3).0, [255, 255, 255]);
+        // Semi-transparent red blends cleanly with blue background
+        let blended = comp.get_pixel(2, 2).0;
+        assert!(blended[0] > 120 && blended[2] > 80 && blended[2] < 110);
+
+        // With no custom bg color -> transparent pixels composite cleanly to pure #000000 black
+        let black = HardwareManager::composite_rgba_over_key_bg(&rgba, 6, 6, 6, 6, None)
+            .expect("composite over black must succeed");
+        assert_eq!(black.get_pixel(3, 2).0, [0, 0, 0]);
+        assert_eq!(black.get_pixel(0, 0).0, [0, 0, 0]);
+        assert_eq!(black.get_pixel(3, 3).0, [255, 255, 255]);
+    }
+
+    #[test]
+    fn live_frame_dial_alpha_composites_over_sliced_touchscreen_wallpaper() {
+        // Synthetic 800x100 strip backdrop where each 200px dial zone has a distinct RGB color
+        let mut strip: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::new(800, 100);
+        for y in 0..100 {
+            for x in 0..800 {
+                let col = match x / 200 {
+                    0 => Rgb([20, 40, 80]),
+                    1 => Rgb([40, 120, 60]),
+                    2 => Rgb([140, 30, 180]),
+                    _ => Rgb([200, 140, 20]),
+                };
+                strip.put_pixel(x, y, col);
+            }
+        }
+
+        // 200x100 transparent dial frame with an opaque green pixel at (10, 10)
+        let mut rgba = vec![0u8; 200 * 100 * 4];
+        let p_fg = (10 * 200 + 10) * 4;
+        rgba[p_fg..p_fg + 4].copy_from_slice(&[74, 222, 128, 255]);
+
+        // Composite dial 2 (x_offset = 400)
+        let dial2 = HardwareManager::composite_rgba_over_touch_backdrop(
+            &rgba,
+            200,
+            100,
+            200,
+            100,
+            Some(&strip),
+            400,
+        )
+        .expect("dial composite must succeed");
+
+        assert_eq!(dial2.get_pixel(0, 0).0, [140, 30, 180]);
+        assert_eq!(dial2.get_pixel(199, 99).0, [140, 30, 180]);
+        assert_eq!(dial2.get_pixel(10, 10).0, [74, 222, 128]);
     }
 }

@@ -1082,6 +1082,30 @@ pub fn create_settings_window(
     storage_group.add(&path_row);
 
     system_page.add(&storage_group);
+
+    let logs_group = PreferencesGroup::builder()
+        .title("Troubleshooting & Logs")
+        .description("Share Ballista and plugin diagnostic logs when reporting issues")
+        .build();
+
+    let logs_row = ActionRow::builder()
+        .title("Application Logs")
+        .subtitle("~/.local/share/ballista/logs/")
+        .icon_name("text-x-generic-symbolic")
+        .build();
+
+    let open_logs_btn = Button::with_label("Open Logs Folder");
+    open_logs_btn.set_valign(gtk::Align::Center);
+    open_logs_btn.add_css_class("flat");
+    open_logs_btn.set_tooltip_text(Some("Open Ballista logs directory in your file manager"));
+    open_logs_btn.connect_clicked(|_| {
+        let path = crate::core::logging::ensure_logs_dir();
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    });
+    logs_row.add_suffix(&open_logs_btn);
+    logs_group.add(&logs_row);
+
+    system_page.add(&logs_group);
     window.add(&system_page);
 
     // ===================== Page 4: About =====================

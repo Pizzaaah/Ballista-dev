@@ -3811,9 +3811,10 @@ impl MainWindow {
             {
                 let mut prof = prof_bg.borrow_mut();
                 if let Some(page) = prof.current_page_mut() {
-                    mutate_target_appearance(page, target, st, |app| app.bg_color = Some(hex));
+                    mutate_target_appearance(page, target, st, |app| app.bg_color = Some(hex.clone()));
                 }
             }
+            insp_bg_state.apply_preview_bg_color(Some(&hex));
             persist_bg();
             let prof = prof_bg.borrow();
             canvas_bg.render_profile_page(&prof);
@@ -3843,6 +3844,7 @@ impl MainWindow {
             insp_bg_rst.is_updating.set(true);
             insp_bg_rst.btn_color_picker.set_rgba(&RGBA::new(0.098, 0.098, 0.125, 1.0));
             insp_bg_rst.is_updating.set(false);
+            insp_bg_rst.apply_preview_bg_color(None);
 
             let prof = prof_bg_rst.borrow();
             canvas_bg_rst.render_profile_page(&prof);
