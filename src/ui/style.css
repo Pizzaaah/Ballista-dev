@@ -453,6 +453,10 @@ headerbar.ballista-headerbar {
     min-height: 24px;
 }
 
+.inspector-row-subtitle {
+    font-size: 12px;
+}
+
 /* Vertical & Horizontal Resizable Splitters */
 paned > separator {
     background-color: @ballista_border;

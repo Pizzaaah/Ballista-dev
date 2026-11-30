@@ -114,6 +114,32 @@ pub fn hex_to_rgba(hex: &str) -> RGBA {
     }
 }
 
+fn make_row_subtitle_label(text: &str) -> Label {
+    let sub = Label::new(Some(text));
+    sub.add_css_class("dim-label");
+    sub.add_css_class("inspector-row-subtitle");
+    sub.set_xalign(0.0);
+    sub.set_halign(gtk::Align::Start);
+    sub.set_wrap(true);
+    sub.set_wrap_mode(pango::WrapMode::WordChar);
+    sub.set_max_width_chars(52);
+    sub.set_visible(!text.is_empty());
+    sub
+}
+
+fn patch_row_subtitle(widget: &gtk::Widget, subtitle: &str) {
+    if let Some(sub) = widget
+        .parent()
+        .and_then(|p| p.next_sibling())
+        .and_then(|w| w.downcast::<Label>().ok())
+    {
+        if sub.text().as_str() != subtitle {
+            sub.set_text(subtitle);
+        }
+        sub.set_visible(!subtitle.is_empty());
+    }
+}
+
 impl PropertyInspector {
     pub fn new() -> Self {
         let container = Box::new(Orientation::Vertical, 10);
@@ -901,6 +927,7 @@ impl PropertyInspector {
 
                         for row in &config_rows {
                             let row_box = Box::new(Orientation::Horizontal, 10);
+                            let mut subtitle_below: Option<Label> = None;
 
                             let caption_text = if row.title().ends_with(':') {
                                 row.title().to_string()
@@ -962,10 +989,7 @@ impl PropertyInspector {
                                     row_box.append(&sw);
 
                                     if !subtitle.is_empty() {
-                                        let sub_lbl = Label::new(Some(subtitle));
-                                        sub_lbl.add_css_class("dim-label");
-                                        sub_lbl.set_valign(gtk::Align::Center);
-                                        row_box.append(&sub_lbl);
+                                        subtitle_below = Some(make_row_subtitle_label(subtitle));
                                     }
                                 }
                                 ActionSettingType::Text { title: _, subtitle: _, default_text } => {
@@ -1007,7 +1031,14 @@ impl PropertyInspector {
                                 }
                             }
 
-                            self.dynamic_settings_box.append(&row_box);
+                            if let Some(sub_lbl) = subtitle_below {
+                                let row_wrapper = Box::new(Orientation::Vertical, 3);
+                                row_wrapper.append(&row_box);
+                                row_wrapper.append(&sub_lbl);
+                                self.dynamic_settings_box.append(&row_wrapper);
+                            } else {
+                                self.dynamic_settings_box.append(&row_box);
+                            }
                         }
 
                         self.dynamic_settings_box.set_visible(true);
@@ -1568,6 +1599,7 @@ impl PropertyInspector {
                             if sw.is_active() != row.active {
                                 sw.set_active(row.active);
                             }
+                            patch_row_subtitle(widget, &row.subtitle);
                         }
                     }
                     "EntryRow" => {
@@ -1605,6 +1637,7 @@ impl PropertyInspector {
                             if prev.color != row.color {
                                 cb.set_rgba(&hex_to_rgba(&row.color));
                             }
+                            patch_row_subtitle(widget, &row.subtitle);
                         }
                     }
                     "ButtonRow" => {
@@ -1617,14 +1650,7 @@ impl PropertyInspector {
                             } else {
                                 btn.remove_css_class("suggested-action");
                             }
-                            if let Some(sub) = btn
-                                .next_sibling()
-                                .and_then(|w| w.downcast::<Label>().ok())
-                            {
-                                if sub.text().as_str() != row.subtitle {
-                                    sub.set_text(&row.subtitle);
-                                }
-                            }
+                            patch_row_subtitle(widget, &row.subtitle);
                         }
                     }
                     _ => {
@@ -1655,6 +1681,7 @@ impl PropertyInspector {
 
         for row in &visible_rows {
             let row_box = Box::new(Orientation::Horizontal, 10);
+            let mut subtitle_below: Option<Label> = None;
 
             let caption_text = if row.title.ends_with(':') {
                 row.title.clone()
@@ -1722,12 +1749,7 @@ impl PropertyInspector {
                     row_box.append(&sw);
                     self.rendered_live_widgets.borrow_mut().push(sw.upcast());
 
-                    if !row.subtitle.is_empty() {
-                        let sub = Label::new(Some(&row.subtitle));
-                        sub.add_css_class("dim-label");
-                        sub.set_valign(gtk::Align::Center);
-                        row_box.append(&sub);
-                    }
+                    subtitle_below = Some(make_row_subtitle_label(&row.subtitle));
                 }
                 "EntryRow" => {
                     let entry = Entry::new();
@@ -1843,12 +1865,7 @@ impl PropertyInspector {
                     row_box.append(&color_btn);
                     self.rendered_live_widgets.borrow_mut().push(color_btn.upcast());
 
-                    if !row.subtitle.is_empty() {
-                        let sub = Label::new(Some(&row.subtitle));
-                        sub.add_css_class("dim-label");
-                        sub.set_valign(gtk::Align::Center);
-                        row_box.append(&sub);
-                    }
+                    subtitle_below = Some(make_row_subtitle_label(&row.subtitle));
                 }
                 "ButtonRow" => {
                     let btn = if !row.button_label.is_empty() {
@@ -1876,24 +1893,29 @@ impl PropertyInspector {
                     row_box.append(&btn);
                     self.rendered_live_widgets.borrow_mut().push(btn.upcast());
 
-                    if !row.subtitle.is_empty() {
-                        let sub = Label::new(Some(&row.subtitle));
-                        sub.add_css_class("dim-label");
-                        sub.set_valign(gtk::Align::Center);
-                        row_box.append(&sub);
-                    }
+                    subtitle_below = Some(make_row_subtitle_label(&row.subtitle));
                 }
                 _ => {
                     let sub = Label::new(Some(&row.subtitle));
                     sub.add_css_class("dim-label");
+                    sub.set_xalign(0.0);
                     sub.set_valign(gtk::Align::Center);
                     sub.set_wrap(true);
+                    sub.set_wrap_mode(pango::WrapMode::WordChar);
+                    sub.set_max_width_chars(36);
                     row_box.append(&sub);
                     self.rendered_live_widgets.borrow_mut().push(sub.upcast());
                 }
             }
 
-            self.dynamic_settings_box.append(&row_box);
+            if let Some(sub_lbl) = subtitle_below {
+                let row_wrapper = Box::new(Orientation::Vertical, 3);
+                row_wrapper.append(&row_box);
+                row_wrapper.append(&sub_lbl);
+                self.dynamic_settings_box.append(&row_wrapper);
+            } else {
+                self.dynamic_settings_box.append(&row_box);
+            }
         }
 
         *self.rendered_live_slot.borrow_mut() = Some(slot.to_string());
