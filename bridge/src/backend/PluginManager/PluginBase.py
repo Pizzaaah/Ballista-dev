@@ -123,7 +123,7 @@ class PluginBase(_RPYC_BASE):
         manifest = self.get_manifest()
         self.plugin_name = plugin_name or manifest.get("name") or self.plugin_id
         self.github_repo = github_repo or manifest.get("github") or ""
-        self.plugin_version = plugin_version or manifest.get("version") or "0.1.0"
+        self.plugin_version = plugin_version or manifest.get("version") or "0.1.1"
         self.min_app_version = manifest.get("minimum-app-version")
         self.app_version = app_version or manifest.get("app-version") or gl.app_version
         self.plugin_id = self.get_plugin_id()

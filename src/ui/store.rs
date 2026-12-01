@@ -132,7 +132,7 @@ fn is_newer_version(candidate: &str, installed: &str) -> bool {
 fn format_version_tag(ver: &str) -> String {
     let trimmed = ver.trim();
     if trimmed.is_empty() {
-        "v0.1.0".to_string()
+        "v0.1.1".to_string()
     } else if trimmed.starts_with('v') {
         trimmed.to_string()
     } else {
@@ -216,7 +216,7 @@ fn load_marketplace_catalog() -> MarketplaceCatalog {
                     let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let author = p.get("author").and_then(|v| v.as_str()).unwrap_or("Unknown").to_string();
                     let license = p.get("license").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let version = p.get("version").and_then(|v| v.as_str()).unwrap_or("0.1.0").to_string();
+                    let version = p.get("version").and_then(|v| v.as_str()).unwrap_or("0.1.1").to_string();
                     let runtime = match p
                         .get("runtime")
                         .or_else(|| p.get("plugin_type"))
@@ -437,7 +437,7 @@ fn load_marketplace_catalog() -> MarketplaceCatalog {
             category: "Utility".into(),
             author: "oparada1988".into(),
             license: "GPL-3.0-or-later".into(),
-            version: "0.1.0".into(),
+            version: "0.1.1".into(),
             runtime: PluginRuntime::StreamController,
             icon: "action_launch.png".into(),
             thumbnail: {

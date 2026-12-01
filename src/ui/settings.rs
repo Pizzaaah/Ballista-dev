@@ -10,10 +10,11 @@ use adw::{ActionRow, ComboRow, EntryRow, PreferencesGroup, PreferencesPage, Pref
 use gdk_pixbuf::prelude::PixbufLoaderExt;
 use gtk::gdk;
 use gtk::gio;
-use gtk::{Adjustment, Box, Button, Image, ListBox, Orientation, Popover};
+use gtk::{Adjustment, Box, Button, Image, ListBox, Orientation, Popover, Window};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 const BALLISTA_ICON_SVG: &[u8] =
@@ -1058,6 +1059,18 @@ pub fn create_settings_window(
     });
     system_group.add(&close_behavior_row);
 
+    let autoupdate_row = SwitchRow::builder()
+        .title("Automatic update check")
+        .subtitle("Check for new Ballista versions on startup and show a popup when an update is available")
+        .active(WindowState::load().auto_update_check)
+        .build();
+    autoupdate_row.connect_active_notify(|sw| {
+        let mut st = WindowState::load();
+        st.auto_update_check = sw.is_active();
+        st.save();
+    });
+    system_group.add(&autoupdate_row);
+
     system_page.add(&system_group);
 
     let storage_group = PreferencesGroup::builder()
@@ -1225,6 +1238,135 @@ pub fn create_settings_window(
     window.add(&about_page);
 
     window
+}
+
+/// Perform a blocking GET for plain text via curl (used off the GTK main thread).
+fn fetch_text(url: &str) -> String {
+    std::process::Command::new("curl")
+        .args(["-sSL", "--max-time", "12", "-H", "User-Agent: Ballista", url])
+        .output()
+        .ok()
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .unwrap_or_default()
+}
+
+/// Check GitHub for a newer Ballista version and show an update popup.
+///
+/// The changelog is shown as plain text. Clicking "Close" dismisses the
+/// popup. Clicking "Update" closes the popup and opens a terminal running
+/// updater.sh, which downloads, verifies, overwrites, rebuilds, and restarts
+/// Ballista. Runs all network I/O off the GTK main thread.
+pub fn check_update_and_show_popup(
+    _parent: Option<&impl IsA<gtk::Window>>,
+    repo: &str,
+    local_version: &str,
+    _on_update: Arc<dyn Fn() + Send + Sync>,
+) {
+    let repo = repo.to_string();
+    let local_version = local_version.to_string();
+
+    std::thread::spawn(move || {
+        let remote_url = format!(
+            "https://raw.githubusercontent.com/{repo}/refs/heads/main/version"
+        );
+        let remote_ver = fetch_text(&remote_url).trim().to_string();
+
+        if remote_ver.is_empty() {
+            return;
+        }
+
+        if remote_ver == local_version {
+            return;
+        }
+
+        let changelog_url = format!(
+            "https://raw.githubusercontent.com/{repo}/refs/heads/main/changelogs.md"
+        );
+        let changelog = fetch_text(&changelog_url);
+        let changelog_display = if changelog.is_empty() {
+            "No changelog available.".to_string()
+        } else {
+            changelog
+        };
+
+        let body = format!(
+            "Version {remote_ver} is available (you have {local_version}).\n\nChangelog:\n{changelog_display}",
+        );
+
+        // Use MainContext::invoke to safely run UI code on the main GTK thread
+        // from this background thread (idle_add_once panics off the main thread).
+        let main_ctx = glib::MainContext::default();
+        main_ctx.invoke(move || {
+            let dialog = adw::AlertDialog::builder()
+                .heading("New update available")
+                .body(&body)
+                .build();
+
+            dialog.add_responses(&[("update", "Update"), ("close", "Close")]);
+            dialog.set_response_appearance("update", adw::ResponseAppearance::Suggested);
+            dialog.set_default_response(Some("update"));
+            dialog.set_close_response("close");
+
+            dialog.choose(None::<&Window>, gio::Cancellable::NONE, move |resp| {
+                match resp.as_str() {
+                    "update" => {
+                        // Open a terminal running updater.sh
+                        open_terminal_with_updater();
+                    }
+                    "close" | _ => {
+                        // Simply dismiss the dialog
+                    }
+                }
+            });
+        });
+    });
+}
+
+/// Try to open a default terminal emulator running `updater.sh`.
+/// Tries common terminal emulators in order.
+fn open_terminal_with_updater() {
+    let updater_path = crate::ui::window::find_updater_sh()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| "updater.sh".to_string());
+
+    let terminals = [
+        "gnome-terminal",
+        "konsole",
+        "kitty",
+        "alacritty",
+        "terminator",
+        "tilix",
+        "guake",
+        "xterm",
+        "roxterm",
+        "terminology",
+    ];
+
+    let mut launched = false;
+    for term in &terminals {
+        if std::process::Command::new("command")
+            .arg("-v")
+            .arg(term)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            let _ = std::process::Command::new(term)
+                .arg("-e")
+                .arg(format!("bash {updater_path}"))
+                .spawn();
+            launched = true;
+            break;
+        }
+    }
+
+    if !launched {
+        // Fallback: try xdg-terminal or just run in background
+        let _ = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&format!("{updater_path}"))
+            .spawn();
+    }
 }
 
 fn shellexpand_plugins_dir() -> String {

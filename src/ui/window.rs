@@ -22,6 +22,7 @@ use gtk::{Orientation, Paned};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 type NativeCommandDispatcher =
     Rc<dyn Fn(String, String, Vec<HostCommand>, Option<HashMap<String, serde_json::Value>>)>;
@@ -32,6 +33,65 @@ thread_local! {
     /// while atomic in-place card rewrites (new mtime/size/inode) still trigger immediate redraws.
     static BRIDGE_MEDIA_STAMPS: RefCell<HashMap<String, (Option<String>, u32, Option<(u128, u64, u64)>)>> =
         RefCell::new(HashMap::new());
+}
+
+/// Holds the `perform_full_quit` closure so other modules (e.g. settings) can
+/// request a graceful Ballista shutdown after an update.
+thread_local! {
+    static FULL_QUIT_CB: RefCell<Option<Rc<dyn Fn()>>> = RefCell::new(None);
+}
+
+/// Request a graceful Ballista shutdown. Intended to be called after an
+/// update has been staged so the freshly built binary can take over.
+pub fn request_full_quit() {
+    FULL_QUIT_CB.with(|cell| {
+        if let Some(ref f) = *cell.borrow() {
+            f();
+        }
+    });
+}
+
+/// Locate the `updater.sh` script used to perform self-updates.
+pub fn find_updater_sh() -> Option<std::path::PathBuf> {
+    // 1. Explicit override
+    if let Ok(p) = std::env::var("BALLISTA_UPDATER_SH") {
+        if !p.is_empty() {
+            return Some(std::path::PathBuf::from(p));
+        }
+    }
+    // 2. Installed data dir
+    let installed = glib::user_data_dir().join("ballista").join("updater.sh");
+    if installed.is_file() {
+        return Some(installed);
+    }
+    // 3. Development source tree (current working directory)
+    let dev = std::path::Path::new("updater.sh");
+    if dev.is_file() {
+        return Some(dev.canonicalize().ok().map(|p| p).unwrap_or_else(|| dev.to_path_buf()));
+    }
+    None
+}
+
+/// Locate a small text file (`repo`, `version`) in known Ballista locations.
+/// Mirrors `find_file()` in updater.sh so that both dev-tree and installed
+/// installs work regardless of the current working directory.
+fn find_file(name: &str) -> Option<std::path::PathBuf> {
+    let data_home = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .unwrap_or_else(|| format!("{}/.local/share", std::env::var("HOME").unwrap_or_default()));
+
+    let candidates: Vec<std::path::PathBuf> = vec![
+        std::path::Path::new(name).to_path_buf(), // CWD (dev tree)
+        glib::user_data_dir().join("ballista").join(name), // installed data dir
+        std::path::Path::new(&data_home).join("ballista").join(name),
+    ];
+
+    for f in candidates {
+        if f.is_file() {
+            return Some(f);
+        }
+    }
+    None
 }
 
 pub struct MainWindow {
@@ -63,6 +123,47 @@ impl MainWindow {
         // Initialize Native Rust Plugin Host FIRST (<1ms) so saved built-in Ballista actions
         // (Clock, System Metrics, Media, Folder, Launcher, etc.) render immediately on hardware boot!
         let state = WindowState::load();
+
+        // If the user scheduled an update via Settings ("Install Update on Next Restart"),
+        // perform it now — this restart IS the next restart.
+        if let Some(updater) = find_updater_sh() {
+            let pending_flag = glib::user_config_dir().join("ballista").join("pending_update");
+            if pending_flag.exists() {
+                tracing::info!("Scheduled update detected — running updater.sh");
+                let _ = std::process::Command::new("nohup")
+                    .arg("bash")
+                    .arg(&updater)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                let _ = std::fs::remove_file(&pending_flag);
+            }
+        }
+
+        // Automatic update-check popup on startup (unless disabled in Settings).
+        if state.auto_update_check {
+            let repo = find_file("repo")
+                .and_then(|p| std::fs::read_to_string(&p).ok())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| "Pizzaaah/Ballista-dev".to_string());
+            let local_ver = find_file("version")
+                .and_then(|p| std::fs::read_to_string(&p).ok())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+            let on_update = Arc::new(move || {
+                if let Some(updater) = find_updater_sh() {
+                    let _ = std::process::Command::new("nohup")
+                        .arg("bash")
+                        .arg(&updater)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                }
+                request_full_quit();
+            });
+            crate::ui::settings::check_update_and_show_popup(None::<&adw::ApplicationWindow>, &repo, &local_ver, on_update);
+        }
+
         let profile_store = ProfileStore::load_or_default();
         let native_host = NativePluginHost::new();
         native_host.register_plugin(Box::new(
@@ -367,6 +468,10 @@ impl MainWindow {
             let exit_cb = perform_graceful_exit.clone();
             Rc::new(move || exit_cb(true))
         };
+        // Expose the quit callback so the settings update dialog can restart Ballista.
+        FULL_QUIT_CB.with(|cell| {
+            cell.borrow_mut().replace(perform_full_quit.clone());
+        });
 
         // Handle SIGTERM / SIGINT cleanly (async-signal-safe atomic flag polled on GLib main loop):
         // - If PrepareForShutdown already ran Option A (fade -> logo -> 0%), exit immediately.
@@ -4580,6 +4685,104 @@ impl MainWindow {
                 drop(prof);
                 persist_mv();
                 Self::sync_hardware(&devs_mv, *act_mv.borrow(), &hw_mv, &prof_mv.borrow());
+            });
+        }
+
+        // ===================== Startup Update Check =====================
+        // Non-blocking background check for updates. Shows a popup if an update
+        // is available and automatic update-check popups are enabled.
+        {
+            let win_for_update = window.clone();
+            let hold_for_update = hold_guard.clone();
+            let app_for_update = app.clone();
+            glib::timeout_add_local(std::time::Duration::from_secs(2), move || {
+                if !WindowState::load().auto_update_check {
+                    return glib::ControlFlow::Break;
+                }
+
+                let repo = std::fs::read_to_string("repo")
+                    .ok()
+                    .map(|r| r.trim().to_string());
+                let local_version = std::fs::read_to_string("version")
+                    .ok()
+                    .map(|v| v.trim().to_string());
+                let Some(repo) = repo.filter(|r| !r.is_empty()) else {
+                    return glib::ControlFlow::Break;
+                };
+                let Some(local_version) = local_version else {
+                    return glib::ControlFlow::Break;
+                };
+
+                let remote_version_url = format!(
+                    "https://raw.githubusercontent.com/{repo}/refs/heads/main/version"
+                );
+                let changelogs_url = format!(
+                    "https://raw.githubusercontent.com/{repo}/refs/heads/main/changelogs.md"
+                );
+                let updater_path = format!(
+                    "{}/updater.sh",
+                    std::env::current_dir()
+                        .unwrap_or_default()
+                        .display()
+                );
+
+                let remote_version = std::process::Command::new("curl")
+                    .args(["-sS", "--max-time", "15", &remote_version_url])
+                    .output()
+                    .ok()
+                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .map(|t| t.trim().to_string());
+                let Some(remote_version) = remote_version.filter(|v| !v.is_empty()) else {
+                    return glib::ControlFlow::Break;
+                };
+
+                if remote_version == local_version {
+                    return glib::ControlFlow::Break;
+                }
+
+                let changelog = std::process::Command::new("curl")
+                    .args(["-sS", "--max-time", "15", &changelogs_url])
+                    .output()
+                    .ok()
+                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .unwrap_or_else(|| "(No changelog available.)".to_string());
+
+                let dialog = adw::AlertDialog::builder()
+                    .heading("Ballista Update Available")
+                    .body(&format!(
+                        "New version {remote_version} is available (you have {local_version}).\n\nChangelog:\n{changelog}"
+                    ))
+                    .build();
+                dialog.add_responses(&[("close", "Close"), ("update", "Update")]);
+                dialog.set_response_appearance("update", adw::ResponseAppearance::Suggested);
+                dialog.set_default_response(Some("update"));
+
+                let dont_show_cb = gtk::CheckButton::with_label("Don't show this again");
+                dont_show_cb.set_halign(gtk::Align::Start);
+                dont_show_cb.set_margin_top(6);
+                dialog.set_extra_child(Some(&dont_show_cb));
+
+                let win_dlg = win_for_update.clone();
+                let hold_dlg = hold_for_update.clone();
+                let app_dlg = app_for_update.clone();
+                dialog.choose(Some(&win_for_update), gio::Cancellable::NONE, move |resp| {
+                    if dont_show_cb.is_active() {
+                        let mut st = WindowState::load();
+                        st.auto_update_check = false;
+                        st.save();
+                    }
+                    if resp.as_str() == "update" {
+                        *hold_dlg.borrow_mut() = None;
+                        let updater = updater_path.clone();
+                        std::thread::spawn(move || {
+                            let _ = std::process::Command::new("sh").arg(&updater).spawn();
+                        });
+                        app_dlg.quit();
+                    } else {
+                        win_dlg.set_visible(false);
+                    }
+                });
+                glib::ControlFlow::Break
             });
         }
 
