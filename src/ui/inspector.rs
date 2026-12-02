@@ -1133,7 +1133,16 @@ impl PropertyInspector {
                         self.dynamic_settings_box.set_visible(false);
 
                         self.action_info_name.set_text(&act.action_name);
-                        let desc = get_action_description(&act.action_id, &act.action_name, &act.plugin_name);
+                        let desc = if let Some(err) = self
+                            .plugin_manager
+                            .borrow()
+                            .as_ref()
+                            .and_then(|pm| pm.get_plugin_init_error(&act.plugin_id))
+                        {
+                            format!("Plugin failed to load: {err}")
+                        } else {
+                            get_action_description(&act.action_id, &act.action_name, &act.plugin_name)
+                        };
                         self.action_info_desc.set_text(&desc);
 
                         self.action_info_box.set_visible(true);

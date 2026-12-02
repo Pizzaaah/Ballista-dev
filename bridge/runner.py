@@ -770,6 +770,7 @@ def attach_widget_listeners(rows: list, emit_fn, bound_ids: set = None):
 class BridgeRunner:
     def __init__(self):
         self.plugins = {}                     # plugin_id -> PluginBase instance
+        self.plugin_init_errors = {}          # plugin_id -> concise import/init error message
         self.actions = {}                     # slot -> ActionCore/ActionBase instance
         self.action_root_widgets = {}         # slot -> root GTK widgets for dynamic re-flattening
         self.action_config_rows = {}          # slot -> flattened list of GTK widgets
@@ -1002,7 +1003,10 @@ class BridgeRunner:
 
         main_py = os.path.join(plugin_path, "main.py")
         if not os.path.exists(main_py):
-            return {"status": "error", "message": f"main.py not found in {plugin_path}"}
+            err_msg = f"main.py not found in {plugin_path}"
+            self.plugin_init_errors[plugin_id] = err_msg
+            self.emit("plugin_init_error", {"plugin_id": plugin_id, "error": err_msg, "traceback": ""})
+            return {"status": "error", "message": err_msg}
 
         module = None
         last_err = None
@@ -1020,7 +1024,11 @@ class BridgeRunner:
                 sys.modules[f"{folder_name}.main"] = module
                 spec.loader.exec_module(module)
             except Exception as e:
-                logger.error(f"Failed to import plugin {plugin_id} ({main_py}): {e}\n{traceback.format_exc()}")
+                tb = traceback.format_exc()
+                err_msg = f"{type(e).__name__}: {e}"
+                logger.error(f"Failed to import plugin {plugin_id} ({main_py}): {e}\n{tb}")
+                self.plugin_init_errors[plugin_id] = err_msg
+                self.emit("plugin_init_error", {"plugin_id": plugin_id, "error": err_msg, "traceback": tb})
                 return {"status": "error", "message": f"Import failed for {plugin_id}: {e} (prev: {last_err})"}
 
         plugin_instance = None
@@ -1034,12 +1042,20 @@ class BridgeRunner:
                         plugin_instance = val()
                         break
         except Exception as e:
-            logger.error(f"Failed to instantiate plugin {plugin_id}: {e}\n{traceback.format_exc()}")
+            tb = traceback.format_exc()
+            err_msg = f"{type(e).__name__}: {e}"
+            logger.error(f"Failed to instantiate plugin {plugin_id}: {e}\n{tb}")
+            self.plugin_init_errors[plugin_id] = err_msg
+            self.emit("plugin_init_error", {"plugin_id": plugin_id, "error": err_msg, "traceback": tb})
             return {"status": "error", "message": f"Init error in {plugin_id}: {e}"}
 
         if plugin_instance is None:
-            return {"status": "error", "message": f"No PluginBase subclass found in {main_py}"}
+            err_msg = f"No PluginBase subclass found in {main_py}"
+            self.plugin_init_errors[plugin_id] = err_msg
+            self.emit("plugin_init_error", {"plugin_id": plugin_id, "error": err_msg, "traceback": ""})
+            return {"status": "error", "message": err_msg}
 
+        self.plugin_init_errors.pop(plugin_id, None)
         self.plugins[plugin_id] = plugin_instance
         # Also register under manifest/folder id alias if different
         actual_id = plugin_instance.get_plugin_id()
@@ -1086,6 +1102,19 @@ class BridgeRunner:
             if "::" in action_id:
                 plugin = self.plugins.get(action_id.split("::")[0])
         if not plugin:
+            init_err = self.plugin_init_errors.get(plugin_id)
+            if init_err:
+                self.emit("action_config_rows", {
+                    "slot": slot,
+                    "rows": [{
+                        "index": 0,
+                        "type": "ActionRow",
+                        "title": "Plugin failed to load",
+                        "subtitle": init_err,
+                        "visible": True,
+                        "sensitive": True,
+                    }],
+                })
             return {"status": "error", "message": f"Plugin {plugin_id} not initialized"}
 
         action_class = None
@@ -1163,6 +1192,16 @@ class BridgeRunner:
             action.on_ready()
         except Exception as e:
             logger.warning(f"Error in {action_id}.on_ready(): {e}\n{traceback.format_exc()}")
+
+        # Actions that disable all host label controls (e.g. custom PIL score/graphic renderers)
+        # should not have Ballista's fallback "Default" label drawn on top of their tile.
+        try:
+            label_ctrls = action.has_label_controls()
+            if isinstance(label_ctrls, (list, tuple)) and len(label_ctrls) >= 3 and not any(label_ctrls) and not action.labels:
+                for pos in ("top", "center", "bottom"):
+                    self.emit_set_label(slot, "", position=pos)
+        except Exception:
+            pass
 
         # Collect ALL config UI widgets: GenerativeUI + get_config_rows() + get_custom_config_area()
         raw_widgets = []
@@ -1353,11 +1392,6 @@ class BridgeRunner:
         evt = evt_map.get(event_type.lower(), Input.Key.Events.DOWN)
         try:
             action._raw_event_callback(evt, None)
-            if evt == Input.Key.Events.UP:
-                # Also dispatch SHORT_UP for actions that bind SHORT_UP assigners
-                assigner = action.event_manager.get_event_assigner_for_event(Input.Key.Events.SHORT_UP)
-                if assigner is not None and assigner.id != "Key Short Up":
-                    action._raw_event_callback(Input.Key.Events.SHORT_UP, None)
             return {"status": "ok"}
         except Exception as e:
             logger.error(f"Error handling key event for {slot}: {e}\n{traceback.format_exc()}")

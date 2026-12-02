@@ -106,6 +106,7 @@ pub struct PluginManager {
     pub cached_uuid_config_rows: Arc<Mutex<HashMap<String, Vec<super::plugin_bridge::BridgeConfigRow>>>>,
     pub live_plugin_settings_rows: Arc<Mutex<HashMap<String, Vec<super::plugin_bridge::BridgeConfigRow>>>>,
     pub plugin_has_settings: Arc<Mutex<HashMap<String, bool>>>,
+    pub plugin_init_errors: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl PluginManager {
@@ -127,6 +128,7 @@ impl PluginManager {
             cached_uuid_config_rows: Arc::new(Mutex::new(HashMap::new())),
             live_plugin_settings_rows: Arc::new(Mutex::new(HashMap::new())),
             plugin_has_settings: Arc::new(Mutex::new(HashMap::new())),
+            plugin_init_errors: Arc::new(Mutex::new(HashMap::new())),
         };
 
         // Defer desktop app scanning off startup critical path for instant login boot
@@ -145,6 +147,7 @@ impl PluginManager {
             cached_uuid_config_rows: Arc::new(Mutex::new(HashMap::new())),
             live_plugin_settings_rows: Arc::new(Mutex::new(HashMap::new())),
             plugin_has_settings: Arc::new(Mutex::new(HashMap::new())),
+            plugin_init_errors: Arc::new(Mutex::new(HashMap::new())),
         };
         tmp.scan_installed_apps();
         tmp.installed_apps
@@ -220,6 +223,20 @@ impl PluginManager {
         }
     }
 
+    pub fn set_plugin_init_error(&self, plugin_id: &str, error: String) {
+        if let Ok(mut lock) = self.plugin_init_errors.lock() {
+            lock.insert(plugin_id.to_string(), error);
+        }
+    }
+
+    pub fn get_plugin_init_error(&self, plugin_id: &str) -> Option<String> {
+        if let Ok(lock) = self.plugin_init_errors.lock() {
+            lock.get(plugin_id).cloned()
+        } else {
+            None
+        }
+    }
+
     pub fn apply_bridge_plugin_metadata(
         &mut self,
         plugin_id: &str,
@@ -227,6 +244,9 @@ impl PluginManager {
         has_settings: bool,
         actions_meta: &[super::plugin_bridge::BridgeActionMeta],
     ) {
+        if let Ok(mut lock) = self.plugin_init_errors.lock() {
+            lock.remove(plugin_id);
+        }
         if let Ok(mut lock) = self.plugin_has_settings.lock() {
             lock.insert(plugin_id.to_string(), has_settings);
         }

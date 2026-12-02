@@ -18,8 +18,46 @@ class ScreenSaver:
 
 
 class _LabelManager:
+    def __init__(self, controller_input=None):
+        self.controller_input = controller_input
+        self.action_labels = {}
+        self.user_labels = {}
+
+    def _emit_label(self, label, position: str):
+        ci = self.controller_input
+        if ci is None:
+            return
+        runner = getattr(getattr(ci, "deck_controller", None), "runner", None)
+        slot = getattr(ci, "_ballista_slot", None)
+        if runner is None or slot is None:
+            return
+        if label is None:
+            runner.emit_set_label(slot, "", position=position)
+            return
+        text = getattr(label, "text", label)
+        text_str = "" if text is None else str(text)
+        runner.emit_set_label(
+            slot,
+            text_str,
+            position=position,
+            color=getattr(label, "color", None),
+            font_family=getattr(label, "font_family", None),
+            font_size=getattr(label, "font_size", None),
+            outline_width=getattr(label, "outline_width", None),
+            outline_color=getattr(label, "outline_color", None),
+        )
+
     def set_action_label(self, label=None, position="bottom", update=True):
-        pass
+        self.action_labels[position] = label
+        self._emit_label(label, position)
+
+    def set_user_label(self, label=None, position="bottom", update=True):
+        self.user_labels[position] = label
+        self._emit_label(label, position)
+
+    def clear_action_labels(self, update=True):
+        for pos in ("top", "center", "bottom"):
+            self.set_action_label(label=None, position=pos, update=update)
 
 
 class _LayoutManager:
@@ -68,7 +106,7 @@ class ControllerInputState:
         self.controller_input = controller_input
         self.state = state
         self.action_permission_manager = _ActionPermissionManager()
-        self.label_manager = _LabelManager()
+        self.label_manager = _LabelManager(controller_input=controller_input)
         self.layout_manager = _LayoutManager()
         self.background_manager = _BackgroundManager()
 
@@ -92,9 +130,10 @@ class ControllerInputState:
 
 
 class ControllerInput:
-    def __init__(self, deck_controller=None, identifier=None):
+    def __init__(self, deck_controller=None, identifier=None, slot: str = None):
         self.deck_controller = deck_controller
         self.identifier = identifier
+        self._ballista_slot = slot
         self.state = 0
         self.states = {0: ControllerInputState(self, 0)}
 
@@ -159,12 +198,14 @@ class DeckController:
         self.screen_saver = ScreenSaver()
         self.brightness = 80
 
-    def get_input(self, input_ident):
+    def get_input(self, input_ident, slot: str = None):
         if input_ident is None:
             return None
-        key = str(input_ident)
+        key = slot if slot else str(input_ident)
         if key not in self._inputs:
-            self._inputs[key] = ControllerInput(self, input_ident)
+            self._inputs[key] = ControllerInput(self, input_ident, slot=slot)
+        elif slot and self._inputs[key]._ballista_slot is None:
+            self._inputs[key]._ballista_slot = slot
         return self._inputs[key]
 
     def get_page_for_input(self, input_ident):

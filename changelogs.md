@@ -1,5 +1,10 @@
 # Changelogs
 
+## 0.1.6
+- Added StreamController 1.5.x `src.backend.DeckManagement.Subclasses` compatibility shims (`KeyLabel`, `KeyImage`, `KeyVideo`, `SingleKeyAsset`, `KeyLayout`) and wired slot-scoped `_LabelManager` + `has_label_controls()` suppression so plugins like **Sports Scores** load cleanly with full live Action Settings and no overlapping `"Default"` label.
+- Added `plugin_init_error` diagnostics from the Python bridge to the Inspector so any broken third-party StreamController plugin surfaces its exact error message instead of silently falling back to a blank placeholder action.
+- Added 500ms key hold detection (`hold_start` / `hold_stop`) and clean `short_up` dispatch in the plugin bridge so StreamController plugins using both short-press and long-press actions work properly.
+
 ## 0.1.5
 - Replaced the long inline changelog dialog, terminal popup, Zenity window, and notification spam with a clean enclosed 4-stage in-app updater modal (`Update available` → `Downloading` → `Installing` → `Update complete`) with a `Read the change log` link and `Restart Ballista` button.
 - Isolated self-update compilation into `~/.cache/ballista/updater-src` with atomic binary/bridge replacement, silent diagnostics logged to `~/.local/share/ballista/logs/updater.log`, and cgroup-safe `Restart Ballista` handoff for both direct launches and `ballista.service`.

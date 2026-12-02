@@ -1864,6 +1864,18 @@ impl MainWindow {
                         };
 
                     match event {
+                        crate::core::plugin_bridge::BridgeEvent::PluginInitError {
+                            plugin_id,
+                            error,
+                            ..
+                        } => {
+                            tracing::error!(
+                                "Bridge failed to initialize plugin '{}': {}",
+                                plugin_id,
+                                error
+                            );
+                            pm_bridge.borrow().set_plugin_init_error(&plugin_id, error);
+                        }
                         crate::core::plugin_bridge::BridgeEvent::PluginInitialized {
                             plugin_id,
                             plugin_name,
