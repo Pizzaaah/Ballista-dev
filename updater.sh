@@ -20,15 +20,14 @@ VERSION_FILE="version"
 find_file() {
     local name="$1"
     local candidates=(
-        # Directory where this script itself lives — source dir during dev,
-        # installed data dir when installed. Most accurate location.
-        "$SCRIPT_DIR/$name"
-        # Current working directory
-        "$PWD/$name"
-        # Installed data directory (where the running Ballista app reads from)
+        # Installed data directory (where the running Ballista app reads from) — checked first
         "${XDG_DATA_HOME:-$HOME/.local/share}/ballista/$name"
         "$(dirname "$(command -v ballista 2>/dev/null || echo "$HOME/.local/bin/ballista")")/../share/ballista/$name"
         "$HOME/.local/share/ballista/$name"
+        # Current working directory
+        "$PWD/$name"
+        # Directory where this script itself lives — source dir during dev
+        "$SCRIPT_DIR/$name"
     )
     for f in "${candidates[@]}"; do
         if [[ -f "$f" ]]; then
@@ -39,12 +38,12 @@ find_file() {
     return 1
 }
 
-REPO_PATH="$(find_file "$REPO_FILE" || true)"
-VERSION_PATH="$(find_file "$VERSION_FILE" || true)"
+REPO_PATH="/usr/share/ballista/repo"
+VERSION_PATH="/usr/share/ballista/version"
 
 REPO="$(cat "$REPO_PATH" 2>/dev/null | tr -d '[:space:]')"
 if [[ -z "$REPO" ]]; then
-    REPO="oparada1988/Ballista"
+    REPO="Pizzaaah/Ballista-dev"
 fi
 
 SOURCE_ROOT=""
@@ -292,6 +291,14 @@ progress_update 75 "Running install.sh to build and install..."
 if [[ -x "$SOURCE_ROOT/install.sh" ]]; then
     if (cd "$SOURCE_ROOT" && ./install.sh 2>&1); then
         info "Install succeeded."
+        # Sync the new version file to the installed data directory so the
+        # running app reports the correct version on next startup.
+        DATA_VERSION="${XDG_DATA_HOME:-$HOME/.local/share}/ballista/version"
+        if [[ -f "$SOURCE_ROOT/version" ]]; then
+            mkdir -p "$(dirname "$DATA_VERSION")"
+            cp -f "$SOURCE_ROOT/version" "$DATA_VERSION"
+            info "Installed data version synced to $(cat "$SOURCE_ROOT/version" | tr -d '[:space:]')."
+        fi
     else
         err "install.sh failed. The source was updated but not installed."
         progress_stop

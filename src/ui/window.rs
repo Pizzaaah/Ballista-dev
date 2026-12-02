@@ -81,9 +81,9 @@ fn find_file(name: &str) -> Option<std::path::PathBuf> {
         .unwrap_or_else(|| format!("{}/.local/share", std::env::var("HOME").unwrap_or_default()));
 
     let candidates: Vec<std::path::PathBuf> = vec![
-        std::path::Path::new(name).to_path_buf(), // CWD (dev tree)
         glib::user_data_dir().join("ballista").join(name), // installed data dir
         std::path::Path::new(&data_home).join("ballista").join(name),
+        std::path::Path::new(name).to_path_buf(), // CWD (dev tree)
     ];
 
     for f in candidates {
