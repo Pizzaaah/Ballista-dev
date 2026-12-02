@@ -1193,7 +1193,7 @@ impl Canvas {
                         let states_tick = all_states_draw.clone();
                         let cont_tick = container_draw.clone();
                         let src = glib::timeout_add_local(
-                            std::time::Duration::from_millis(33),
+                            std::time::Duration::from_millis(50),
                             move || {
                                 let states = states_tick.borrow();
                                 let das = das_tick.borrow();
@@ -2955,7 +2955,7 @@ impl Canvas {
 
                                                     let frames_rc = std::rc::Rc::new(textures);
                                                     let frame_idx = std::rc::Rc::new(std::cell::Cell::new(0));
-                                                    let delay = frames_rc[0].1.max(30);
+                                                    let delay = frames_rc[0].1.max(50);
 
                                                     let pic_anim = pic_clone.clone();
                                                     let frames_anim = frames_rc.clone();
@@ -2964,6 +2964,10 @@ impl Canvas {
                                                     let source_id = glib::timeout_add_local(
                                                         std::time::Duration::from_millis(delay as u64),
                                                         move || {
+                                                            // Zero GUI animations while minimized to tray / hidden
+                                                            if !pic_anim.is_mapped() {
+                                                                return glib::ControlFlow::Continue;
+                                                            }
                                                             let next_i = (idx_anim.get() + 1) % frames_anim.len();
                                                             idx_anim.set(next_i);
                                                             pic_anim.set_paintable(Some(&frames_anim[next_i].0));

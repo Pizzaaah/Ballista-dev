@@ -250,6 +250,16 @@ fi
 info "Installing binary to $BIN_DIR/ballista..."
 $SUDO_CMD install -Dm755 "$SCRIPT_DIR/target/release/ballista" "$BIN_DIR/ballista"
 
+if [[ -f "$SCRIPT_DIR/repo" ]]; then
+    $SUDO_CMD install -Dm644 "$SCRIPT_DIR/repo" "$DATA_DIR/repo"
+fi
+if [[ -f "$SCRIPT_DIR/version" ]]; then
+    $SUDO_CMD install -Dm644 "$SCRIPT_DIR/version" "$DATA_DIR/version"
+fi
+if [[ -f "$SCRIPT_DIR/updater.sh" ]]; then
+    $SUDO_CMD install -Dm755 "$SCRIPT_DIR/updater.sh" "$DATA_DIR/updater.sh"
+fi
+
 info "Installing standalone StreamController compatibility bridge to $DATA_DIR/bridge..."
 $SUDO_CMD rm -rf "$DATA_DIR/bridge"
 $SUDO_CMD mkdir -p "$DATA_DIR/bridge"

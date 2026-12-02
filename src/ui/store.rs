@@ -8,9 +8,9 @@ use gtk::{
     Box, Button, FileDialog, GestureClick, Grid, Image, Label, Orientation, Picture,
     ScrolledWindow, SearchEntry, Stack, StackTransitionType,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 #[allow(unused_imports)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1933,10 +1933,17 @@ pub fn create_store_window(
                     tile.add_controller(click);
 
                     if src.starts_with("http://") || src.starts_with("https://") {
-                        let cache_path = market_plugin_cache_dir(&plugin.id).join(format!("shot_{idx}.png"));
+                        let cache_path =
+                            market_plugin_cache_dir(&plugin.id).join(screenshot_cache_filename(idx, &src));
                         if cache_path.exists() {
-                            let file = gtk::gio::File::for_path(&cache_path);
-                            pic.set_file(Some(&file));
+                            attach_store_screenshot(
+                                &pic,
+                                &cache_path,
+                                564,
+                                316,
+                                None,
+                                Some((shots_gen.clone(), gen_id)),
+                            );
                             resolved_paths.borrow_mut()[idx] = Some(cache_path);
                         } else {
                             let (tx, rx) = async_channel::bounded::<Option<PathBuf>>(1);
@@ -1946,7 +1953,7 @@ pub fn create_store_window(
                                 let ok = std::process::Command::new("curl")
                                     .arg("-fsSL")
                                     .arg("-m")
-                                    .arg("8")
+                                    .arg("12")
                                     .arg("-o")
                                     .arg(&dl_dest)
                                     .arg(&dl_url)
@@ -1965,8 +1972,14 @@ pub fn create_store_window(
                             glib::spawn_future_local(async move {
                                 if let Ok(Some(path)) = rx.recv().await {
                                     if gen_check.get() == gen_id {
-                                        let file = gtk::gio::File::for_path(&path);
-                                        pic_async.set_file(Some(&file));
+                                        attach_store_screenshot(
+                                            &pic_async,
+                                            &path,
+                                            564,
+                                            316,
+                                            None,
+                                            Some((gen_check.clone(), gen_id)),
+                                        );
                                         paths_async.borrow_mut()[idx] = Some(path);
                                     }
                                 }
@@ -1975,8 +1988,14 @@ pub fn create_store_window(
                     } else {
                         let local_p = PathBuf::from(&src);
                         if local_p.exists() {
-                            let file = gtk::gio::File::for_path(&local_p);
-                            pic.set_file(Some(&file));
+                            attach_store_screenshot(
+                                &pic,
+                                &local_p,
+                                564,
+                                316,
+                                None,
+                                Some((shots_gen.clone(), gen_id)),
+                            );
                             resolved_paths.borrow_mut()[idx] = Some(local_p);
                         }
                     }
@@ -2499,6 +2518,183 @@ pub fn create_store_window(
     window
 }
 
+fn screenshot_cache_filename(idx: usize, url: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut h);
+    let url_hash = h.finish() as u32;
+    let clean = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    let ext = if clean.ends_with(".gif") {
+        "gif"
+    } else if clean.ends_with(".webp") {
+        "webp"
+    } else if clean.ends_with(".jpg") || clean.ends_with(".jpeg") {
+        "jpg"
+    } else {
+        "png"
+    };
+    format!("shot_{idx}_{url_hash:08x}.{ext}")
+}
+
+fn is_gif_file(path: &Path) -> bool {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("gif"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Ok(mut f) = std::fs::File::open(path) {
+        use std::io::Read;
+        let mut hdr = [0u8; 6];
+        if f.read_exact(&mut hdr).is_ok() {
+            return &hdr == b"GIF87a" || &hdr == b"GIF89a";
+        }
+    }
+    false
+}
+
+/// Loads a Store screenshot into a GTK4 `Picture`. Static images load directly via `set_file`,
+/// while animated `.gif` screenshots decode off-thread and animate smoothly while mapped,
+/// automatically stopping and freeing their timer when unparented, replaced, or closed.
+fn attach_store_screenshot(
+    pic: &Picture,
+    path: &Path,
+    max_w: u32,
+    max_h: u32,
+    timer_slot: Option<Rc<RefCell<Option<glib::SourceId>>>>,
+    gen_guard: Option<(Rc<Cell<u64>>, u64)>,
+) {
+    if let Some(ref slot) = timer_slot {
+        if let Some(old_id) = slot.borrow_mut().take() {
+            old_id.remove();
+        }
+    }
+
+    let file = gtk::gio::File::for_path(path);
+    pic.set_file(Some(&file));
+
+    if !is_gif_file(path) {
+        return;
+    }
+
+    let path_owned = path.to_path_buf();
+    let (tx, rx) = async_channel::bounded::<Vec<(Vec<u8>, u32, u32, u32)>>(1);
+    std::thread::spawn(move || {
+        use image::AnimationDecoder;
+        let Ok(file) = std::fs::File::open(&path_owned) else {
+            return;
+        };
+        let Ok(decoder) = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(file)) else {
+            return;
+        };
+        let mut frames_out = Vec::new();
+        for frame_res in decoder.into_frames().take(120) {
+            let Ok(frame) = frame_res else {
+                break;
+            };
+            let (num, denom) = frame.delay().numer_denom_ms();
+            let delay_ms = if denom == 0 {
+                num.max(50)
+            } else {
+                (num / denom).max(50)
+            };
+            let rgba = frame.into_buffer();
+            let (sw, sh) = rgba.dimensions();
+            if sw == 0 || sh == 0 {
+                continue;
+            }
+            let (buf, fw, fh) = if sw > max_w || sh > max_h {
+                let scale = (max_w as f32 / sw as f32).min(max_h as f32 / sh as f32);
+                let nw = ((sw as f32 * scale).round() as u32).max(1);
+                let nh = ((sh as f32 * scale).round() as u32).max(1);
+                let resized = image::imageops::resize(
+                    &rgba,
+                    nw,
+                    nh,
+                    image::imageops::FilterType::Triangle,
+                );
+                (resized.into_raw(), nw, nh)
+            } else {
+                (rgba.into_raw(), sw, sh)
+            };
+            frames_out.push((buf, fw, fh, delay_ms));
+        }
+        if frames_out.len() > 1 {
+            let _ = tx.send_blocking(frames_out);
+        }
+    });
+
+    let pic_anim = pic.clone();
+    glib::spawn_future_local(async move {
+        let Ok(decoded) = rx.recv().await else {
+            return;
+        };
+        if let Some((ref g_cell, expected)) = gen_guard {
+            if g_cell.get() != expected {
+                return;
+            }
+        }
+        if pic_anim.parent().is_none() || decoded.len() <= 1 {
+            return;
+        }
+        let textures: Vec<(gtk::gdk::Texture, u32)> = decoded
+            .into_iter()
+            .map(|(buf, w, h, delay)| {
+                let bytes = glib::Bytes::from_owned(buf);
+                let tex: gtk::gdk::Texture = gtk::gdk::MemoryTexture::new(
+                    w as i32,
+                    h as i32,
+                    gtk::gdk::MemoryFormat::R8g8b8a8,
+                    &bytes,
+                    (w * 4) as usize,
+                )
+                .upcast();
+                (tex, delay)
+            })
+            .collect();
+        let delay = textures[0].1.max(50);
+        let frames_rc = Rc::new(textures);
+        let idx_cell = Rc::new(Cell::new(0usize));
+        pic_anim.set_paintable(Some(&frames_rc[0].0));
+
+        let timer_slot_tick = timer_slot.clone();
+        let gen_tick = gen_guard.clone();
+        let src_id = glib::timeout_add_local(
+            std::time::Duration::from_millis(delay as u64),
+            move || {
+                if let Some((ref g_cell, expected)) = gen_tick {
+                    if g_cell.get() != expected {
+                        if let Some(ref s) = timer_slot_tick {
+                            *s.borrow_mut() = None;
+                        }
+                        return glib::ControlFlow::Break;
+                    }
+                }
+                if pic_anim.parent().is_none() {
+                    if let Some(ref s) = timer_slot_tick {
+                        *s.borrow_mut() = None;
+                    }
+                    return glib::ControlFlow::Break;
+                }
+                if !pic_anim.is_mapped() {
+                    return glib::ControlFlow::Continue;
+                }
+                let next = (idx_cell.get() + 1) % frames_rc.len();
+                idx_cell.set(next);
+                pic_anim.set_paintable(Some(&frames_rc[next].0));
+                glib::ControlFlow::Continue
+            },
+        );
+        if let Some(ref slot) = timer_slot {
+            if let Some(old_id) = slot.borrow_mut().replace(src_id) {
+                old_id.remove();
+            }
+        }
+    });
+}
+
 fn show_screenshot_lightbox(
     parent: &Window,
     plugin_name: &str,
@@ -2568,6 +2764,8 @@ fn show_screenshot_lightbox(
     let cur_idx = Rc::new(std::cell::Cell::new(start_idx));
     let items_rc = Rc::new(items);
     let pname = plugin_name.to_string();
+    let active_anim: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let slide_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
 
     let render_slide: Rc<dyn Fn()> = {
         let idx_ref = cur_idx.clone();
@@ -2577,11 +2775,21 @@ fn show_screenshot_lightbox(
         let cnt_ref = counter_lbl.clone();
         let prev_ref = prev_btn.clone();
         let next_ref = next_btn.clone();
+        let anim_ref = active_anim.clone();
+        let gen_ref = slide_gen.clone();
         Rc::new(move || {
             let i = idx_ref.get();
             if let Some((path, cap)) = items_ref.get(i) {
-                let file = gtk::gio::File::for_path(path);
-                pic_ref.set_file(Some(&file));
+                let g = gen_ref.get().wrapping_add(1);
+                gen_ref.set(g);
+                attach_store_screenshot(
+                    &pic_ref,
+                    path,
+                    960,
+                    540,
+                    Some(anim_ref.clone()),
+                    Some((gen_ref.clone(), g)),
+                );
                 title_ref.set_text(&format!("{pname} — {cap}"));
                 cnt_ref.set_text(&format!("{} / {}", i + 1, items_ref.len()));
                 prev_ref.set_sensitive(i > 0);
@@ -2589,6 +2797,17 @@ fn show_screenshot_lightbox(
             }
         })
     };
+
+    {
+        let anim_close = active_anim.clone();
+        let gen_close = slide_gen.clone();
+        dialog.connect_closed(move |_| {
+            gen_close.set(gen_close.get().wrapping_add(1));
+            if let Some(src_id) = anim_close.borrow_mut().take() {
+                src_id.remove();
+            }
+        });
+    }
 
     {
         let idx_p = cur_idx.clone();
@@ -3221,5 +3440,16 @@ mod tests {
             six_ids,
             vec![vec!["p0", "p1", "p2"], vec!["p3", "p4", "p5"]]
         );
+    }
+
+    #[test]
+    fn screenshot_cache_filename_preserves_gif_ext_and_busts_on_url_change() {
+        let a = screenshot_cache_filename(0, "https://example.com/01-voice-animations.gif");
+        let b = screenshot_cache_filename(0, "https://example.com/01-keys.png");
+        let c = screenshot_cache_filename(0, "https://example.com/02-community-animations.gif?v=2");
+        assert!(a.ends_with(".gif"), "expected .gif ext, got {a}");
+        assert!(b.ends_with(".png"), "expected .png ext, got {b}");
+        assert!(c.ends_with(".gif"), "expected .gif ext with query, got {c}");
+        assert_ne!(a, c, "different URLs must produce distinct cache filenames");
     }
 }

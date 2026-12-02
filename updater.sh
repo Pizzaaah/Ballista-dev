@@ -40,20 +40,18 @@ VERSION_PATH="$(find_file "$VERSION_FILE" || true)"
 
 REPO="$(cat "$REPO_PATH" 2>/dev/null | tr -d '[:space:]')"
 if [[ -z "$REPO" ]]; then
-    err "Error: '$REPO_FILE' not found in any known location. Cannot determine GitHub repo."
-    err "Searched: $SCRIPT_DIR, $PWD, ${XDG_DATA_HOME:-$HOME/.local/share}/ballista/"
-    exit 1
+    REPO="oparada1988/Ballista"
 fi
 
 SOURCE_ROOT=""
-for candidate in "$SCRIPT_DIR" "$PWD" "$(dirname "$REPO_PATH")" "$HOME/Downloads/Ballista-dev"; do
+for candidate in "$SCRIPT_DIR" "$PWD" "$(dirname "${REPO_PATH:-$SCRIPT_DIR/repo}")"; do
     if [[ -f "$candidate/Cargo.toml" ]]; then
         SOURCE_ROOT="$candidate"
         break
     fi
 done
 if [[ -z "$SOURCE_ROOT" ]]; then
-    SOURCE_ROOT="$(dirname "$REPO_PATH")"
+    SOURCE_ROOT="$(dirname "${REPO_PATH:-$SCRIPT_DIR/repo}")"
 fi
 
 FAKE_VERSION=""
@@ -177,10 +175,17 @@ fi
 
 progress_update 10 "Remote version: $REMOTE_VERSION"
 
-if [[ "$REMOTE_VERSION" == "$LOCAL_VERSION" ]]; then
+is_remote_newer() {
+    local r="${1#v}"
+    local l="${2#v}"
+    [[ -n "$r" && "$r" != "$l" ]] || return 1
+    [[ "$(printf '%s\n%s\n' "$l" "$r" | sort -V | tail -n1)" == "$r" ]]
+}
+
+if [[ -n "$LOCAL_VERSION" ]] && ! is_remote_newer "$REMOTE_VERSION" "$LOCAL_VERSION"; then
     progress_update 100 "Already up to date ($LOCAL_VERSION)."
     progress_stop
-    info "Already up to date ($LOCAL_VERSION)."
+    info "Already up to date (local=$LOCAL_VERSION, remote=$REMOTE_VERSION)."
     exit 0
 fi
 
@@ -246,12 +251,11 @@ if [[ ${#TOP_ENTRIES[@]} -eq 1 && -d "${TOP_ENTRIES[0]}" ]]; then
     CONTENT_ROOT="${TOP_ENTRIES[0]}"
 fi
 
-progress_update 55 "Applying update (overwrite existing files only)..."
+progress_update 55 "Applying update..."
 
 if command -v rsync >/dev/null 2>&1; then
-    # --existing: only update files that already exist locally.
-    # Does NOT create new files, does NOT delete local-only files.
-    rsync -a --existing --exclude='updater.sh' --exclude='.git' --exclude='.gitignore' \
+    # Sync updated & newly added source files without deleting local-only files or build cache
+    rsync -a --exclude='updater.sh' --exclude='.git' --exclude='.gitignore' --exclude='target' \
         "$CONTENT_ROOT/" "$SOURCE_ROOT/"
 else
     shopt -s dotglob nullglob

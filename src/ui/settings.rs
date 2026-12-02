@@ -10,7 +10,7 @@ use adw::{ActionRow, ComboRow, EntryRow, PreferencesGroup, PreferencesPage, Pref
 use gdk_pixbuf::prelude::PixbufLoaderExt;
 use gtk::gdk;
 use gtk::gio;
-use gtk::{Adjustment, Box, Button, Image, ListBox, Orientation, Popover, Window};
+use gtk::{Adjustment, Box, Button, Image, ListBox, Orientation, Popover};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -1250,37 +1250,89 @@ fn fetch_text(url: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Check GitHub for a newer Ballista version and show an update popup.
+/// Parses a dotted numeric version string (e.g. `"0.1.2"` or `"v0.1.2"`) into comparable segments.
+fn parse_version_parts(raw: &str) -> Option<Vec<u64>> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    let mut parts = Vec::new();
+    for seg in core.split('.') {
+        parts.push(seg.parse::<u64>().ok()?);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts)
+    }
+}
+
+/// Returns `true` strictly when `remote` is a newer SemVer version than `local`.
+/// Equal or older remote versions always return `false` (never triggers downgrade popups).
+pub fn is_newer_version(remote: &str, local: &str) -> bool {
+    let (Some(r), Some(l)) = (parse_version_parts(remote), parse_version_parts(local)) else {
+        return false;
+    };
+    let len = r.len().max(l.len());
+    for i in 0..len {
+        let rv = r.get(i).copied().unwrap_or(0);
+        let lv = l.get(i).copied().unwrap_or(0);
+        if rv != lv {
+            return rv > lv;
+        }
+    }
+    false
+}
+
+/// Check GitHub for a newer Ballista version and show a parented AdwAlertDialog popup.
 ///
-/// The changelog is shown as plain text. Clicking "Close" dismisses the
-/// popup. Clicking "Update" closes the popup and opens a terminal running
-/// updater.sh, which downloads, verifies, overwrites, rebuilds, and restarts
-/// Ballista. Runs all network I/O off the GTK main thread.
+/// Network I/O runs completely off the GTK main thread; results marshal back via
+/// `async_channel` + `glib::spawn_future_local` so the dialog attaches cleanly to the
+/// mapped parent window on Wayland/X11.
 pub fn check_update_and_show_popup(
-    _parent: Option<&impl IsA<gtk::Window>>,
+    parent: Option<&impl IsA<gtk::Widget>>,
     repo: &str,
     local_version: &str,
     _on_update: Arc<dyn Fn() + Send + Sync>,
 ) {
     let repo = repo.to_string();
     let local_version = local_version.to_string();
+    let parent_widget: Option<gtk::Widget> = parent.map(|p| p.as_ref().clone());
+    let (tx, rx) = async_channel::bounded::<(String, String)>(1);
 
+    let repo_bg = repo.clone();
+    let local_bg = local_version.clone();
     std::thread::spawn(move || {
         let remote_url = format!(
-            "https://raw.githubusercontent.com/{repo}/refs/heads/main/version"
+            "https://raw.githubusercontent.com/{repo_bg}/refs/heads/main/version"
         );
         let remote_ver = fetch_text(&remote_url).trim().to_string();
 
         if remote_ver.is_empty() {
+            tracing::debug!("Update check skipped (could not fetch remote version from {repo_bg})");
             return;
         }
 
-        if remote_ver == local_version {
+        if !is_newer_version(&remote_ver, &local_bg) {
+            tracing::info!(
+                "Ballista is up to date (local={}, remote={}, repo={})",
+                local_bg,
+                remote_ver,
+                repo_bg
+            );
             return;
         }
+
+        tracing::info!(
+            "Ballista update available: {} -> {} (repo={})",
+            local_bg,
+            remote_ver,
+            repo_bg
+        );
 
         let changelog_url = format!(
-            "https://raw.githubusercontent.com/{repo}/refs/heads/main/changelogs.md"
+            "https://raw.githubusercontent.com/{repo_bg}/refs/heads/main/changelogs.md"
         );
         let changelog = fetch_text(&changelog_url);
         let changelog_display = if changelog.is_empty() {
@@ -1289,82 +1341,89 @@ pub fn check_update_and_show_popup(
             changelog
         };
 
+        let _ = tx.send_blocking((remote_ver, changelog_display));
+    });
+
+    glib::spawn_future_local(async move {
+        let Ok((remote_ver, changelog_display)) = rx.recv().await else {
+            return;
+        };
+
         let body = format!(
             "Version {remote_ver} is available (you have {local_version}).\n\nChangelog:\n{changelog_display}",
         );
 
-        // Use MainContext::invoke to safely run UI code on the main GTK thread
-        // from this background thread (idle_add_once panics off the main thread).
-        let main_ctx = glib::MainContext::default();
-        main_ctx.invoke(move || {
-            let dialog = adw::AlertDialog::builder()
-                .heading("New update available")
-                .body(&body)
-                .build();
+        let dialog = adw::AlertDialog::builder()
+            .heading("Ballista Update Available")
+            .body(&body)
+            .build();
 
-            dialog.add_responses(&[("update", "Update"), ("close", "Close")]);
-            dialog.set_response_appearance("update", adw::ResponseAppearance::Suggested);
-            dialog.set_default_response(Some("update"));
-            dialog.set_close_response("close");
+        dialog.add_responses(&[("close", "Close"), ("update", "Update")]);
+        dialog.set_response_appearance("update", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("update"));
+        dialog.set_close_response("close");
 
-            dialog.choose(None::<&Window>, gio::Cancellable::NONE, move |resp| {
-                match resp.as_str() {
-                    "update" => {
-                        // Open a terminal running updater.sh
-                        open_terminal_with_updater();
-                    }
-                    "close" | _ => {
-                        // Simply dismiss the dialog
-                    }
-                }
-            });
+        let dont_show_cb = gtk::CheckButton::with_label("Don't show this again");
+        dont_show_cb.set_halign(gtk::Align::Start);
+        dont_show_cb.set_margin_top(6);
+        dialog.set_extra_child(Some(&dont_show_cb));
+
+        dialog.choose(parent_widget.as_ref(), gio::Cancellable::NONE, move |resp| {
+            if dont_show_cb.is_active() {
+                let mut st = WindowState::load();
+                st.auto_update_check = false;
+                st.save();
+            }
+            if resp.as_str() == "update" {
+                open_terminal_with_updater();
+                crate::ui::window::request_full_quit();
+            }
         });
     });
 }
 
+fn find_in_path(bin: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file()))
+        .unwrap_or(false)
+}
+
 /// Try to open a default terminal emulator running `updater.sh`.
-/// Tries common terminal emulators in order.
+/// Passes paths as discrete args so directories containing spaces work reliably.
 fn open_terminal_with_updater() {
     let updater_path = crate::ui::window::find_updater_sh()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| "updater.sh".to_string());
 
-    let terminals = [
-        "gnome-terminal",
-        "konsole",
-        "kitty",
-        "alacritty",
-        "terminator",
-        "tilix",
-        "guake",
-        "xterm",
-        "roxterm",
-        "terminology",
+    let terminals: &[(&str, &[&str])] = &[
+        ("ptyxis", &["--", "bash"]),
+        ("kgx", &["--", "bash"]),
+        ("gnome-terminal", &["--", "bash"]),
+        ("konsole", &["-e", "bash"]),
+        ("kitty", &["bash"]),
+        ("alacritty", &["-e", "bash"]),
+        ("tilix", &["-e", "bash"]),
+        ("xterm", &["-e", "bash"]),
     ];
 
     let mut launched = false;
-    for term in &terminals {
-        if std::process::Command::new("command")
-            .arg("-v")
-            .arg(term)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-        {
-            let _ = std::process::Command::new(term)
-                .arg("-e")
-                .arg(format!("bash {updater_path}"))
-                .spawn();
-            launched = true;
-            break;
+    for &(term, prefix_args) in terminals {
+        if find_in_path(term) {
+            if std::process::Command::new(term)
+                .args(prefix_args)
+                .arg(&updater_path)
+                .spawn()
+                .is_ok()
+            {
+                launched = true;
+                break;
+            }
         }
     }
 
     if !launched {
-        // Fallback: try xdg-terminal or just run in background
         let _ = std::process::Command::new("bash")
-            .arg("-c")
-            .arg(&format!("{updater_path}"))
+            .arg(&updater_path)
             .spawn();
     }
 }
@@ -1379,7 +1438,7 @@ fn shellexpand_plugins_dir() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_ballista_version;
+    use super::{format_ballista_version, is_newer_version};
 
     #[test]
     fn formats_stable_beta_alpha_versions() {
@@ -1399,5 +1458,20 @@ mod tests {
             format_ballista_version("0.2.3"),
             ("0.2.3".to_string(), "Beta 2 · Alpha 3".to_string())
         );
+    }
+
+    #[test]
+    fn semver_update_check_only_prompts_when_remote_is_strictly_newer() {
+        assert!(is_newer_version("0.1.2", "0.1.1"));
+        assert!(is_newer_version("0.2.0", "0.1.9"));
+        assert!(is_newer_version("1.0.0", "0.9.9"));
+        assert!(is_newer_version("v0.1.3", "0.1.2"));
+
+        // Equal or older remote versions must NEVER prompt a downgrade
+        assert!(!is_newer_version("0.1.2", "0.1.2"));
+        assert!(!is_newer_version("0.1.1", "0.1.2"));
+        assert!(!is_newer_version("0.0.9", "0.1.2"));
+        assert!(!is_newer_version("", "0.1.2"));
+        assert!(!is_newer_version("not-a-version", "0.1.2"));
     }
 }

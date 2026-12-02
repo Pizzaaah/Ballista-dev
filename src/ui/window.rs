@@ -140,30 +140,6 @@ impl MainWindow {
             }
         }
 
-        // Automatic update-check popup on startup (unless disabled in Settings).
-        if state.auto_update_check {
-            let repo = find_file("repo")
-                .and_then(|p| std::fs::read_to_string(&p).ok())
-                .map(|s| s.trim().to_string())
-                .unwrap_or_else(|| "Pizzaaah/Ballista-dev".to_string());
-            let local_ver = find_file("version")
-                .and_then(|p| std::fs::read_to_string(&p).ok())
-                .map(|s| s.trim().to_string())
-                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-            let on_update = Arc::new(move || {
-                if let Some(updater) = find_updater_sh() {
-                    let _ = std::process::Command::new("nohup")
-                        .arg("bash")
-                        .arg(&updater)
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
-                }
-                request_full_quit();
-            });
-            crate::ui::settings::check_update_and_show_popup(None::<&adw::ApplicationWindow>, &repo, &local_ver, on_update);
-        }
-
         let profile_store = ProfileStore::load_or_default();
         let native_host = NativePluginHost::new();
         native_host.register_plugin(Box::new(
@@ -717,6 +693,10 @@ impl MainWindow {
         let deck_sleeping: Rc<RefCell<HashMap<String, bool>>> = Rc::new(RefCell::new(HashMap::new()));
         let system_sleeping = Rc::new(Cell::new(false));
         let screen_locked = Rc::new(Cell::new(initially_locked));
+        let gui_stale_while_hidden = Rc::new(Cell::new(false));
+        let hidden_live_frames: Rc<
+            RefCell<HashMap<String, (std::sync::Arc<Vec<u8>>, u32, u32)>>,
+        > = Rc::new(RefCell::new(HashMap::new()));
         let (multi_ui_tx, multi_ui_rx) = async_channel::unbounded::<(String, MultiActionStep)>();
 
         let dispatch_native: NativeCommandDispatcher = {
@@ -736,6 +716,8 @@ impl MainWindow {
             let persist_nat = persist_profiles.clone();
             let sleep_nat = deck_sleeping.clone();
             let sys_sleep_nat = system_sleeping.clone();
+            let stale_nat = gui_stale_while_hidden.clone();
+            let hidden_frames_nat = hidden_live_frames.clone();
             let multi_tx = multi_ui_tx.clone();
 
             Rc::new(move |device_key, slot, cmds, updated_settings| {
@@ -1232,6 +1214,8 @@ impl MainWindow {
                     .copied()
                     .unwrap_or(false);
 
+                let gui_window_open = win_nat.is_visible() && win_nat.is_mapped();
+
                 if need_sync_page {
                     if let Some(dev_prof) = read_dev_profile() {
                         let p_names: Vec<String> = profs_nat
@@ -1250,9 +1234,14 @@ impl MainWindow {
                             &nh_nat,
                         );
                         if is_gui_deck {
-                            canvas_nat.render_profile_page(&dev_prof);
-                            let cur_target = *insp_nat.current_target.borrow();
-                            insp_nat.set_key_action(get_target_ref(&dev_prof, cur_target));
+                            hidden_frames_nat.borrow_mut().clear();
+                            if gui_window_open {
+                                canvas_nat.render_profile_page(&dev_prof);
+                                let cur_target = *insp_nat.current_target.borrow();
+                                insp_nat.set_key_action(get_target_ref(&dev_prof, cur_target));
+                            } else {
+                                stale_nat.set(true);
+                            }
                         }
                         if need_full_hw_sync && !is_deck_sleeping && !sys_sleep_nat.get() {
                             if let Some(ref dev) = target_dev {
@@ -1269,16 +1258,20 @@ impl MainWindow {
                 }
 
                 if is_gui_deck && need_full_render {
-                    let prof = prof_nat.borrow();
-                    canvas_nat.render_profile_page(&prof);
-                    if target == *insp_nat.current_target.borrow() {
-                        if let Some(act) = get_target_ref(&prof, target) {
-                            insp_nat.update_preview_only(act);
+                    if gui_window_open {
+                        let prof = prof_nat.borrow();
+                        canvas_nat.render_profile_page(&prof);
+                        if target == *insp_nat.current_target.borrow() {
+                            if let Some(act) = get_target_ref(&prof, target) {
+                                insp_nat.update_preview_only(act);
+                            }
                         }
+                    } else {
+                        stale_nat.set(true);
                     }
                 }
 
-                if is_gui_deck && need_refresh_rows {
+                if is_gui_deck && need_refresh_rows && gui_window_open {
                     let cur_t = *insp_nat.current_target.borrow();
                     if format_target_slot(cur_t) == slot {
                         if let Some(rows) = nh_nat.config_rows(&device_key, &slot) {
@@ -1295,8 +1288,12 @@ impl MainWindow {
 
                 if need_single_redraw {
                     if is_gui_deck {
-                        canvas_nat.redraw_native_slot(&slot);
-                        insp_nat.redraw_native_preview(&slot);
+                        if gui_window_open {
+                            canvas_nat.redraw_native_slot(&slot);
+                            insp_nat.redraw_native_preview(&slot);
+                        } else {
+                            stale_nat.set(true);
+                        }
                     }
                     if !is_deck_sleeping && !sys_sleep_nat.get() {
                         if let (Some(dev), Some(dev_prof)) = (target_dev.as_ref(), read_dev_profile()) {
@@ -1777,6 +1774,9 @@ impl MainWindow {
         let active_ps_bridge = active_plugin_settings.clone();
         let refresh_sidebar_bridge = refresh_sidebar.clone();
         let persist_bridge = persist_profiles.clone();
+        let win_bridge = window.clone();
+        let stale_bridge = gui_stale_while_hidden.clone();
+        let hidden_frames_bridge = hidden_live_frames.clone();
 
         glib::spawn_future_local(async move {
             while let Ok(first_event) = bridge_receiver.recv().await {
@@ -2347,24 +2347,34 @@ impl MainWindow {
                     }
                 }
 
+                let gui_window_open = win_bridge.is_visible() && win_bridge.is_mapped();
+
                 if need_sidebar_refresh {
                     refresh_sidebar_bridge();
                 }
 
                 if gui_visual_dirty {
-                    let prof = prof_bridge.borrow();
-                    canvas_bridge.render_profile_page(&prof);
-                    if gui_preview_dirty {
-                        let cur_target = *insp_bridge.current_target.borrow();
-                        if let Some(act) = get_target_ref(&prof, cur_target) {
-                            insp_bridge.update_preview_only(act);
+                    if gui_window_open {
+                        let prof = prof_bridge.borrow();
+                        canvas_bridge.render_profile_page(&prof);
+                        if gui_preview_dirty {
+                            let cur_target = *insp_bridge.current_target.borrow();
+                            if let Some(act) = get_target_ref(&prof, cur_target) {
+                                insp_bridge.update_preview_only(act);
+                            }
                         }
+                    } else {
+                        stale_bridge.set(true);
                     }
                 } else if gui_preview_dirty {
-                    let prof = prof_bridge.borrow();
-                    let cur_target = *insp_bridge.current_target.borrow();
-                    if let Some(act) = get_target_ref(&prof, cur_target) {
-                        insp_bridge.set_key_action(Some(act));
+                    if gui_window_open {
+                        let prof = prof_bridge.borrow();
+                        let cur_target = *insp_bridge.current_target.borrow();
+                        if let Some(act) = get_target_ref(&prof, cur_target) {
+                            insp_bridge.set_key_action(Some(act));
+                        }
+                    } else {
+                        stale_bridge.set(true);
                     }
                 }
 
@@ -2421,15 +2431,16 @@ impl MainWindow {
 
                         // Cross-page & custom-icon guard: only paint if slot still hosts an active
                         // plugin action AND its active state does NOT have a user-chosen custom icon.
-                        let valid_slot = if is_gui {
+                        // Capture active KeyAppearance so persistent labels stay rendered on hardware.
+                        let slot_appearance = if is_gui {
                             let prof = prof_bridge.borrow();
                             get_target_ref(&prof, target)
-                                .map(|a| {
+                                .filter(|a| {
                                     !a.plugin_id.is_empty()
                                         && a.plugin_id != "system"
                                         && !a.active_appearance().custom_icon_override
                                 })
-                                .unwrap_or(false)
+                                .map(|a| a.active_appearance().clone())
                         } else {
                             let target_kind = target_dev
                                 .as_ref()
@@ -2443,24 +2454,35 @@ impl MainWindow {
                                 target_kind,
                             )
                             .and_then(|idx| get_target_ref(&list[idx], target))
-                            .map(|a| {
+                            .filter(|a| {
                                 !a.plugin_id.is_empty()
                                     && a.plugin_id != "system"
                                     && !a.active_appearance().custom_icon_override
                             })
-                            .unwrap_or(false)
+                            .map(|a| a.active_appearance().clone())
                         };
-                        if !valid_slot {
+                        let Some(slot_appearance) = slot_appearance else {
                             continue;
-                        }
+                        };
 
                         if is_gui {
-                            if let Some(tex) = canvas_bridge
-                                .update_live_slot_frame(base_slot, &rgba, width, height)
-                            {
-                                if target == cur_target {
-                                    insp_bridge.update_live_preview_texture(&tex);
+                            if gui_window_open {
+                                if let Some(tex) = canvas_bridge
+                                    .update_live_slot_frame(base_slot, &rgba, width, height)
+                                {
+                                    if target == cur_target {
+                                        insp_bridge.update_live_preview_texture(&tex);
+                                    }
                                 }
+                            } else {
+                                // Window is minimized to tray: ZERO GTK4/GPU texture uploads or
+                                // animations on the GUI — stash only the latest frame for instant
+                                // resync when the user re-opens Ballista.
+                                hidden_frames_bridge.borrow_mut().insert(
+                                    base_slot.to_string(),
+                                    (rgba.clone(), width, height),
+                                );
+                                stale_bridge.set(true);
                             }
                         }
 
@@ -2472,6 +2494,7 @@ impl MainWindow {
                                 rgba,
                                 width,
                                 height,
+                                Some(slot_appearance),
                             );
                         }
                     }
@@ -3323,6 +3346,45 @@ impl MainWindow {
                         }
                         TrayCommand::Quit => {
                             quit_tray();
+                        }
+                    }
+                }
+            });
+        }
+
+        // Resync GUI canvas & latest resting live frames the instant Ballista is restored from tray
+        {
+            let stale_map = gui_stale_while_hidden.clone();
+            let hidden_frames_map = hidden_live_frames.clone();
+            let prof_map = profile.clone();
+            let canvas_map = canvas.clone();
+            let insp_map = inspector.clone();
+            window.connect_map(move |_| {
+                if stale_map.replace(false) {
+                    let prof = prof_map.borrow();
+                    canvas_map.render_profile_page(&prof);
+                    let cur_target = *insp_map.current_target.borrow();
+                    insp_map.set_key_action(get_target_ref(&prof, cur_target));
+
+                    let stashed: Vec<(String, (std::sync::Arc<Vec<u8>>, u32, u32))> =
+                        hidden_frames_map.borrow_mut().drain().collect();
+                    for (base_slot, (rgba, width, height)) in stashed {
+                        let target = parse_slot_target(&base_slot);
+                        let valid = get_target_ref(&prof, target)
+                            .map(|a| {
+                                !a.plugin_id.is_empty()
+                                    && a.plugin_id != "system"
+                                    && !a.active_appearance().custom_icon_override
+                            })
+                            .unwrap_or(false);
+                        if valid {
+                            if let Some(tex) =
+                                canvas_map.update_live_slot_frame(&base_slot, &rgba, width, height)
+                            {
+                                if target == cur_target {
+                                    insp_map.update_live_preview_texture(&tex);
+                                }
+                            }
                         }
                     }
                 }
@@ -4688,101 +4750,27 @@ impl MainWindow {
             });
         }
 
-        // ===================== Startup Update Check =====================
-        // Non-blocking background check for updates. Shows a popup if an update
-        // is available and automatic update-check popups are enabled.
-        {
-            let win_for_update = window.clone();
-            let hold_for_update = hold_guard.clone();
-            let app_for_update = app.clone();
-            glib::timeout_add_local(std::time::Duration::from_secs(2), move || {
+        // Automatic startup update check: runs off-thread after MainWindow is mapped so the
+        // AdwAlertDialog attaches cleanly to the visible ApplicationWindow on Wayland/X11.
+        if state.auto_update_check {
+            let win_upd = window.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(1200), move || {
                 if !WindowState::load().auto_update_check {
-                    return glib::ControlFlow::Break;
+                    return;
                 }
-
-                let repo = std::fs::read_to_string("repo")
-                    .ok()
-                    .map(|r| r.trim().to_string());
-                let local_version = std::fs::read_to_string("version")
-                    .ok()
-                    .map(|v| v.trim().to_string());
-                let Some(repo) = repo.filter(|r| !r.is_empty()) else {
-                    return glib::ControlFlow::Break;
-                };
-                let Some(local_version) = local_version else {
-                    return glib::ControlFlow::Break;
-                };
-
-                let remote_version_url = format!(
-                    "https://raw.githubusercontent.com/{repo}/refs/heads/main/version"
+                let repo = find_file("repo")
+                    .and_then(|p| std::fs::read_to_string(&p).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "oparada1988/Ballista".to_string());
+                let local_ver = env!("CARGO_PKG_VERSION").to_string();
+                let on_update = Arc::new(move || {});
+                crate::ui::settings::check_update_and_show_popup(
+                    Some(&win_upd),
+                    &repo,
+                    &local_ver,
+                    on_update,
                 );
-                let changelogs_url = format!(
-                    "https://raw.githubusercontent.com/{repo}/refs/heads/main/changelogs.md"
-                );
-                let updater_path = format!(
-                    "{}/updater.sh",
-                    std::env::current_dir()
-                        .unwrap_or_default()
-                        .display()
-                );
-
-                let remote_version = std::process::Command::new("curl")
-                    .args(["-sS", "--max-time", "15", &remote_version_url])
-                    .output()
-                    .ok()
-                    .and_then(|o| String::from_utf8(o.stdout).ok())
-                    .map(|t| t.trim().to_string());
-                let Some(remote_version) = remote_version.filter(|v| !v.is_empty()) else {
-                    return glib::ControlFlow::Break;
-                };
-
-                if remote_version == local_version {
-                    return glib::ControlFlow::Break;
-                }
-
-                let changelog = std::process::Command::new("curl")
-                    .args(["-sS", "--max-time", "15", &changelogs_url])
-                    .output()
-                    .ok()
-                    .and_then(|o| String::from_utf8(o.stdout).ok())
-                    .unwrap_or_else(|| "(No changelog available.)".to_string());
-
-                let dialog = adw::AlertDialog::builder()
-                    .heading("Ballista Update Available")
-                    .body(&format!(
-                        "New version {remote_version} is available (you have {local_version}).\n\nChangelog:\n{changelog}"
-                    ))
-                    .build();
-                dialog.add_responses(&[("close", "Close"), ("update", "Update")]);
-                dialog.set_response_appearance("update", adw::ResponseAppearance::Suggested);
-                dialog.set_default_response(Some("update"));
-
-                let dont_show_cb = gtk::CheckButton::with_label("Don't show this again");
-                dont_show_cb.set_halign(gtk::Align::Start);
-                dont_show_cb.set_margin_top(6);
-                dialog.set_extra_child(Some(&dont_show_cb));
-
-                let win_dlg = win_for_update.clone();
-                let hold_dlg = hold_for_update.clone();
-                let app_dlg = app_for_update.clone();
-                dialog.choose(Some(&win_for_update), gio::Cancellable::NONE, move |resp| {
-                    if dont_show_cb.is_active() {
-                        let mut st = WindowState::load();
-                        st.auto_update_check = false;
-                        st.save();
-                    }
-                    if resp.as_str() == "update" {
-                        *hold_dlg.borrow_mut() = None;
-                        let updater = updater_path.clone();
-                        std::thread::spawn(move || {
-                            let _ = std::process::Command::new("sh").arg(&updater).spawn();
-                        });
-                        app_dlg.quit();
-                    } else {
-                        win_dlg.set_visible(false);
-                    }
-                });
-                glib::ControlFlow::Break
             });
         }
 
