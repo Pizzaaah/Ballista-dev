@@ -124,9 +124,42 @@ fn make_row_subtitle_label(text: &str) -> Label {
     sub.set_halign(gtk::Align::Start);
     sub.set_wrap(true);
     sub.set_wrap_mode(pango::WrapMode::WordChar);
-    sub.set_max_width_chars(52);
+    sub.set_max_width_chars(48);
     sub.set_visible(!text.is_empty());
     sub
+}
+
+/// Keeps closed `gtk::DropDown` buttons locked to a clean ellipsized width so long server,
+/// channel, or scene names never stretch the centered inspector column horizontally, while
+/// leaving the opened popup list full-width and readable.
+fn apply_ellipsized_dropdown_factory(dd: &DropDown, max_chars: i32) {
+    let make_factory = |ellipsize_chars: Option<i32>| {
+        let factory = gtk::SignalListItemFactory::new();
+        factory.connect_setup(move |_, obj| {
+            if let Some(item) = obj.downcast_ref::<gtk::ListItem>() {
+                let lbl = Label::new(None);
+                lbl.set_xalign(0.0);
+                if let Some(mc) = ellipsize_chars {
+                    lbl.set_ellipsize(pango::EllipsizeMode::End);
+                    lbl.set_max_width_chars(mc);
+                }
+                item.set_child(Some(&lbl));
+            }
+        });
+        factory.connect_bind(|_, obj| {
+            if let Some(item) = obj.downcast_ref::<gtk::ListItem>() {
+                if let (Some(lbl), Some(str_obj)) = (
+                    item.child().and_then(|c| c.downcast::<Label>().ok()),
+                    item.item().and_then(|o| o.downcast::<gtk::StringObject>().ok()),
+                ) {
+                    lbl.set_text(&str_obj.string());
+                }
+            }
+        });
+        factory
+    };
+    dd.set_factory(Some(&make_factory(Some(max_chars))));
+    dd.set_list_factory(Some(&make_factory(None)));
 }
 
 fn patch_row_subtitle(widget: &gtk::Widget, subtitle: &str) {
@@ -318,9 +351,13 @@ impl PropertyInspector {
         left_preview_col.append(&state_dots_box);
         center_content.append(&left_preview_col);
 
-        // Settings Stack Column
+        // Settings Stack Column — locked to a consistent width across all plugins, actions & tabs
+        // so the [Preview | Settings] group stays dead-center with zero horizontal jumping.
         let stack = Stack::new();
         stack.set_transition_type(gtk::StackTransitionType::Crossfade);
+        stack.set_hhomogeneous(true);
+        stack.set_vhomogeneous(false);
+        stack.set_size_request(440, -1);
         stack.set_halign(gtk::Align::Start);
         stack.set_valign(gtk::Align::Start);
 
@@ -451,6 +488,8 @@ impl PropertyInspector {
 
         let empty_action_label = Label::new(Some("No action assigned to this key.\nDrag and drop an action from the library on the right to configure it."));
         empty_action_label.set_wrap(true);
+        empty_action_label.set_wrap_mode(pango::WrapMode::WordChar);
+        empty_action_label.set_max_width_chars(46);
         empty_action_label.set_justify(gtk::Justification::Center);
         empty_action_label.set_halign(gtk::Align::Center);
         empty_action_label.set_margin_top(14);
@@ -468,6 +507,7 @@ impl PropertyInspector {
         let dummy_list = StringList::new(&["Loading Applications..."]);
         let app_dropdown = DropDown::new(Some(dummy_list), Option::<gtk::Expression>::None);
         app_dropdown.set_size_request(280, -1);
+        apply_ellipsized_dropdown_factory(&app_dropdown, 30);
 
         app_row.append(&app_caption);
         app_row.append(&app_dropdown);
@@ -497,9 +537,14 @@ impl PropertyInspector {
         let info_name_caption = Label::new(Some("Action:"));
         info_name_caption.set_size_request(100, -1);
         info_name_caption.set_xalign(0.0);
+        info_name_caption.set_valign(gtk::Align::Start);
 
         let action_info_name = Label::new(None);
         action_info_name.set_xalign(0.0);
+        action_info_name.set_valign(gtk::Align::Start);
+        action_info_name.set_wrap(true);
+        action_info_name.set_wrap_mode(pango::WrapMode::WordChar);
+        action_info_name.set_max_width_chars(38);
         action_info_name.add_css_class("heading");
 
         info_name_row.append(&info_name_caption);
@@ -510,9 +555,14 @@ impl PropertyInspector {
         let info_desc_caption = Label::new(Some("Description:"));
         info_desc_caption.set_size_request(100, -1);
         info_desc_caption.set_xalign(0.0);
+        info_desc_caption.set_valign(gtk::Align::Start);
 
         let action_info_desc = Label::new(None);
         action_info_desc.set_xalign(0.0);
+        action_info_desc.set_valign(gtk::Align::Start);
+        action_info_desc.set_wrap(true);
+        action_info_desc.set_wrap_mode(pango::WrapMode::WordChar);
+        action_info_desc.set_max_width_chars(40);
         action_info_desc.add_css_class("dim-label");
 
         info_desc_row.append(&info_desc_caption);
@@ -572,7 +622,14 @@ impl PropertyInspector {
 
         stack.add_named(&action_box, Some("action_settings"));
 
-        center_content.append(&stack);
+        let stack_clamp = adw::Clamp::builder()
+            .maximum_size(460)
+            .tightening_threshold(460)
+            .child(&stack)
+            .build();
+        stack_clamp.set_halign(gtk::Align::Start);
+        stack_clamp.set_valign(gtk::Align::Start);
+        center_content.append(&stack_clamp);
         container.append(&center_content);
 
         // Connect Tab switching
@@ -972,6 +1029,7 @@ impl PropertyInspector {
                                     let model = gtk::StringList::new(&str_opts);
                                     let dropdown = DropDown::new(Some(model), Option::<gtk::Expression>::None);
                                     dropdown.set_size_request(280, -1);
+                                    apply_ellipsized_dropdown_factory(&dropdown, 30);
 
                                     if let Some(saved) = act.parameters.get(&row.key) {
                                         if let Some(idx) = options.iter().position(|o| o == saved) {
@@ -1722,6 +1780,8 @@ impl PropertyInspector {
             caption.set_size_request(120, -1);
             caption.set_xalign(0.0);
             caption.set_wrap(true);
+            caption.set_wrap_mode(pango::WrapMode::WordChar);
+            caption.set_max_width_chars(18);
             row_box.append(&caption);
 
             let slot_clone = slot.to_string();
@@ -1739,6 +1799,7 @@ impl PropertyInspector {
                     );
                     let dd = DropDown::new(Some(model), Some(search_expr));
                     dd.set_size_request(280, -1);
+                    apply_ellipsized_dropdown_factory(&dd, 30);
                     dd.set_enable_search(row.options.len() > 8);
                     dd.set_sensitive(row.sensitive);
                     if row.selected < row.options.len() {

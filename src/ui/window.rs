@@ -145,11 +145,9 @@ impl MainWindow {
             let repo = find_file("repo")
                 .and_then(|p| std::fs::read_to_string(&p).ok())
                 .map(|s| s.trim().to_string())
-                .unwrap_or_else(|| "Pizzaaah/Ballista-dev".to_string());
-            let local_ver = find_file("version")
-                .and_then(|p| std::fs::read_to_string(&p).ok())
-                .map(|s| s.trim().to_string())
-                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "oparada1988/Ballista".to_string());
+            let local_ver = env!("CARGO_PKG_VERSION").to_string();
             let on_update = Arc::new(move || {
                 if let Some(updater) = find_updater_sh() {
                     let _ = std::process::Command::new("nohup")
@@ -161,7 +159,12 @@ impl MainWindow {
                 }
                 request_full_quit();
             });
-            crate::ui::settings::check_update_and_show_popup(None::<&adw::ApplicationWindow>, &repo, &local_ver, on_update);
+            crate::ui::settings::check_update_and_show_popup(
+                None::<&adw::ApplicationWindow>,
+                &repo,
+                &local_ver,
+                on_update,
+            );
         }
 
         let profile_store = ProfileStore::load_or_default();
@@ -4771,104 +4774,6 @@ impl MainWindow {
                 drop(prof);
                 persist_mv();
                 Self::sync_hardware(&devs_mv, *act_mv.borrow(), &hw_mv, &prof_mv.borrow());
-            });
-        }
-
-        // ===================== Startup Update Check =====================
-        // Non-blocking background check for updates. Shows a popup if an update
-        // is available and automatic update-check popups are enabled.
-        {
-            let win_for_update = window.clone();
-            let hold_for_update = hold_guard.clone();
-            let app_for_update = app.clone();
-            glib::timeout_add_local(std::time::Duration::from_secs(2), move || {
-                if !WindowState::load().auto_update_check {
-                    return glib::ControlFlow::Break;
-                }
-
-                let repo = std::fs::read_to_string("repo")
-                    .ok()
-                    .map(|r| r.trim().to_string());
-                let local_version = std::fs::read_to_string("version")
-                    .ok()
-                    .map(|v| v.trim().to_string());
-                let Some(repo) = repo.filter(|r| !r.is_empty()) else {
-                    return glib::ControlFlow::Break;
-                };
-                let Some(local_version) = local_version else {
-                    return glib::ControlFlow::Break;
-                };
-
-                let remote_version_url = format!(
-                    "https://raw.githubusercontent.com/{repo}/refs/heads/main/version"
-                );
-                let changelogs_url = format!(
-                    "https://raw.githubusercontent.com/{repo}/refs/heads/main/changelogs.md"
-                );
-                let updater_path = format!(
-                    "{}/updater.sh",
-                    std::env::current_dir()
-                        .unwrap_or_default()
-                        .display()
-                );
-
-                let remote_version = std::process::Command::new("curl")
-                    .args(["-sS", "--max-time", "15", &remote_version_url])
-                    .output()
-                    .ok()
-                    .and_then(|o| String::from_utf8(o.stdout).ok())
-                    .map(|t| t.trim().to_string());
-                let Some(remote_version) = remote_version.filter(|v| !v.is_empty()) else {
-                    return glib::ControlFlow::Break;
-                };
-
-                if remote_version == local_version {
-                    return glib::ControlFlow::Break;
-                }
-
-                let changelog = std::process::Command::new("curl")
-                    .args(["-sS", "--max-time", "15", &changelogs_url])
-                    .output()
-                    .ok()
-                    .and_then(|o| String::from_utf8(o.stdout).ok())
-                    .unwrap_or_else(|| "(No changelog available.)".to_string());
-
-                let dialog = adw::AlertDialog::builder()
-                    .heading("Ballista Update Available")
-                    .body(&format!(
-                        "New version {remote_version} is available (you have {local_version}).\n\nChangelog:\n{changelog}"
-                    ))
-                    .build();
-                dialog.add_responses(&[("close", "Close"), ("update", "Update")]);
-                dialog.set_response_appearance("update", adw::ResponseAppearance::Suggested);
-                dialog.set_default_response(Some("update"));
-
-                let dont_show_cb = gtk::CheckButton::with_label("Don't show this again");
-                dont_show_cb.set_halign(gtk::Align::Start);
-                dont_show_cb.set_margin_top(6);
-                dialog.set_extra_child(Some(&dont_show_cb));
-
-                let win_dlg = win_for_update.clone();
-                let hold_dlg = hold_for_update.clone();
-                let app_dlg = app_for_update.clone();
-                dialog.choose(Some(&win_for_update), gio::Cancellable::NONE, move |resp| {
-                    if dont_show_cb.is_active() {
-                        let mut st = WindowState::load();
-                        st.auto_update_check = false;
-                        st.save();
-                    }
-                    if resp.as_str() == "update" {
-                        *hold_dlg.borrow_mut() = None;
-                        let updater = updater_path.clone();
-                        std::thread::spawn(move || {
-                            let _ = std::process::Command::new("sh").arg(&updater).spawn();
-                        });
-                        app_dlg.quit();
-                    } else {
-                        win_dlg.set_visible(false);
-                    }
-                });
-                glib::ControlFlow::Break
             });
         }
 
