@@ -10,7 +10,7 @@ use adw::{ActionRow, ComboRow, EntryRow, PreferencesGroup, PreferencesPage, Pref
 use gdk_pixbuf::prelude::PixbufLoaderExt;
 use gtk::gdk;
 use gtk::gio;
-use gtk::{Adjustment, Box, Button, Image, ListBox, Orientation, Popover, Window};
+use gtk::{Adjustment, Box, Button, Image, ListBox, Orientation, Popover};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -1285,33 +1285,54 @@ pub fn is_newer_version(remote: &str, local: &str) -> bool {
     false
 }
 
-/// Check GitHub for a newer Ballista version and show an update popup.
+/// Check GitHub for a newer Ballista version and show a parented AdwAlertDialog popup.
 ///
-/// The changelog is shown as plain text. Clicking "Close" dismisses the
-/// popup. Clicking "Update" closes the popup and opens a terminal running
-/// updater.sh, which downloads, verifies, updates, rebuilds, and restarts
-/// Ballista. Runs all network I/O off the GTK main thread.
+/// Network I/O runs completely off the GTK main thread; results marshal back via
+/// `async_channel` + `glib::spawn_future_local` so the dialog attaches cleanly to the
+/// mapped parent window on Wayland/X11.
 pub fn check_update_and_show_popup(
-    _parent: Option<&impl IsA<gtk::Window>>,
+    parent: Option<&impl IsA<gtk::Widget>>,
     repo: &str,
     local_version: &str,
     _on_update: Arc<dyn Fn() + Send + Sync>,
 ) {
     let repo = repo.to_string();
     let local_version = local_version.to_string();
+    let parent_widget: Option<gtk::Widget> = parent.map(|p| p.as_ref().clone());
+    let (tx, rx) = async_channel::bounded::<(String, String)>(1);
 
+    let repo_bg = repo.clone();
+    let local_bg = local_version.clone();
     std::thread::spawn(move || {
         let remote_url = format!(
-            "https://raw.githubusercontent.com/{repo}/refs/heads/main/version"
+            "https://raw.githubusercontent.com/{repo_bg}/refs/heads/main/version"
         );
         let remote_ver = fetch_text(&remote_url).trim().to_string();
 
-        if !is_newer_version(&remote_ver, &local_version) {
+        if remote_ver.is_empty() {
+            tracing::debug!("Update check skipped (could not fetch remote version from {repo_bg})");
             return;
         }
 
+        if !is_newer_version(&remote_ver, &local_bg) {
+            tracing::info!(
+                "Ballista is up to date (local={}, remote={}, repo={})",
+                local_bg,
+                remote_ver,
+                repo_bg
+            );
+            return;
+        }
+
+        tracing::info!(
+            "Ballista update available: {} -> {} (repo={})",
+            local_bg,
+            remote_ver,
+            repo_bg
+        );
+
         let changelog_url = format!(
-            "https://raw.githubusercontent.com/{repo}/refs/heads/main/changelogs.md"
+            "https://raw.githubusercontent.com/{repo_bg}/refs/heads/main/changelogs.md"
         );
         let changelog = fetch_text(&changelog_url);
         let changelog_display = if changelog.is_empty() {
@@ -1320,39 +1341,43 @@ pub fn check_update_and_show_popup(
             changelog
         };
 
+        let _ = tx.send_blocking((remote_ver, changelog_display));
+    });
+
+    glib::spawn_future_local(async move {
+        let Ok((remote_ver, changelog_display)) = rx.recv().await else {
+            return;
+        };
+
         let body = format!(
             "Version {remote_ver} is available (you have {local_version}).\n\nChangelog:\n{changelog_display}",
         );
 
-        // Use MainContext::invoke to safely run UI code on the main GTK thread
-        // from this background thread (idle_add_once panics off the main thread).
-        let main_ctx = glib::MainContext::default();
-        main_ctx.invoke(move || {
-            let dialog = adw::AlertDialog::builder()
-                .heading("Ballista Update Available")
-                .body(&body)
-                .build();
+        let dialog = adw::AlertDialog::builder()
+            .heading("Ballista Update Available")
+            .body(&body)
+            .build();
 
-            dialog.add_responses(&[("close", "Close"), ("update", "Update")]);
-            dialog.set_response_appearance("update", adw::ResponseAppearance::Suggested);
-            dialog.set_default_response(Some("update"));
-            dialog.set_close_response("close");
+        dialog.add_responses(&[("close", "Close"), ("update", "Update")]);
+        dialog.set_response_appearance("update", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("update"));
+        dialog.set_close_response("close");
 
-            let dont_show_cb = gtk::CheckButton::with_label("Don't show this again");
-            dont_show_cb.set_halign(gtk::Align::Start);
-            dont_show_cb.set_margin_top(6);
-            dialog.set_extra_child(Some(&dont_show_cb));
+        let dont_show_cb = gtk::CheckButton::with_label("Don't show this again");
+        dont_show_cb.set_halign(gtk::Align::Start);
+        dont_show_cb.set_margin_top(6);
+        dialog.set_extra_child(Some(&dont_show_cb));
 
-            dialog.choose(None::<&Window>, gio::Cancellable::NONE, move |resp| {
-                if dont_show_cb.is_active() {
-                    let mut st = WindowState::load();
-                    st.auto_update_check = false;
-                    st.save();
-                }
-                if resp.as_str() == "update" {
-                    open_terminal_with_updater();
-                }
-            });
+        dialog.choose(parent_widget.as_ref(), gio::Cancellable::NONE, move |resp| {
+            if dont_show_cb.is_active() {
+                let mut st = WindowState::load();
+                st.auto_update_check = false;
+                st.save();
+            }
+            if resp.as_str() == "update" {
+                open_terminal_with_updater();
+                crate::ui::window::request_full_quit();
+            }
         });
     });
 }

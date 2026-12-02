@@ -140,33 +140,6 @@ impl MainWindow {
             }
         }
 
-        // Automatic update-check popup on startup (unless disabled in Settings).
-        if state.auto_update_check {
-            let repo = find_file("repo")
-                .and_then(|p| std::fs::read_to_string(&p).ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "oparada1988/Ballista".to_string());
-            let local_ver = env!("CARGO_PKG_VERSION").to_string();
-            let on_update = Arc::new(move || {
-                if let Some(updater) = find_updater_sh() {
-                    let _ = std::process::Command::new("nohup")
-                        .arg("bash")
-                        .arg(&updater)
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
-                }
-                request_full_quit();
-            });
-            crate::ui::settings::check_update_and_show_popup(
-                None::<&adw::ApplicationWindow>,
-                &repo,
-                &local_ver,
-                on_update,
-            );
-        }
-
         let profile_store = ProfileStore::load_or_default();
         let native_host = NativePluginHost::new();
         native_host.register_plugin(Box::new(
@@ -4774,6 +4747,30 @@ impl MainWindow {
                 drop(prof);
                 persist_mv();
                 Self::sync_hardware(&devs_mv, *act_mv.borrow(), &hw_mv, &prof_mv.borrow());
+            });
+        }
+
+        // Automatic startup update check: runs off-thread after MainWindow is mapped so the
+        // AdwAlertDialog attaches cleanly to the visible ApplicationWindow on Wayland/X11.
+        if state.auto_update_check {
+            let win_upd = window.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(1200), move || {
+                if !WindowState::load().auto_update_check {
+                    return;
+                }
+                let repo = find_file("repo")
+                    .and_then(|p| std::fs::read_to_string(&p).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "oparada1988/Ballista".to_string());
+                let local_ver = env!("CARGO_PKG_VERSION").to_string();
+                let on_update = Arc::new(move || {});
+                crate::ui::settings::check_update_and_show_popup(
+                    Some(&win_upd),
+                    &repo,
+                    &local_ver,
+                    on_update,
+                );
             });
         }
 
