@@ -20,8 +20,12 @@ VERSION_FILE="version"
 find_file() {
     local name="$1"
     local candidates=(
+        # Directory where this script itself lives — source dir during dev,
+        # installed data dir when installed. Most accurate location.
         "$SCRIPT_DIR/$name"
+        # Current working directory
         "$PWD/$name"
+        # Installed data directory (where the running Ballista app reads from)
         "${XDG_DATA_HOME:-$HOME/.local/share}/ballista/$name"
         "$(dirname "$(command -v ballista 2>/dev/null || echo "$HOME/.local/bin/ballista")")/../share/ballista/$name"
         "$HOME/.local/share/ballista/$name"
