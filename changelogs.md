@@ -1,5 +1,11 @@
 # Changelogs
 
+## 0.1.5
+- Replaced the long inline changelog dialog, terminal popup, Zenity window, and notification spam with a clean enclosed 4-stage in-app updater modal (`Update available` → `Downloading` → `Installing` → `Update complete`) with a `Read the change log` link and `Restart Ballista` button.
+- Isolated self-update compilation into `~/.cache/ballista/updater-src` with atomic binary/bridge replacement, silent diagnostics logged to `~/.local/share/ballista/logs/updater.log`, and cgroup-safe `Restart Ballista` handoff for both direct launches and `ballista.service`.
+- Added a **Software Updates → Check for Updates** button with toast feedback in **Settings → About**, and triggered automatic update checks cleanly on the first visible window reveal.
+- Hardened `install.sh` and `updater.sh` against same-directory (`SCRIPT_DIR == DATA_DIR`) crashes, bridge self-deletion, and unsafe user-data backups.
+
 ## 0.1.4
 - Presented the startup update `AdwAlertDialog` directly on the mapped `MainWindow` after startup (using `async_channel` + `glib::spawn_future_local`) so update notifications reliably appear on Wayland and X11.
 - Added structured `tracing` logs for update checks and triggered a clean full quit when launching the terminal updater.

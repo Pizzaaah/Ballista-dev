@@ -248,24 +248,39 @@ fi
 # 3. Install Binary, Compatibility Bridge & Icons
 # ------------------------------------------------------------------------------
 info "Installing binary to $BIN_DIR/ballista..."
-$SUDO_CMD install -Dm755 "$SCRIPT_DIR/target/release/ballista" "$BIN_DIR/ballista"
+$SUDO_CMD install -Dm755 "$SCRIPT_DIR/target/release/ballista" "$BIN_DIR/.ballista.new.$$"
+$SUDO_CMD mv -f "$BIN_DIR/.ballista.new.$$" "$BIN_DIR/ballista"
 
-if [[ -f "$SCRIPT_DIR/repo" ]]; then
-    $SUDO_CMD install -Dm644 "$SCRIPT_DIR/repo" "$DATA_DIR/repo"
-fi
-if [[ -f "$SCRIPT_DIR/version" ]]; then
-    $SUDO_CMD install -Dm644 "$SCRIPT_DIR/version" "$DATA_DIR/version"
-fi
-if [[ -f "$SCRIPT_DIR/updater.sh" ]]; then
-    $SUDO_CMD install -Dm755 "$SCRIPT_DIR/updater.sh" "$DATA_DIR/updater.sh"
-fi
+SCRIPT_REAL="$(realpath -m "$SCRIPT_DIR" 2>/dev/null || echo "$SCRIPT_DIR")"
+DATA_REAL="$(realpath -m "$DATA_DIR" 2>/dev/null || echo "$DATA_DIR")"
 
-info "Installing standalone StreamController compatibility bridge to $DATA_DIR/bridge..."
-$SUDO_CMD rm -rf "$DATA_DIR/bridge"
-$SUDO_CMD mkdir -p "$DATA_DIR/bridge"
-$SUDO_CMD cp -r "$SCRIPT_DIR/bridge/." "$DATA_DIR/bridge/"
-$SUDO_CMD find "$DATA_DIR/bridge" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
-$SUDO_CMD chmod +x "$DATA_DIR/bridge/runner.py"
+if [[ "$SCRIPT_REAL" != "$DATA_REAL" ]]; then
+    if [[ -f "$SCRIPT_DIR/repo" ]]; then
+        $SUDO_CMD install -Dm644 "$SCRIPT_DIR/repo" "$DATA_DIR/repo"
+    fi
+    if [[ -f "$SCRIPT_DIR/version" ]]; then
+        $SUDO_CMD install -Dm644 "$SCRIPT_DIR/version" "$DATA_DIR/version"
+    fi
+    if [[ -f "$SCRIPT_DIR/updater.sh" ]]; then
+        $SUDO_CMD install -Dm755 "$SCRIPT_DIR/updater.sh" "$DATA_DIR/updater.sh"
+    fi
+
+    info "Installing standalone StreamController compatibility bridge to $DATA_DIR/bridge..."
+    $SUDO_CMD rm -rf "$DATA_DIR/.bridge.new.$$" "$DATA_DIR/.bridge.old.$$"
+    $SUDO_CMD mkdir -p "$DATA_DIR/.bridge.new.$$"
+    $SUDO_CMD cp -r "$SCRIPT_DIR/bridge/." "$DATA_DIR/.bridge.new.$$/"
+    $SUDO_CMD find "$DATA_DIR/.bridge.new.$$" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+    $SUDO_CMD chmod +x "$DATA_DIR/.bridge.new.$$/runner.py"
+    if [[ -d "$DATA_DIR/bridge" ]]; then
+        $SUDO_CMD mv "$DATA_DIR/bridge" "$DATA_DIR/.bridge.old.$$"
+    fi
+    $SUDO_CMD mv "$DATA_DIR/.bridge.new.$$" "$DATA_DIR/bridge"
+    $SUDO_CMD rm -rf "$DATA_DIR/.bridge.old.$$"
+else
+    info "Source directory matches $DATA_DIR — preserving in-place metadata and bridge files."
+    [[ -f "$DATA_DIR/updater.sh" ]] && $SUDO_CMD chmod +x "$DATA_DIR/updater.sh"
+    [[ -f "$DATA_DIR/bridge/runner.py" ]] && $SUDO_CMD chmod +x "$DATA_DIR/bridge/runner.py"
+fi
 
 info "Installing icons & desktop entry..."
 $SUDO_CMD mkdir -p "$DATA_DIR/icons" "$ICONS_DIR/scalable/apps" "$APPS_DIR"

@@ -1168,3 +1168,120 @@ paned > separator:hover {
     font-weight: 700;
     color: @ballista_fg_strong;
 }
+
+/* Enclosed Ballista Self-Updater Modal */
+.updater-dialog-root {
+    background-color: @ballista_dialog_bg;
+    color: @ballista_fg;
+    padding: 24px 28px 22px 28px;
+}
+
+.updater-title {
+    font-size: 20px;
+    font-weight: 800;
+    color: @ballista_fg_strong;
+}
+
+.updater-version {
+    font-size: 19px;
+    font-weight: 800;
+    color: @ballista_fg_strong;
+}
+
+.updater-stage-title {
+    font-size: 22px;
+    font-weight: 800;
+    color: @ballista_fg_strong;
+}
+
+.updater-changelog-link {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    padding: 3px 8px;
+    min-height: 0;
+    color: @accent_color;
+    font-size: 14.5px;
+    font-weight: 600;
+    border-radius: 6px;
+}
+
+.updater-changelog-link:hover {
+    color: @ballista_accent_bright;
+    background-color: alpha(@accent_bg_color, 0.12);
+}
+
+.updater-checkbox {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: @ballista_fg_muted;
+}
+
+.updater-btn-primary {
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
+    border: 1px solid alpha(@accent_bg_color, 0.85);
+    font-weight: 700;
+    font-size: 14.5px;
+    border-radius: 10px;
+    min-width: 122px;
+    min-height: 38px;
+    padding: 6px 18px;
+}
+
+.updater-btn-primary:hover {
+    background-color: @ballista_accent_bright;
+}
+
+.updater-btn-secondary {
+    background-color: @ballista_elevated_bg;
+    border: 1px solid @ballista_border_strong;
+    color: @ballista_fg_strong;
+    font-weight: 700;
+    font-size: 14.5px;
+    border-radius: 10px;
+    min-width: 122px;
+    min-height: 38px;
+    padding: 6px 18px;
+}
+
+.updater-btn-secondary:hover {
+    background-color: @ballista_elevated_hover;
+    border-color: alpha(@accent_bg_color, 0.45);
+}
+
+.updater-restart-btn {
+    min-width: 184px;
+    min-height: 44px;
+    font-size: 15.5px;
+    padding: 8px 26px;
+}
+
+.updater-btn-compact {
+    min-width: 82px;
+    min-height: 34px;
+    font-size: 12.5px;
+    padding: 5px 12px;
+}
+
+.updater-error-msg {
+    font-size: 12.5px;
+    color: @ballista_fg_muted;
+}
+
+progressbar.updater-progress {
+    min-height: 7px;
+}
+
+progressbar.updater-progress > trough {
+    min-height: 7px;
+    border-radius: 999px;
+    background-color: @ballista_subtle_bg;
+    border: 1px solid @ballista_border_strong;
+}
+
+progressbar.updater-progress > trough > progress {
+    min-height: 7px;
+    border-radius: 999px;
+    background-color: @accent_bg_color;
+}

@@ -22,7 +22,6 @@ use gtk::{Orientation, Paned};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
 
 type NativeCommandDispatcher =
     Rc<dyn Fn(String, String, Vec<HostCommand>, Option<HashMap<String, serde_json::Value>>)>;
@@ -35,14 +34,13 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
-/// Holds the `perform_full_quit` closure so other modules (e.g. settings) can
-/// request a graceful Ballista shutdown after an update.
+// Holds graceful exit callbacks so the updater modal can cleanly shut down or restart Ballista.
 thread_local! {
     static FULL_QUIT_CB: RefCell<Option<Rc<dyn Fn()>>> = RefCell::new(None);
+    static RESTART_QUIT_CB: RefCell<Option<Rc<dyn Fn()>>> = RefCell::new(None);
 }
 
-/// Request a graceful Ballista shutdown. Intended to be called after an
-/// update has been staged so the freshly built binary can take over.
+/// Request a graceful Ballista shutdown (fades Stream Deck displays to 0%).
 pub fn request_full_quit() {
     FULL_QUIT_CB.with(|cell| {
         if let Some(ref f) = *cell.borrow() {
@@ -51,47 +49,14 @@ pub fn request_full_quit() {
     });
 }
 
-/// Locate the `updater.sh` script used to perform self-updates.
-pub fn find_updater_sh() -> Option<std::path::PathBuf> {
-    // 1. Explicit override
-    if let Ok(p) = std::env::var("BALLISTA_UPDATER_SH") {
-        if !p.is_empty() {
-            return Some(std::path::PathBuf::from(p));
+/// Request a graceful Ballista shutdown for immediate restart handoff
+/// (keeps Stream Deck branding smoothly lit during the brief transition to the new binary).
+pub fn request_restart_quit() {
+    RESTART_QUIT_CB.with(|cell| {
+        if let Some(ref f) = *cell.borrow() {
+            f();
         }
-    }
-    // 2. Installed data dir
-    let installed = glib::user_data_dir().join("ballista").join("updater.sh");
-    if installed.is_file() {
-        return Some(installed);
-    }
-    // 3. Development source tree (current working directory)
-    let dev = std::path::Path::new("updater.sh");
-    if dev.is_file() {
-        return Some(dev.canonicalize().ok().map(|p| p).unwrap_or_else(|| dev.to_path_buf()));
-    }
-    None
-}
-
-/// Locate a small text file (`repo`, `version`) in known Ballista locations.
-/// Mirrors `find_file()` in updater.sh so that both dev-tree and installed
-/// installs work regardless of the current working directory.
-fn find_file(name: &str) -> Option<std::path::PathBuf> {
-    let data_home = std::env::var("XDG_DATA_HOME")
-        .ok()
-        .unwrap_or_else(|| format!("{}/.local/share", std::env::var("HOME").unwrap_or_default()));
-
-    let candidates: Vec<std::path::PathBuf> = vec![
-        std::path::Path::new(name).to_path_buf(), // CWD (dev tree)
-        glib::user_data_dir().join("ballista").join(name), // installed data dir
-        std::path::Path::new(&data_home).join("ballista").join(name),
-    ];
-
-    for f in candidates {
-        if f.is_file() {
-            return Some(f);
-        }
-    }
-    None
+    });
 }
 
 pub struct MainWindow {
@@ -110,6 +75,7 @@ pub struct MainWindow {
     pub active_device_idx: Rc<RefCell<usize>>,
     pub tray: Rc<RefCell<TrayController>>,
     pub power_monitor: Rc<RefCell<Option<Rc<PowerMonitor>>>>,
+    startup_update_checked: Cell<bool>,
 }
 
 impl MainWindow {
@@ -123,22 +89,6 @@ impl MainWindow {
         // Initialize Native Rust Plugin Host FIRST (<1ms) so saved built-in Ballista actions
         // (Clock, System Metrics, Media, Folder, Launcher, etc.) render immediately on hardware boot!
         let state = WindowState::load();
-
-        // If the user scheduled an update via Settings ("Install Update on Next Restart"),
-        // perform it now — this restart IS the next restart.
-        if let Some(updater) = find_updater_sh() {
-            let pending_flag = glib::user_config_dir().join("ballista").join("pending_update");
-            if pending_flag.exists() {
-                tracing::info!("Scheduled update detected — running updater.sh");
-                let _ = std::process::Command::new("nohup")
-                    .arg("bash")
-                    .arg(&updater)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn();
-                let _ = std::fs::remove_file(&pending_flag);
-            }
-        }
 
         let profile_store = ProfileStore::load_or_default();
         let native_host = NativePluginHost::new();
@@ -444,9 +394,16 @@ impl MainWindow {
             let exit_cb = perform_graceful_exit.clone();
             Rc::new(move || exit_cb(true))
         };
-        // Expose the quit callback so the settings update dialog can restart Ballista.
+        let perform_restart_quit: Rc<dyn Fn()> = {
+            let exit_cb = perform_graceful_exit.clone();
+            Rc::new(move || exit_cb(false))
+        };
+        // Expose quit callbacks so the enclosed updater modal can cleanly restart Ballista.
         FULL_QUIT_CB.with(|cell| {
             cell.borrow_mut().replace(perform_full_quit.clone());
+        });
+        RESTART_QUIT_CB.with(|cell| {
+            cell.borrow_mut().replace(perform_restart_quit);
         });
 
         // Handle SIGTERM / SIGINT cleanly (async-signal-safe atomic flag polled on GLib main loop):
@@ -4750,30 +4707,6 @@ impl MainWindow {
             });
         }
 
-        // Automatic startup update check: runs off-thread after MainWindow is mapped so the
-        // AdwAlertDialog attaches cleanly to the visible ApplicationWindow on Wayland/X11.
-        if state.auto_update_check {
-            let win_upd = window.clone();
-            glib::timeout_add_local_once(std::time::Duration::from_millis(1200), move || {
-                if !WindowState::load().auto_update_check {
-                    return;
-                }
-                let repo = find_file("repo")
-                    .and_then(|p| std::fs::read_to_string(&p).ok())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "oparada1988/Ballista".to_string());
-                let local_ver = env!("CARGO_PKG_VERSION").to_string();
-                let on_update = Arc::new(move || {});
-                crate::ui::settings::check_update_and_show_popup(
-                    Some(&win_upd),
-                    &repo,
-                    &local_ver,
-                    on_update,
-                );
-            });
-        }
-
         Self {
             window,
             header,
@@ -4790,12 +4723,30 @@ impl MainWindow {
             active_device_idx,
             tray,
             power_monitor: power_monitor_cell,
+            startup_update_checked: Cell::new(false),
         }
     }
 
     pub fn show_and_present(&self) {
         self.window.set_visible(true);
         self.window.present();
+
+        // Automatic startup update check: runs once on the first visible reveal of MainWindow
+        // (works identically for cold launches and when opening from background `ballista.service`).
+        if !self.startup_update_checked.replace(true) {
+            let force_test_check = std::env::var("BALLISTA_FAKE_VERSION")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false);
+            if force_test_check || WindowState::load().auto_update_check {
+                let win_upd = self.window.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(800), move || {
+                    if !force_test_check && !WindowState::load().auto_update_check {
+                        return;
+                    }
+                    crate::ui::updater::check_for_update_on_startup(&win_upd);
+                });
+            }
+        }
     }
 
     /// Syncs active profile page to physical hardware keys
