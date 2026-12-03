@@ -3,7 +3,9 @@ use super::header::Header;
 use super::inspector::{rgba_to_hex, InspectorTarget, PropertyInspector};
 use super::settings::create_settings_window;
 use super::sidebar::Sidebar;
-use super::store::create_store_window;
+use super::store::{
+    check_cached_plugin_updates, create_store_window, refresh_plugin_updates_async,
+};
 use crate::core::{
     ConnectedDevice, HardwareEvent, HardwareManager, PluginManager, PowerEvent, PowerMonitor,
     TrayCommand, TrayController,
@@ -212,6 +214,8 @@ impl MainWindow {
         let inspector = Rc::new(PropertyInspector::new());
         inspector.set_active_device_key(&initial_dev_key);
         let active_plugin_settings: super::plugin_settings::ActivePluginSettingsRegistry =
+            Rc::new(RefCell::new(None));
+        let active_step_settings: super::plugin_settings::ActivePluginSettingsRegistry =
             Rc::new(RefCell::new(None));
         let win_plugin_settings = window.clone();
         let pm_plugin_settings = plugin_manager.clone();
@@ -654,7 +658,8 @@ impl MainWindow {
         let hidden_live_frames: Rc<
             RefCell<HashMap<String, (std::sync::Arc<Vec<u8>>, u32, u32)>>,
         > = Rc::new(RefCell::new(HashMap::new()));
-        let (multi_ui_tx, multi_ui_rx) = async_channel::unbounded::<(String, MultiActionStep)>();
+        let (multi_ui_tx, multi_ui_rx) =
+            async_channel::unbounded::<(String, String, MultiActionStep)>();
 
         let dispatch_native: NativeCommandDispatcher = {
             let prof_nat = profile.clone();
@@ -1125,6 +1130,7 @@ impl MainWindow {
                         HostCommand::ExecuteMultiAction { steps } => {
                             let tx_bg = multi_tx.clone();
                             let dkey_bg = device_key.clone();
+                            let slot_bg = slot.clone();
                             std::thread::spawn(move || {
                                 for step in steps {
                                     match step {
@@ -1151,8 +1157,13 @@ impl MainWindow {
                                         }
                                         ui_step @ (MultiActionStep::SwitchPage { .. }
                                         | MultiActionStep::Brightness { .. }
-                                        | MultiActionStep::TriggerKey { .. }) => {
-                                            let _ = tx_bg.send_blocking((dkey_bg.clone(), ui_step));
+                                        | MultiActionStep::TriggerKey { .. }
+                                        | MultiActionStep::PluginAction { .. }) => {
+                                            let _ = tx_bg.send_blocking((
+                                                dkey_bg.clone(),
+                                                slot_bg.clone(),
+                                                ui_step,
+                                            ));
                                         }
                                     }
                                 }
@@ -1288,7 +1299,7 @@ impl MainWindow {
             });
         }
 
-        // Wire Multi-Action Main-Thread Step Receiver (SwitchPage, Brightness, TriggerKey)
+        // Wire Multi-Action Main-Thread Step Receiver (SwitchPage, Brightness, TriggerKey, PluginAction)
         {
             let disp_multi = dispatch_native.clone();
             let prof_multi = profile.clone();
@@ -1300,7 +1311,7 @@ impl MainWindow {
             let nh_multi = native_host.clone();
             let can_multi = canvas.clone();
             glib::spawn_future_local(async move {
-                while let Ok((dkey, step)) = multi_ui_rx.recv().await {
+                while let Ok((dkey, parent_slot, step)) = multi_ui_rx.recv().await {
                     let is_gui = dkey
                         == active_device_key_for(
                             &devs_multi,
@@ -1382,6 +1393,41 @@ impl MainWindow {
                                 }
                             }
                         }
+                        MultiActionStep::PluginAction {
+                            step_id,
+                            plugin_id,
+                            action_id,
+                            settings,
+                            ..
+                        } => {
+                            if step_id.is_empty() || plugin_id.is_empty() || action_id.is_empty() {
+                                continue;
+                            }
+                            let virtual_slot = MultiActionStep::virtual_bridge_slot(
+                                &dkey,
+                                &parent_slot,
+                                &step_id,
+                            );
+                            let pm = pm_multi.borrow();
+                            // If this virtual slot isn't live yet (e.g. first run before sync), register it first
+                            if pm.get_live_config_rows(&virtual_slot).is_none() {
+                                pm.bridge.create_action(
+                                    &virtual_slot,
+                                    &plugin_id,
+                                    &action_id,
+                                    settings,
+                                );
+                            }
+                            pm.bridge.send_key_event(&virtual_slot, true);
+                            drop(pm);
+                            let pm_up = pm_multi.clone();
+                            glib::timeout_add_local_once(
+                                std::time::Duration::from_millis(110),
+                                move || {
+                                    pm_up.borrow().bridge.send_key_event(&virtual_slot, false);
+                                },
+                            );
+                        }
                         _ => {}
                     }
                 }
@@ -1406,10 +1452,11 @@ impl MainWindow {
             });
         }
 
-        // Wire Multi-Action Step Sequence Editor saves
+        // Wire Multi-Action Step Sequence Editor saves (with virtual plugin slot sync + focus-safe updates)
         {
             let prof_ms = profile.clone();
             let nh_ms = native_host.clone();
+            let pm_ms = plugin_manager.clone();
             let can_ms = canvas.clone();
             let insp_ms = inspector.clone();
             let hw_ms = hardware_manager.clone();
@@ -1417,12 +1464,23 @@ impl MainWindow {
             let act_ms = active_device_idx.clone();
             let persist_ms = persist_profiles.clone();
             inspector.on_multi_steps_changed.borrow_mut().replace(std::boxed::Box::new(
-                move |slot, state_key, steps| {
+                move |slot, state_key, mut steps, rebuild_ui| {
+                    // Ensure every PluginAction step carries a stable unique step_id
+                    for st in &mut steps {
+                        if let MultiActionStep::PluginAction { step_id, .. } = st {
+                            if step_id.is_empty() {
+                                *step_id = MultiActionStep::generate_step_id();
+                            }
+                        }
+                    }
+
                     let target = parse_slot_target(&slot);
                     let dkey = active_device_key_for(&devs_ms, &act_ms, prof_ms.borrow().device_kind);
                     let steps_val = serde_json::to_value(&steps).unwrap_or(serde_json::json!([]));
                     let mut updates = HashMap::new();
                     updates.insert(state_key.clone(), steps_val.clone());
+
+                    let mut prev_steps: Vec<MultiActionStep> = Vec::new();
                     {
                         let mut prof = prof_ms.borrow_mut();
                         if let Some(page) = prof.current_page_mut() {
@@ -1431,17 +1489,74 @@ impl MainWindow {
                                 InspectorTarget::Dial(d) => page.dial_actions.get_mut(&d),
                                 InspectorTarget::Touchscreen => page.touchscreen_action.as_mut(),
                             } {
+                                prev_steps = act
+                                    .raw_settings
+                                    .get(&state_key)
+                                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                    .unwrap_or_default();
                                 act.raw_settings.insert(state_key, steps_val);
                             }
                         }
                     }
+
+                    // Sync added/removed virtual bridge slots for PluginAction steps
+                    {
+                        let pm = pm_ms.borrow();
+                        let new_ids: std::collections::HashSet<&str> = steps
+                            .iter()
+                            .filter_map(|s| match s {
+                                MultiActionStep::PluginAction { step_id, .. } => Some(step_id.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        let old_ids: std::collections::HashSet<&str> = prev_steps
+                            .iter()
+                            .filter_map(|s| match s {
+                                MultiActionStep::PluginAction { step_id, .. } => Some(step_id.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        for old_id in old_ids.difference(&new_ids) {
+                            let vslot = MultiActionStep::virtual_bridge_slot(&dkey, &slot, old_id);
+                            pm.bridge.destroy_action(&vslot);
+                            pm.clear_live_config_rows(&vslot);
+                        }
+                        for st in &steps {
+                            if let MultiActionStep::PluginAction {
+                                step_id,
+                                plugin_id,
+                                action_id,
+                                settings,
+                                ..
+                            } = st
+                            {
+                                if !old_ids.contains(step_id.as_str())
+                                    && !plugin_id.is_empty()
+                                    && !action_id.is_empty()
+                                {
+                                    let vslot = MultiActionStep::virtual_bridge_slot(
+                                        &dkey, &slot, step_id,
+                                    );
+                                    pm.bridge.create_action(
+                                        &vslot,
+                                        plugin_id,
+                                        action_id,
+                                        settings.clone(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
                     let _ = nh_ms.update_slot_settings(&dkey, &slot, updates);
                     persist_ms();
                     can_ms.redraw_native_slot(&slot);
                     insp_ms.redraw_native_preview(&slot);
                     let prof = prof_ms.borrow();
-                    if let Some(act) = get_target_ref(&prof, target) {
-                        insp_ms.render_multi_action_editor(&slot, act);
+                    if rebuild_ui {
+                        if let Some(act) = get_target_ref(&prof, target) {
+                            insp_ms.render_multi_action_editor(&slot, act);
+                        }
                     }
                     let devs = devs_ms.borrow();
                     if let Some(dev) = devs.get(*act_ms.borrow()) {
@@ -1451,6 +1566,48 @@ impl MainWindow {
                     }
                 },
             ));
+        }
+
+        // Wire Multi-Action Plugin Step Settings Configure Modal
+        {
+            let win_cfg = window.clone();
+            let pm_cfg = plugin_manager.clone();
+            let devs_cfg = connected_devices.clone();
+            let act_cfg = active_device_idx.clone();
+            let prof_cfg = profile.clone();
+            let active_step_cfg = active_step_settings.clone();
+            inspector
+                .on_configure_multi_step
+                .borrow_mut()
+                .replace(std::boxed::Box::new(move |req| {
+                    let dkey = active_device_key_for(
+                        &devs_cfg,
+                        &act_cfg,
+                        prof_cfg.borrow().device_kind,
+                    );
+                    let virtual_slot = MultiActionStep::virtual_bridge_slot(
+                        &dkey,
+                        &req.parent_slot,
+                        &req.step_id,
+                    );
+                    // Ensure the live plugin action instance exists on this virtual slot
+                    if pm_cfg.borrow().get_live_config_rows(&virtual_slot).is_none() {
+                        pm_cfg.borrow().bridge.create_action(
+                            &virtual_slot,
+                            &req.plugin_id,
+                            &req.action_id,
+                            req.settings.clone(),
+                        );
+                    }
+                    super::plugin_settings::open_action_step_settings_dialog(
+                        &win_cfg,
+                        &virtual_slot,
+                        &req.plugin_name,
+                        &req.action_name,
+                        pm_cfg.clone(),
+                        active_step_cfg.clone(),
+                    );
+                }));
         }
 
         let pm_row = plugin_manager.clone();
@@ -1593,6 +1750,11 @@ impl MainWindow {
                 });
                 {
                     let pm = pm_assign.borrow();
+                    if let Some(old_act) = get_target_ref(&prof_assign.borrow(), target) {
+                        if old_act.action_id == "ballista.multi_action" {
+                            destroy_multi_action_virtual_slots(&dkey, &slot, old_act, &pm);
+                        }
+                    }
                     pm.bridge.destroy_action(&scoped_slot);
                     pm.clear_live_config_rows(&scoped_slot);
                 }
@@ -1683,13 +1845,14 @@ impl MainWindow {
             })
         };
 
-        // Unified Sidebar Refresh Helper (keeps Inspector PluginManager in sync & preserves full bridge action wiring)
+        // Unified Sidebar Refresh Helper (keeps Inspector PluginManager & Store update badge in sync)
         let refresh_sidebar: Rc<dyn Fn()> = {
             let sb_ref = sidebar.clone();
             let pm_ref = plugin_manager.clone();
             let nh_ref = native_host.clone();
             let insp_ref = inspector.clone();
             let assign_ref = assign_action.clone();
+            let hdr_ref = header.clone();
             Rc::new(move || {
                 let pm = pm_ref.borrow();
                 *insp_ref.plugin_manager.borrow_mut() = Some(pm.clone());
@@ -1699,6 +1862,7 @@ impl MainWindow {
                     let target = *insp_click.current_target.borrow();
                     assign_click(target, sel, false);
                 });
+                hdr_ref.set_store_updates(&check_cached_plugin_updates(&pm));
             })
         };
 
@@ -1728,7 +1892,9 @@ impl MainWindow {
         let devs_bridge = connected_devices.clone();
         let act_bridge = active_device_idx.clone();
         let pm_bridge = plugin_manager.clone();
+        let nh_bridge = native_host.clone();
         let active_ps_bridge = active_plugin_settings.clone();
+        let active_step_bridge = active_step_settings.clone();
         let refresh_sidebar_bridge = refresh_sidebar.clone();
         let persist_bridge = persist_profiles.clone();
         let win_bridge = window.clone();
@@ -1775,6 +1941,9 @@ impl MainWindow {
                                 prof_bridge.borrow().device_kind,
                             );
                             let (opt_dkey, base_slot) = split_bridge_slot(raw_slot);
+                            if MultiActionStep::is_virtual_multi_slot(base_slot) {
+                                return;
+                            }
                             let dkey = opt_dkey
                                 .map(|s| s.to_string())
                                 .unwrap_or_else(|| active_gui_key.clone());
@@ -2044,7 +2213,10 @@ impl MainWindow {
                             height,
                             rgba,
                         } => {
-                            latest_live_frames.insert(slot, (rgba, width, height));
+                            let (_, base_slot) = split_bridge_slot(&slot);
+                            if !MultiActionStep::is_virtual_multi_slot(base_slot) {
+                                latest_live_frames.insert(slot, (rgba, width, height));
+                            }
                         }
                         crate::core::plugin_bridge::BridgeEvent::SetMedia { slot, media_path, size, state, .. } => {
                             let new_icon = if media_path.is_empty() {
@@ -2205,28 +2377,99 @@ impl MainWindow {
                             );
                         }
                         crate::core::plugin_bridge::BridgeEvent::SetSettings { slot, settings } => {
-                            apply_bridge_slot_update(
-                                &slot,
-                                &mut |action| {
-                                    let mut changed = false;
-                                    for (k, v) in &settings {
-                                        if action.raw_settings.get(k) != Some(v) {
-                                            changed = true;
-                                            let val_str = match v {
-                                                serde_json::Value::String(s) => s.clone(),
-                                                serde_json::Value::Number(n) => n.to_string(),
-                                                serde_json::Value::Bool(b) => b.to_string(),
-                                                serde_json::Value::Null => String::new(),
-                                                other => other.to_string(),
-                                            };
-                                            action.raw_settings.insert(k.clone(), v.clone());
-                                            action.parameters.insert(k.clone(), val_str);
+                            let active_gui_key = active_device_key_for(
+                                &devs_bridge,
+                                &act_bridge,
+                                prof_bridge.borrow().device_kind,
+                            );
+                            let (opt_dkey, base_slot) = split_bridge_slot(&slot);
+                            if MultiActionStep::is_virtual_multi_slot(base_slot) {
+                                let dkey = opt_dkey.unwrap_or(&active_gui_key).to_string();
+                                let canonical_slot = scoped_bridge_slot(&dkey, base_slot);
+                                let mut updated_native: Option<(String, String, serde_json::Value)> = None;
+                                if dkey == active_gui_key {
+                                    let mut prof = prof_bridge.borrow_mut();
+                                    if let Some(page) = prof.current_page_mut() {
+                                        for (&k, act) in page.keys.iter_mut() {
+                                            if act.action_id != "ballista.multi_action" {
+                                                continue;
+                                            }
+                                            let key_slot = format!("key_{k}");
+                                            for seq_key in ["steps", "steps_b"] {
+                                                let mut steps_vec: Vec<MultiActionStep> = act
+                                                    .raw_settings
+                                                    .get(seq_key)
+                                                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                                    .unwrap_or_default();
+                                                let mut step_changed = false;
+                                                for st in &mut steps_vec {
+                                                    if let MultiActionStep::PluginAction {
+                                                        step_id,
+                                                        settings: step_settings,
+                                                        ..
+                                                    } = st
+                                                    {
+                                                        if MultiActionStep::virtual_bridge_slot(
+                                                            &dkey, &key_slot, step_id,
+                                                        ) == canonical_slot
+                                                        {
+                                                            for (sk, sv) in &settings {
+                                                                if step_settings.get(sk) != Some(sv) {
+                                                                    step_settings
+                                                                        .insert(sk.clone(), sv.clone());
+                                                                    step_changed = true;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if step_changed {
+                                                    let val = serde_json::to_value(&steps_vec)
+                                                        .unwrap_or(serde_json::json!([]));
+                                                    act.raw_settings
+                                                        .insert(seq_key.to_string(), val.clone());
+                                                    updated_native =
+                                                        Some((key_slot.clone(), seq_key.to_string(), val));
+                                                    break;
+                                                }
+                                            }
+                                            if updated_native.is_some() {
+                                                break;
+                                            }
                                         }
                                     }
-                                    changed
-                                },
-                                false,
-                            );
+                                    drop(prof);
+                                    if let Some((key_slot, seq_key, val)) = updated_native {
+                                        let mut upd = HashMap::new();
+                                        upd.insert(seq_key, val);
+                                        let _ = nh_bridge.update_slot_settings(&dkey, &key_slot, upd);
+                                        need_persist_gui = true;
+                                    }
+                                }
+                            } else {
+                                apply_bridge_slot_update(
+                                    &slot,
+                                    &mut |action| {
+                                        let mut changed = false;
+                                        for (k, v) in &settings {
+                                            if action.raw_settings.get(k) != Some(v) {
+                                                changed = true;
+                                                let val_str = match v {
+                                                    serde_json::Value::String(s) => s.clone(),
+                                                    serde_json::Value::Number(n) => n.to_string(),
+                                                    serde_json::Value::Bool(b) => b.to_string(),
+                                                    serde_json::Value::Null => String::new(),
+                                                    other => other.to_string(),
+                                                };
+                                                action.raw_settings.insert(k.clone(), v.clone());
+                                                action.parameters.insert(k.clone(), val_str);
+                                            }
+                                        }
+                                        changed
+                                    },
+                                    false,
+                                );
+                            }
                         }
                         crate::core::plugin_bridge::BridgeEvent::ActionConfigRows { slot, rows } => {
                             latest_config_rows.insert(slot, rows);
@@ -2282,6 +2525,14 @@ impl MainWindow {
                     for (slot, rows) in latest_config_rows {
                         pm.set_live_config_rows(&slot, rows.clone());
                         let (opt_dkey, base_slot) = split_bridge_slot(&slot);
+                        if MultiActionStep::is_virtual_multi_slot(base_slot) {
+                            if let Some((ref active_vslot, ref cb)) = *active_step_bridge.borrow() {
+                                if active_vslot == &slot {
+                                    cb(&rows);
+                                }
+                            }
+                            continue;
+                        }
                         let dkey = opt_dkey.unwrap_or(&active_gui_key);
                         let matches_gui_dev = dkey == active_gui_key;
                         let target = parse_slot_target(base_slot);
@@ -3634,6 +3885,7 @@ impl MainWindow {
         let pm_store = plugin_manager.clone();
         let refresh_sidebar_store = refresh_sidebar.clone();
         let open_ps_store = open_plugin_settings.clone();
+        let hdr_store = header.clone();
 
         header.store_button.connect_clicked(move |_| {
             let on_installed = refresh_sidebar_store.clone();
@@ -3643,6 +3895,14 @@ impl MainWindow {
                 on_installed,
                 open_ps_store.clone(),
             );
+            // Opening the store refreshes market_catalog.json — immediately sync the header badge
+            hdr_store.set_store_updates(&check_cached_plugin_updates(&pm_store.borrow()));
+            let hdr_close = hdr_store.clone();
+            let pm_close = pm_store.clone();
+            store_win.connect_close_request(move |_| {
+                hdr_close.set_store_updates(&check_cached_plugin_updates(&pm_close.borrow()));
+                glib::Propagation::Proceed
+            });
             store_win.present();
         });
 
@@ -4496,6 +4756,11 @@ impl MainWindow {
             });
             {
                 let pm = pm_del_key.borrow();
+                if let Some(old_act) = get_target_ref(&prof_del_key.borrow(), target) {
+                    if old_act.action_id == "ballista.multi_action" {
+                        destroy_multi_action_virtual_slots(&dkey, &slot, old_act, &pm);
+                    }
+                }
                 pm.bridge.destroy_action(&scoped_slot);
                 pm.clear_live_config_rows(&scoped_slot);
             }
@@ -4666,6 +4931,14 @@ impl MainWindow {
                 nh_mv.destroy_slot(&dkey, &to_slot);
                 {
                     let pm = pm_mv.borrow();
+                    if moved_to_action.action_id == "ballista.multi_action" {
+                        destroy_multi_action_virtual_slots(&dkey, &from_slot, &moved_to_action, &pm);
+                    }
+                    if let Some(ref swapped) = swapped_from_action {
+                        if swapped.action_id == "ballista.multi_action" {
+                            destroy_multi_action_virtual_slots(&dkey, &to_slot, swapped, &pm);
+                        }
+                    }
                     pm.bridge.destroy_action(&from_scoped);
                     pm.clear_live_config_rows(&from_scoped);
                     pm.bridge.destroy_action(&to_scoped);
@@ -4685,7 +4958,9 @@ impl MainWindow {
                 }
 
                 let rebind_external = |slot: &str, act: &KeyAction| {
-                    if !act.plugin_id.is_empty()
+                    if act.action_id == "ballista.multi_action" {
+                        sync_multi_action_virtual_slots(&dkey, slot, act, &pm_mv.borrow());
+                    } else if !act.plugin_id.is_empty()
                         && act.plugin_id != "system"
                         && !nh_mv.is_native_plugin(&act.plugin_id)
                     {
@@ -4743,7 +5018,7 @@ impl MainWindow {
         self.window.set_visible(true);
         self.window.present();
 
-        // Automatic startup update check: runs once on the first visible reveal of MainWindow
+        // Automatic startup update checks: run once on the first visible reveal of MainWindow
         // (works identically for cold launches and when opening from background `ballista.service`).
         if !self.startup_update_checked.replace(true) {
             let force_test_check = std::env::var("BALLISTA_FAKE_VERSION")
@@ -4758,6 +5033,24 @@ impl MainWindow {
                     crate::ui::updater::check_for_update_on_startup(&win_upd);
                 });
             }
+
+            // Silent background Ballista Market check for plugin update badge + 4-hour periodic refresh
+            let pm_market = self.plugin_manager.clone();
+            let hdr_market = self.header.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(1200), move || {
+                let hdr_cb = hdr_market.clone();
+                refresh_plugin_updates_async(pm_market.clone(), move |updates| {
+                    hdr_cb.set_store_updates(&updates);
+                });
+
+                glib::timeout_add_seconds_local(4 * 3600, move || {
+                    let hdr_tick = hdr_market.clone();
+                    refresh_plugin_updates_async(pm_market.clone(), move |updates| {
+                        hdr_tick.set_store_updates(&updates);
+                    });
+                    glib::ControlFlow::Continue
+                });
+            });
         }
     }
 
@@ -5089,6 +5382,60 @@ fn split_bridge_slot(raw: &str) -> (Option<&str>, &str) {
     }
 }
 
+fn sync_multi_action_virtual_slots(
+    device_key: &str,
+    parent_slot: &str,
+    act: &KeyAction,
+    pm: &PluginManager,
+) {
+    let merged = act.merged_settings_json();
+    for seq_key in ["steps", "steps_b"] {
+        let steps: Vec<MultiActionStep> = merged
+            .get(seq_key)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        for st in steps {
+            if let MultiActionStep::PluginAction {
+                step_id,
+                plugin_id,
+                action_id,
+                settings,
+                ..
+            } = st
+            {
+                if !step_id.is_empty() && !plugin_id.is_empty() && !action_id.is_empty() {
+                    let vslot = MultiActionStep::virtual_bridge_slot(device_key, parent_slot, &step_id);
+                    pm.bridge.create_action(&vslot, &plugin_id, &action_id, settings);
+                }
+            }
+        }
+    }
+}
+
+fn destroy_multi_action_virtual_slots(
+    device_key: &str,
+    parent_slot: &str,
+    act: &KeyAction,
+    pm: &PluginManager,
+) {
+    let merged = act.merged_settings_json();
+    for seq_key in ["steps", "steps_b"] {
+        let steps: Vec<MultiActionStep> = merged
+            .get(seq_key)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        for st in steps {
+            if let MultiActionStep::PluginAction { step_id, .. } = st {
+                if !step_id.is_empty() {
+                    let vslot = MultiActionStep::virtual_bridge_slot(device_key, parent_slot, &step_id);
+                    pm.bridge.destroy_action(&vslot);
+                    pm.clear_live_config_rows(&vslot);
+                }
+            }
+        }
+    }
+}
+
 fn sync_device_runtime(
     device_key: &str,
     profile: &Profile,
@@ -5114,7 +5461,9 @@ fn sync_device_runtime(
     if let Some(page) = profile.current_page() {
         let _ = native_host.sync_page(device_key, page);
         for (k, act) in &page.keys {
-            if !act.plugin_id.is_empty()
+            if act.action_id == "ballista.multi_action" {
+                sync_multi_action_virtual_slots(device_key, &format!("key_{k}"), act, pm);
+            } else if !act.plugin_id.is_empty()
                 && act.plugin_id != "system"
                 && !native_host.is_native_plugin(&act.plugin_id)
             {

@@ -1151,10 +1151,13 @@ class BridgeRunner:
         if action_class is None:
             return {"status": "error", "message": f"Could not find action class for {action_id}"}
 
-        # Determine InputIdentifier (supports device-scoped slots like "<device_key>::key_0")
+        # Determine InputIdentifier (supports device-scoped slots like "<device_key>::key_0"
+        # and virtual Multi-Action key sub-slots like "<device_key>::ma_key_0_<step_id>")
         base_slot = slot.rsplit("::", 1)[-1]
         if base_slot.startswith("key_"):
             input_ident = Input.Key(base_slot.replace("key_", ""))
+        elif base_slot.startswith("ma_"):
+            input_ident = Input.Key("0")
         elif base_slot.startswith("dial_"):
             input_ident = Input.Dial(base_slot.replace("dial_", ""))
         else:

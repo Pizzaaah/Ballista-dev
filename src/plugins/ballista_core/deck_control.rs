@@ -16,7 +16,11 @@ const DECK_MODES: &[&str] = &[
     "Sleep / Wake Deck",
 ];
 const DIAL_DECK_MODES: &[&str] = &["Brightness Slider", "Page Switcher", "Profile Switcher"];
-const BRIGHTNESS_OPS: &[&str] = &["Set Brightness", "Increase (+10%)", "Decrease (-10%)"];
+const BRIGHTNESS_OPS: &[&str] = &["Set Brightness", "Increase", "Decrease"];
+const KEY_BRIGHTNESS_STEPS: &[u8] = &[2, 5, 10, 15, 25];
+const DIAL_BRIGHTNESS_STEPS: &[u8] = &[1, 2, 5, 10];
+const DEFAULT_KEY_BRIGHTNESS_STEP: u8 = 10;
+const DEFAULT_DIAL_BRIGHTNESS_STEP: u8 = 5;
 
 pub struct DeckControlAction {
     surface: SlotSurface,
@@ -26,6 +30,8 @@ pub struct DeckControlAction {
     target_profile: String,
     brightness_op: usize,
     brightness_pct: u8,
+    brightness_step: u8,
+    dial_brightness_step: u8,
     accent_color: String,
     // Live mirrored deck state for rich 200x100 dial card rendering
     live_brightness: u8,
@@ -46,6 +52,8 @@ impl DeckControlAction {
             target_profile: String::new(),
             brightness_op: 0,
             brightness_pct: 80,
+            brightness_step: DEFAULT_KEY_BRIGHTNESS_STEP,
+            dial_brightness_step: DEFAULT_DIAL_BRIGHTNESS_STEP,
             accent_color: "#9146ff".to_string(),
             live_brightness: 80,
             live_page_idx: 0,
@@ -68,6 +76,14 @@ impl DeckControlAction {
             .get_usize("brightness_op", 0)
             .min(BRIGHTNESS_OPS.len() - 1);
         self.brightness_pct = ctx.get_f64("brightness_pct", 80.0).round().clamp(0.0, 100.0) as u8;
+        self.brightness_step = ctx
+            .get_f64("brightness_step", DEFAULT_KEY_BRIGHTNESS_STEP as f64)
+            .round()
+            .clamp(1.0, 50.0) as u8;
+        self.dial_brightness_step = ctx
+            .get_f64("dial_brightness_step", DEFAULT_DIAL_BRIGHTNESS_STEP as f64)
+            .round()
+            .clamp(1.0, 50.0) as u8;
         self.accent_color = ctx.get_str("accent_color", "#9146ff");
 
         self.live_brightness = ctx.current_brightness;
@@ -302,8 +318,12 @@ impl BallistaAction for DeckControlAction {
                 }
             }
             4 => match self.brightness_op {
-                1 => ctx.push(HostCommand::SetBrightness(BrightnessOp::Delta(10))),
-                2 => ctx.push(HostCommand::SetBrightness(BrightnessOp::Delta(-10))),
+                1 => ctx.push(HostCommand::SetBrightness(BrightnessOp::Delta(
+                    self.brightness_step as i16,
+                ))),
+                2 => ctx.push(HostCommand::SetBrightness(BrightnessOp::Delta(
+                    -(self.brightness_step as i16),
+                ))),
                 _ => ctx.push(HostCommand::SetBrightness(BrightnessOp::Set(
                     self.brightness_pct,
                 ))),
@@ -318,8 +338,8 @@ impl BallistaAction for DeckControlAction {
         }
         match self.dial_mode_idx {
             0 => {
-                // Smooth brightness slider (±5% per detent)
-                let step = (delta * 5) as i16;
+                // Smooth brightness slider (configurable increment per detent)
+                let step = (delta * self.dial_brightness_step as i32) as i16;
                 self.live_brightness = (self.live_brightness as i16 + step).clamp(0, 100) as u8;
                 ctx.push(HostCommand::SetBrightness(BrightnessOp::Delta(step)));
                 ctx.mark_dirty();
@@ -409,22 +429,38 @@ impl BallistaAction for DeckControlAction {
             let d_mode = ctx
                 .get_usize("dial_mode", 0)
                 .min(DIAL_DECK_MODES.len() - 1);
+            let dial_step = ctx
+                .get_f64("dial_brightness_step", DEFAULT_DIAL_BRIGHTNESS_STEP as f64)
+                .round()
+                .clamp(1.0, 50.0) as u8;
+            let dial_step_idx = DIAL_BRIGHTNESS_STEPS
+                .iter()
+                .position(|&s| s == dial_step)
+                .unwrap_or(2);
 
             let mut r0 = make_row(0, "ComboRow", "Dial Function");
             r0.options = DIAL_DECK_MODES.iter().map(|s| s.to_string()).collect();
             r0.selected = d_mode;
 
-            let mut r1 = make_row(1, "ColorRow", "Accent Color");
-            r1.color = ctx.get_str("accent_color", "#9146ff");
+            let mut r1 = make_row(1, "ComboRow", "Brightness Step");
+            r1.options = DIAL_BRIGHTNESS_STEPS
+                .iter()
+                .map(|s| format!("{s}%"))
+                .collect();
+            r1.selected = dial_step_idx;
+            r1.visible = d_mode == 0;
 
-            let mut r2 = make_row(2, "ActionRow", "Dial Controls");
-            r2.subtitle = match d_mode {
-                0 => "Rotate: Dim / Brighten (±5%) · Press: Sleep / Wake".into(),
+            let mut r2 = make_row(2, "ColorRow", "Accent Color");
+            r2.color = ctx.get_str("accent_color", "#9146ff");
+
+            let mut r3 = make_row(3, "ActionRow", "Dial Controls");
+            r3.subtitle = match d_mode {
+                0 => format!("Rotate: Dim / Brighten (±{dial_step}%) · Press: Sleep / Wake"),
                 1 => "Rotate: Next / Previous Page · Press: Jump to Page 1".into(),
                 _ => "Rotate: Cycle Profiles · Press: Default Profile".into(),
             };
 
-            return vec![r0, r1, r2];
+            return vec![r0, r1, r2, r3];
         }
 
         // Square Key Settings
@@ -432,6 +468,14 @@ impl BallistaAction for DeckControlAction {
         let b_op = ctx
             .get_usize("brightness_op", 0)
             .min(BRIGHTNESS_OPS.len() - 1);
+        let key_step = ctx
+            .get_f64("brightness_step", DEFAULT_KEY_BRIGHTNESS_STEP as f64)
+            .round()
+            .clamp(1.0, 50.0) as u8;
+        let key_step_idx = KEY_BRIGHTNESS_STEPS
+            .iter()
+            .position(|&s| s == key_step)
+            .unwrap_or(2);
 
         let mut r0 = make_row(0, "ComboRow", "Deck Action");
         r0.options = DECK_MODES.iter().map(|s| s.to_string()).collect();
@@ -470,7 +514,15 @@ impl BallistaAction for DeckControlAction {
         r4.value = ctx.get_f64("brightness_pct", 80.0);
         r4.visible = mode == 4 && b_op == 0;
 
-        vec![r0, r1, r2, r3, r4]
+        let mut r5 = make_row(5, "ComboRow", "Brightness Step");
+        r5.options = KEY_BRIGHTNESS_STEPS
+            .iter()
+            .map(|s| format!("{s}%"))
+            .collect();
+        r5.selected = key_step_idx;
+        r5.visible = mode == 4 && (b_op == 1 || b_op == 2);
+
+        vec![r0, r1, r2, r3, r4, r5]
     }
 
     fn on_config_changed(&mut self, ctx: &mut ActionContext, row_idx: usize, change: ConfigChange) {
@@ -483,6 +535,14 @@ impl BallistaAction for DeckControlAction {
                     }
                 }
                 1 => {
+                    if let Some(s) = change.selected {
+                        if let Some(&step_val) = DIAL_BRIGHTNESS_STEPS.get(s) {
+                            ctx.set_setting("dial_brightness_step", json!(step_val));
+                            ctx.push(HostCommand::RefreshConfigRows);
+                        }
+                    }
+                }
+                2 => {
                     if let Some(c) = change.color {
                         ctx.set_setting("accent_color", json!(c));
                     }
@@ -518,6 +578,13 @@ impl BallistaAction for DeckControlAction {
                 4 => {
                     if let Some(v) = change.value {
                         ctx.set_setting("brightness_pct", json!(v.round() as u8));
+                    }
+                }
+                5 => {
+                    if let Some(s) = change.selected {
+                        if let Some(&step_val) = KEY_BRIGHTNESS_STEPS.get(s) {
+                            ctx.set_setting("brightness_step", json!(step_val));
+                        }
                     }
                 }
                 _ => {}
@@ -563,8 +630,8 @@ impl BallistaAction for DeckControlAction {
                 },
             ),
             4 => match self.brightness_op {
-                1 => ("☀+", "Bright +".into()),
-                2 => ("☀-", "Bright -".into()),
+                1 => ("☀+", format!("Bright +{}%", self.brightness_step)),
+                2 => ("☀-", format!("Bright -{}%", self.brightness_step)),
                 _ => ("☀", format!("{}%", self.brightness_pct)),
             },
             _ => ("☾", "Sleep".into()),

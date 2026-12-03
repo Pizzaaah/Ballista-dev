@@ -16,6 +16,62 @@ pub enum InspectorTarget {
     Touchscreen,
 }
 
+#[derive(Debug, Clone)]
+pub struct MultiStepConfigureReq {
+    pub parent_slot: String,
+    pub state_key: String,
+    pub step_id: String,
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub action_id: String,
+    pub action_name: String,
+    pub settings: std::collections::HashMap<String, serde_json::Value>,
+}
+
+const MULTI_REORDER_PREFIX: &str = "__multi_reorder__:";
+
+/// Maps a sidebar action dragged by the user into an executable `MultiActionStep`.
+/// Returns `None` for recursive (`ballista.multi_action`), folder, or non-triggerable/dial-only actions.
+pub fn selected_action_to_multi_step(
+    sel: &crate::ui::sidebar::SelectedAction,
+) -> Option<crate::native_sdk::MultiActionStep> {
+    use crate::native_sdk::{MultiActionStep, BALLISTA_CORE_PLUGIN_ID};
+
+    if sel.plugin_id == BALLISTA_CORE_PLUGIN_ID || sel.plugin_id == "system" {
+        match sel.action_id.as_str() {
+            "ballista.run_command" => Some(MultiActionStep::RunCommand {
+                command: String::new(),
+            }),
+            "ballista.hotkey" => Some(MultiActionStep::Hotkey {
+                keys: "Ctrl+Shift+M".into(),
+            }),
+            "ballista.launcher" | "app_launcher.launch" => Some(MultiActionStep::LaunchApp {
+                desktop_id: String::new(),
+                app_name: String::new(),
+            }),
+            "ballista.media" => Some(MultiActionStep::Media {
+                action: "play_pause".into(),
+            }),
+            "ballista.deck_control" => Some(MultiActionStep::SwitchPage {
+                target: "next".into(),
+            }),
+            _ => None,
+        }
+    } else if sel.caps.keys && !sel.plugin_id.is_empty() && !sel.action_id.is_empty() {
+        Some(MultiActionStep::PluginAction {
+            step_id: MultiActionStep::generate_step_id(),
+            plugin_id: sel.plugin_id.clone(),
+            plugin_name: sel.plugin_name.clone(),
+            action_id: sel.action_id.clone(),
+            action_name: sel.action_name.clone(),
+            icon_name: sel.icon_name.clone(),
+            settings: std::collections::HashMap::new(),
+        })
+    } else {
+        None
+    }
+}
+
 pub struct PropertyInspector {
     pub container: Box,
     pub title_label: Label,
@@ -57,7 +113,15 @@ pub struct PropertyInspector {
     pub dynamic_settings_box: Box,
     pub multi_action_box: Box,
     pub multi_active_seq: Rc<Cell<usize>>,
-    pub on_multi_steps_changed: Rc<RefCell<Option<std::boxed::Box<dyn Fn(String, String, Vec<crate::native_sdk::MultiActionStep>)>>>>,
+    pub on_multi_steps_changed: Rc<
+        RefCell<
+            Option<
+                std::boxed::Box<dyn Fn(String, String, Vec<crate::native_sdk::MultiActionStep>, bool)>,
+            >,
+        >,
+    >,
+    pub on_configure_multi_step:
+        Rc<RefCell<Option<std::boxed::Box<dyn Fn(MultiStepConfigureReq)>>>>,
     pub swipe_row: Box,
     pub swipe_dropdown: DropDown,
     pub app_dropdown: DropDown,
@@ -588,9 +652,14 @@ impl PropertyInspector {
         let on_multi_steps_changed: Rc<
             RefCell<
                 Option<
-                    std::boxed::Box<dyn Fn(String, String, Vec<crate::native_sdk::MultiActionStep>)>,
+                    std::boxed::Box<
+                        dyn Fn(String, String, Vec<crate::native_sdk::MultiActionStep>, bool),
+                    >,
                 >,
             >,
+        > = Rc::new(RefCell::new(None));
+        let on_configure_multi_step: Rc<
+            RefCell<Option<std::boxed::Box<dyn Fn(MultiStepConfigureReq)>>>,
         > = Rc::new(RefCell::new(None));
 
         let on_parameter_changed: Rc<RefCell<Option<std::boxed::Box<dyn Fn(String, String)>>>> = Rc::new(RefCell::new(None));
@@ -706,6 +775,7 @@ impl PropertyInspector {
             multi_action_box,
             multi_active_seq,
             on_multi_steps_changed,
+            on_configure_multi_step,
             swipe_row,
             swipe_dropdown,
             app_dropdown,
@@ -2100,7 +2170,7 @@ impl PropertyInspector {
             btn_s1.connect_clicked(move |_| {
                 seq_cell_1.set(0);
                 if let Some(ref cb) = *cb_1.borrow() {
-                    cb(slot_1.clone(), "steps".to_string(), sa_1.clone());
+                    cb(slot_1.clone(), "steps".to_string(), sa_1.clone(), true);
                 }
             });
             let seq_cell_2 = self.multi_active_seq.clone();
@@ -2110,7 +2180,7 @@ impl PropertyInspector {
             btn_s2.connect_clicked(move |_| {
                 seq_cell_2.set(1);
                 if let Some(ref cb) = *cb_2.borrow() {
-                    cb(slot_2.clone(), "steps_b".to_string(), sb_2.clone());
+                    cb(slot_2.clone(), "steps_b".to_string(), sb_2.clone(), true);
                 }
             });
 
@@ -2124,6 +2194,7 @@ impl PropertyInspector {
             .get(&state_key)
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
+        let live_steps = Rc::new(RefCell::new(steps.clone()));
 
         // Add Step Bar
         let add_row = Box::new(Orientation::Horizontal, 8);
@@ -2150,7 +2221,7 @@ impl PropertyInspector {
         add_btn.add_css_class("suggested-action");
         {
             let dd_ref = kind_dd.clone();
-            let steps_add = steps.clone();
+            let live_ref = live_steps.clone();
             let cb_ref = self.on_multi_steps_changed.clone();
             let slot_s = slot.to_string();
             let key_s = state_key.clone();
@@ -2167,10 +2238,13 @@ impl PropertyInspector {
                     8 => MultiActionStep::Brightness { percent: 80 },
                     _ => MultiActionStep::TriggerKey { key_index: 0 },
                 };
-                let mut next = steps_add.clone();
-                next.push(new_step);
+                let next = {
+                    let mut st = live_ref.borrow_mut();
+                    st.push(new_step);
+                    st.clone()
+                };
                 if let Some(ref cb) = *cb_ref.borrow() {
-                    cb(slot_s.clone(), key_s.clone(), next);
+                    cb(slot_s.clone(), key_s.clone(), next, true);
                 }
             });
         }
@@ -2180,23 +2254,138 @@ impl PropertyInspector {
         add_row.append(&add_btn);
         self.multi_action_box.append(&add_row);
 
-        if steps.is_empty() {
-            let hint = Label::new(Some("No steps yet — pick an action above and click + Add."));
-            hint.add_css_class("dim-label");
-            hint.set_xalign(0.0);
-            hint.set_margin_start(110);
-            self.multi_action_box.append(&hint);
-            return;
-        }
+        // Inline rejection notice label (hidden unless user drops an unsupported/recursive action)
+        let drop_status_lbl = Label::new(None);
+        drop_status_lbl.add_css_class("dim-label");
+        drop_status_lbl.set_xalign(0.0);
+        drop_status_lbl.set_visible(false);
 
-        // Render ordered step cards
+        let show_drop_notice = {
+            let lbl_ref = drop_status_lbl.clone();
+            Rc::new(move |msg: &str| {
+                lbl_ref.set_text(msg);
+                lbl_ref.set_visible(true);
+                let lbl_hide = lbl_ref.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(2800), move || {
+                    lbl_hide.set_visible(false);
+                });
+            })
+        };
+
+        // Shared drop payload processor: supports BOTH sidebar action drops & card drag-to-reorder!
+        let handle_drop_payload = {
+            let live_ref = live_steps.clone();
+            let cb_ref = self.on_multi_steps_changed.clone();
+            let slot_s = slot.to_string();
+            let key_s = state_key.clone();
+            let notice_fn = show_drop_notice.clone();
+            Rc::new(move |payload: &str, insert_at: Option<usize>| -> bool {
+                if let Some(rest) = payload.strip_prefix(MULTI_REORDER_PREFIX) {
+                    if let Ok(from_idx) = rest.trim().parse::<usize>() {
+                        let next = {
+                            let mut st = live_ref.borrow_mut();
+                            if from_idx >= st.len() {
+                                return false;
+                            }
+                            let target_idx = insert_at
+                                .unwrap_or_else(|| st.len().saturating_sub(1))
+                                .min(st.len().saturating_sub(1));
+                            if from_idx == target_idx {
+                                return true;
+                            }
+                            let item = st.remove(from_idx);
+                            let clamped = target_idx.min(st.len());
+                            st.insert(clamped, item);
+                            st.clone()
+                        };
+                        if let Some(ref cb) = *cb_ref.borrow() {
+                            cb(slot_s.clone(), key_s.clone(), next, true);
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+
+                if let Ok(sel) = serde_json::from_str::<crate::ui::sidebar::SelectedAction>(payload) {
+                    if let Some(new_step) = selected_action_to_multi_step(&sel) {
+                        let next = {
+                            let mut st = live_ref.borrow_mut();
+                            match insert_at {
+                                Some(pos) if pos <= st.len() => st.insert(pos, new_step),
+                                _ => st.push(new_step),
+                            }
+                            st.clone()
+                        };
+                        if let Some(ref cb) = *cb_ref.borrow() {
+                            cb(slot_s.clone(), key_s.clone(), next, true);
+                        }
+                        return true;
+                    } else {
+                        notice_fn(&format!(
+                            "\"{}\" cannot be added inside a Multi-Action.",
+                            sel.action_name
+                        ));
+                        return false;
+                    }
+                }
+                false
+            })
+        };
+
+        // Render ordered step cards (each supports drag-to-reorder + drop-to-insert)
         for (idx, step) in steps.iter().enumerate() {
-            let card = Box::new(Orientation::Horizontal, 8);
+            let card = Box::new(Orientation::Horizontal, 6);
             card.add_css_class("multi-step-card");
+
+            // Drag handle for drag-to-reorder
+            let drag_handle = gtk::Image::from_icon_name("list-drag-handle-symbolic");
+            drag_handle.add_css_class("multi-step-drag-handle");
+            drag_handle.set_pixel_size(14);
+            drag_handle.set_valign(gtk::Align::Center);
+            drag_handle.set_tooltip_text(Some("Drag to reorder step"));
+            drag_handle.set_cursor_from_name(Some("grab"));
+
+            let drag_src = gtk::DragSource::new();
+            drag_src.set_actions(gtk::gdk::DragAction::MOVE);
+            drag_src.connect_prepare(move |_src, _x, _y| {
+                let payload = format!("{MULTI_REORDER_PREFIX}{idx}");
+                Some(gtk::gdk::ContentProvider::for_value(&payload.to_value()))
+            });
+            card.add_controller(drag_src);
+
+            // DropTarget on each step card: reorder step OR insert sidebar action right at `idx`
+            let card_drop = gtk::DropTarget::new(
+                String::static_type(),
+                gtk::gdk::DragAction::COPY | gtk::gdk::DragAction::MOVE,
+            );
+            {
+                let c_enter = card.clone();
+                card_drop.connect_enter(move |_t, _x, _y| {
+                    c_enter.add_css_class("drop-hover");
+                    gtk::gdk::DragAction::COPY
+                });
+                let c_leave = card.clone();
+                card_drop.connect_leave(move |_t| {
+                    c_leave.remove_css_class("drop-hover");
+                });
+                let c_drop = card.clone();
+                let handler = handle_drop_payload.clone();
+                card_drop.connect_drop(move |_t, val, _x, _y| {
+                    c_drop.remove_css_class("drop-hover");
+                    if let Ok(payload) = val.get::<String>() {
+                        handler(&payload, Some(idx))
+                    } else {
+                        false
+                    }
+                });
+            }
+            card.add_controller(card_drop);
 
             let badge = Label::new(Some(&format!("{}", idx + 1)));
             badge.add_css_class("multi-step-badge");
             badge.set_valign(gtk::Align::Center);
+
+            card.append(&drag_handle);
             card.append(&badge);
 
             // Inline editor tailored to the step kind
@@ -2207,17 +2396,20 @@ impl PropertyInspector {
                     let spin = SpinButton::with_range(50.0, 60000.0, 50.0);
                     spin.set_value(*ms as f64);
                     spin.set_size_request(110, -1);
-                    let steps_c = steps.clone();
+                    let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
                     let s_str = slot.to_string();
                     let k_str = state_key.clone();
                     spin.connect_value_changed(move |sp| {
-                        let mut next = steps_c.clone();
-                        if let Some(MultiActionStep::Delay { ms }) = next.get_mut(idx) {
-                            *ms = sp.value().round().max(10.0) as u64;
-                        }
+                        let next = {
+                            let mut st = live_c.borrow_mut();
+                            if let Some(MultiActionStep::Delay { ms }) = st.get_mut(idx) {
+                                *ms = sp.value().round().max(10.0) as u64;
+                            }
+                            st.clone()
+                        };
                         if let Some(ref f) = *cb.borrow() {
-                            f(s_str.clone(), k_str.clone(), next);
+                            f(s_str.clone(), k_str.clone(), next, false);
                         }
                     });
                     card.append(&lbl);
@@ -2228,17 +2420,20 @@ impl PropertyInspector {
                     entry.set_placeholder_text(Some("Shell command..."));
                     entry.set_text(command);
                     entry.set_size_request(210, -1);
-                    let steps_c = steps.clone();
+                    let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
                     let s_str = slot.to_string();
                     let k_str = state_key.clone();
                     entry.connect_changed(move |e| {
-                        let mut next = steps_c.clone();
-                        if let Some(MultiActionStep::RunCommand { command }) = next.get_mut(idx) {
-                            *command = e.text().to_string();
-                        }
+                        let next = {
+                            let mut st = live_c.borrow_mut();
+                            if let Some(MultiActionStep::RunCommand { command }) = st.get_mut(idx) {
+                                *command = e.text().to_string();
+                            }
+                            st.clone()
+                        };
                         if let Some(ref f) = *cb.borrow() {
-                            f(s_str.clone(), k_str.clone(), next);
+                            f(s_str.clone(), k_str.clone(), next, false);
                         }
                     });
                     card.append(&entry);
@@ -2248,17 +2443,20 @@ impl PropertyInspector {
                     entry.set_placeholder_text(Some("Ctrl+Shift+M"));
                     entry.set_text(keys);
                     entry.set_size_request(210, -1);
-                    let steps_c = steps.clone();
+                    let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
                     let s_str = slot.to_string();
                     let k_str = state_key.clone();
                     entry.connect_changed(move |e| {
-                        let mut next = steps_c.clone();
-                        if let Some(MultiActionStep::Hotkey { keys }) = next.get_mut(idx) {
-                            *keys = e.text().to_string();
-                        }
+                        let next = {
+                            let mut st = live_c.borrow_mut();
+                            if let Some(MultiActionStep::Hotkey { keys }) = st.get_mut(idx) {
+                                *keys = e.text().to_string();
+                            }
+                            st.clone()
+                        };
                         if let Some(ref f) = *cb.borrow() {
-                            f(s_str.clone(), k_str.clone(), next);
+                            f(s_str.clone(), k_str.clone(), next, false);
                         }
                     });
                     card.append(&entry);
@@ -2268,17 +2466,20 @@ impl PropertyInspector {
                     entry.set_placeholder_text(Some("Text snippet to type..."));
                     entry.set_text(text);
                     entry.set_size_request(210, -1);
-                    let steps_c = steps.clone();
+                    let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
                     let s_str = slot.to_string();
                     let k_str = state_key.clone();
                     entry.connect_changed(move |e| {
-                        let mut next = steps_c.clone();
-                        if let Some(MultiActionStep::TypeText { text, .. }) = next.get_mut(idx) {
-                            *text = e.text().to_string();
-                        }
+                        let next = {
+                            let mut st = live_c.borrow_mut();
+                            if let Some(MultiActionStep::TypeText { text, .. }) = st.get_mut(idx) {
+                                *text = e.text().to_string();
+                            }
+                            st.clone()
+                        };
                         if let Some(ref f) = *cb.borrow() {
-                            f(s_str.clone(), k_str.clone(), next);
+                            f(s_str.clone(), k_str.clone(), next, false);
                         }
                     });
                     card.append(&entry);
@@ -2294,25 +2495,30 @@ impl PropertyInspector {
                     let pick_btn = Button::with_label(&btn_label);
                     pick_btn.set_size_request(210, -1);
                     let apps_ref = self.installed_apps.clone();
-                    let steps_c = steps.clone();
+                    let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
                     let s_str = slot.to_string();
                     let k_str = state_key.clone();
                     let anchor = self.container.clone();
                     pick_btn.connect_clicked(move |_| {
                         let apps = apps_ref.borrow().clone();
-                        let steps_inner = steps_c.clone();
+                        let live_inner = live_c.clone();
                         let cb_inner = cb.clone();
                         let s_inner = s_str.clone();
                         let k_inner = k_str.clone();
                         show_app_picker_dialog(&anchor, &apps, move |picked| {
-                            let mut next = steps_inner.clone();
-                            if let Some(MultiActionStep::LaunchApp { desktop_id, app_name }) = next.get_mut(idx) {
-                                *desktop_id = picked.desktop_id.clone();
-                                *app_name = picked.name.clone();
-                            }
+                            let next = {
+                                let mut st = live_inner.borrow_mut();
+                                if let Some(MultiActionStep::LaunchApp { desktop_id, app_name }) =
+                                    st.get_mut(idx)
+                                {
+                                    *desktop_id = picked.desktop_id.clone();
+                                    *app_name = picked.name.clone();
+                                }
+                                st.clone()
+                            };
                             if let Some(ref f) = *cb_inner.borrow() {
-                                f(s_inner.clone(), k_inner.clone(), next);
+                                f(s_inner.clone(), k_inner.clone(), next, true);
                             }
                         });
                     });
@@ -2323,17 +2529,20 @@ impl PropertyInspector {
                     entry.set_placeholder_text(Some("https://..."));
                     entry.set_text(url);
                     entry.set_size_request(210, -1);
-                    let steps_c = steps.clone();
+                    let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
                     let s_str = slot.to_string();
                     let k_str = state_key.clone();
                     entry.connect_changed(move |e| {
-                        let mut next = steps_c.clone();
-                        if let Some(MultiActionStep::OpenUrl { url }) = next.get_mut(idx) {
-                            *url = e.text().to_string();
-                        }
+                        let next = {
+                            let mut st = live_c.borrow_mut();
+                            if let Some(MultiActionStep::OpenUrl { url }) = st.get_mut(idx) {
+                                *url = e.text().to_string();
+                            }
+                            st.clone()
+                        };
                         if let Some(ref f) = *cb.borrow() {
-                            f(s_str.clone(), k_str.clone(), next);
+                            f(s_str.clone(), k_str.clone(), next, false);
                         }
                     });
                     card.append(&entry);
@@ -2346,19 +2555,22 @@ impl PropertyInspector {
                     if let Some(pos) = opts.iter().position(|o| *o == action.as_str()) {
                         dd.set_selected(pos as u32);
                     }
-                    let steps_c = steps.clone();
+                    let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
                     let s_str = slot.to_string();
                     let k_str = state_key.clone();
                     dd.connect_selected_notify(move |d| {
                         let sel = d.selected() as usize;
                         if let Some(&val) = opts.get(sel) {
-                            let mut next = steps_c.clone();
-                            if let Some(MultiActionStep::Media { action }) = next.get_mut(idx) {
-                                *action = val.to_string();
-                            }
+                            let next = {
+                                let mut st = live_c.borrow_mut();
+                                if let Some(MultiActionStep::Media { action }) = st.get_mut(idx) {
+                                    *action = val.to_string();
+                                }
+                                st.clone()
+                            };
                             if let Some(ref f) = *cb.borrow() {
-                                f(s_str.clone(), k_str.clone(), next);
+                                f(s_str.clone(), k_str.clone(), next, false);
                             }
                         }
                     });
@@ -2372,19 +2584,22 @@ impl PropertyInspector {
                     if let Some(pos) = opts.iter().position(|o| *o == target.as_str()) {
                         dd.set_selected(pos as u32);
                     }
-                    let steps_c = steps.clone();
+                    let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
                     let s_str = slot.to_string();
                     let k_str = state_key.clone();
                     dd.connect_selected_notify(move |d| {
                         let sel = d.selected() as usize;
                         if let Some(&val) = opts.get(sel) {
-                            let mut next = steps_c.clone();
-                            if let Some(MultiActionStep::SwitchPage { target }) = next.get_mut(idx) {
-                                *target = val.to_string();
-                            }
+                            let next = {
+                                let mut st = live_c.borrow_mut();
+                                if let Some(MultiActionStep::SwitchPage { target }) = st.get_mut(idx) {
+                                    *target = val.to_string();
+                                }
+                                st.clone()
+                            };
                             if let Some(ref f) = *cb.borrow() {
-                                f(s_str.clone(), k_str.clone(), next);
+                                f(s_str.clone(), k_str.clone(), next, false);
                             }
                         }
                     });
@@ -2396,17 +2611,20 @@ impl PropertyInspector {
                     let spin = SpinButton::with_range(0.0, 100.0, 5.0);
                     spin.set_value(*percent as f64);
                     spin.set_size_request(100, -1);
-                    let steps_c = steps.clone();
+                    let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
                     let s_str = slot.to_string();
                     let k_str = state_key.clone();
                     spin.connect_value_changed(move |sp| {
-                        let mut next = steps_c.clone();
-                        if let Some(MultiActionStep::Brightness { percent }) = next.get_mut(idx) {
-                            *percent = sp.value().round().clamp(0.0, 100.0) as u8;
-                        }
+                        let next = {
+                            let mut st = live_c.borrow_mut();
+                            if let Some(MultiActionStep::Brightness { percent }) = st.get_mut(idx) {
+                                *percent = sp.value().round().clamp(0.0, 100.0) as u8;
+                            }
+                            st.clone()
+                        };
                         if let Some(ref f) = *cb.borrow() {
-                            f(s_str.clone(), k_str.clone(), next);
+                            f(s_str.clone(), k_str.clone(), next, false);
                         }
                     });
                     card.append(&lbl);
@@ -2418,21 +2636,114 @@ impl PropertyInspector {
                     let spin = SpinButton::with_range(1.0, 36.0, 1.0);
                     spin.set_value((*key_index + 1) as f64);
                     spin.set_size_request(100, -1);
-                    let steps_c = steps.clone();
+                    let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
                     let s_str = slot.to_string();
                     let k_str = state_key.clone();
                     spin.connect_value_changed(move |sp| {
-                        let mut next = steps_c.clone();
-                        if let Some(MultiActionStep::TriggerKey { key_index }) = next.get_mut(idx) {
-                            *key_index = (sp.value().round() as usize).saturating_sub(1);
-                        }
+                        let next = {
+                            let mut st = live_c.borrow_mut();
+                            if let Some(MultiActionStep::TriggerKey { key_index }) = st.get_mut(idx) {
+                                *key_index = (sp.value().round() as usize).saturating_sub(1);
+                            }
+                            st.clone()
+                        };
                         if let Some(ref f) = *cb.borrow() {
-                            f(s_str.clone(), k_str.clone(), next);
+                            f(s_str.clone(), k_str.clone(), next, false);
                         }
                     });
                     card.append(&lbl);
                     card.append(&spin);
+                }
+                MultiActionStep::PluginAction {
+                    step_id,
+                    plugin_id,
+                    plugin_name,
+                    action_id,
+                    action_name,
+                    icon_name,
+                    settings,
+                } => {
+                    let ico = if !icon_name.is_empty() && std::path::Path::new(icon_name).is_file() {
+                        gtk::Image::from_file(icon_name)
+                    } else if !icon_name.is_empty() {
+                        gtk::Image::from_icon_name(icon_name)
+                    } else {
+                        gtk::Image::from_icon_name("application-x-addon-symbolic")
+                    };
+                    ico.set_pixel_size(18);
+                    ico.set_valign(gtk::Align::Center);
+                    card.append(&ico);
+
+                    let info_col = Box::new(Orientation::Vertical, 1);
+                    info_col.set_valign(gtk::Align::Center);
+                    info_col.set_size_request(156, -1);
+                    info_col.set_hexpand(true);
+
+                    let display_act = if !action_name.is_empty() {
+                        action_name.as_str()
+                    } else {
+                        action_id.as_str()
+                    };
+                    let title_lbl = Label::new(Some(display_act));
+                    title_lbl.add_css_class("multi-step-plugin-title");
+                    title_lbl.set_xalign(0.0);
+                    title_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+
+                    let sub_text = if plugin_name.is_empty() {
+                        plugin_id.clone()
+                    } else if settings.is_empty() {
+                        plugin_name.clone()
+                    } else {
+                        format!("{plugin_name} · Configured")
+                    };
+                    let sub_lbl = Label::new(Some(&sub_text));
+                    sub_lbl.add_css_class("multi-step-plugin-sub");
+                    sub_lbl.set_xalign(0.0);
+                    sub_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+
+                    info_col.append(&title_lbl);
+                    info_col.append(&sub_lbl);
+                    card.append(&info_col);
+
+                    let cfg_btn = Button::from_icon_name("preferences-system-symbolic");
+                    cfg_btn.add_css_class("flat");
+                    cfg_btn.set_valign(gtk::Align::Center);
+                    cfg_btn.set_tooltip_text(Some("Configure this action's settings"));
+                    {
+                        let cfg_cb = self.on_configure_multi_step.clone();
+                        let live_c = live_steps.clone();
+                        let s_str = slot.to_string();
+                        let k_str = state_key.clone();
+                        let sid = step_id.clone();
+                        let pid = plugin_id.clone();
+                        let pname = plugin_name.clone();
+                        let aid = action_id.clone();
+                        let aname = display_act.to_string();
+                        cfg_btn.connect_clicked(move |_| {
+                            let cur_settings = live_c
+                                .borrow()
+                                .get(idx)
+                                .and_then(|st| match st {
+                                    MultiActionStep::PluginAction { settings, .. } => Some(settings.clone()),
+                                    _ => None,
+                                })
+                                .unwrap_or_default();
+                            if let Some(ref f) = *cfg_cb.borrow() {
+                                f(MultiStepConfigureReq {
+                                    parent_slot: s_str.clone(),
+                                    state_key: k_str.clone(),
+                                    step_id: sid.clone(),
+                                    plugin_id: pid.clone(),
+                                    plugin_name: pname.clone(),
+                                    action_id: aid.clone(),
+                                    action_name: aname.clone(),
+                                    settings: cur_settings,
+                                });
+                            }
+                        });
+                    }
+                    card.append(&cfg_btn);
                 }
             }
 
@@ -2440,17 +2751,25 @@ impl PropertyInspector {
             let up_btn = Button::from_icon_name("go-up-symbolic");
             up_btn.add_css_class("flat");
             up_btn.set_sensitive(idx > 0);
+            up_btn.set_tooltip_text(Some("Move step up"));
             {
-                let steps_c = steps.clone();
+                let live_c = live_steps.clone();
                 let cb = self.on_multi_steps_changed.clone();
                 let s_str = slot.to_string();
                 let k_str = state_key.clone();
                 up_btn.connect_clicked(move |_| {
-                    if idx > 0 && idx < steps_c.len() {
-                        let mut next = steps_c.clone();
-                        next.swap(idx - 1, idx);
+                    let next = {
+                        let mut st = live_c.borrow_mut();
+                        if idx > 0 && idx < st.len() {
+                            st.swap(idx - 1, idx);
+                            Some(st.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(next) = next {
                         if let Some(ref f) = *cb.borrow() {
-                            f(s_str.clone(), k_str.clone(), next);
+                            f(s_str.clone(), k_str.clone(), next, true);
                         }
                     }
                 });
@@ -2459,17 +2778,25 @@ impl PropertyInspector {
             let down_btn = Button::from_icon_name("go-down-symbolic");
             down_btn.add_css_class("flat");
             down_btn.set_sensitive(idx + 1 < steps.len());
+            down_btn.set_tooltip_text(Some("Move step down"));
             {
-                let steps_c = steps.clone();
+                let live_c = live_steps.clone();
                 let cb = self.on_multi_steps_changed.clone();
                 let s_str = slot.to_string();
                 let k_str = state_key.clone();
                 down_btn.connect_clicked(move |_| {
-                    if idx + 1 < steps_c.len() {
-                        let mut next = steps_c.clone();
-                        next.swap(idx, idx + 1);
+                    let next = {
+                        let mut st = live_c.borrow_mut();
+                        if idx + 1 < st.len() {
+                            st.swap(idx, idx + 1);
+                            Some(st.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(next) = next {
                         if let Some(ref f) = *cb.borrow() {
-                            f(s_str.clone(), k_str.clone(), next);
+                            f(s_str.clone(), k_str.clone(), next, true);
                         }
                     }
                 });
@@ -2478,18 +2805,22 @@ impl PropertyInspector {
             let del_btn = Button::from_icon_name("user-trash-symbolic");
             del_btn.add_css_class("flat");
             del_btn.add_css_class("destructive-action");
+            del_btn.set_tooltip_text(Some("Remove step"));
             {
-                let steps_c = steps.clone();
+                let live_c = live_steps.clone();
                 let cb = self.on_multi_steps_changed.clone();
                 let s_str = slot.to_string();
                 let k_str = state_key.clone();
                 del_btn.connect_clicked(move |_| {
-                    let mut next = steps_c.clone();
-                    if idx < next.len() {
-                        next.remove(idx);
-                    }
+                    let next = {
+                        let mut st = live_c.borrow_mut();
+                        if idx < st.len() {
+                            st.remove(idx);
+                        }
+                        st.clone()
+                    };
                     if let Some(ref f) = *cb.borrow() {
-                        f(s_str.clone(), k_str.clone(), next);
+                        f(s_str.clone(), k_str.clone(), next, true);
                     }
                 });
             }
@@ -2499,6 +2830,64 @@ impl PropertyInspector {
             card.append(&del_btn);
             self.multi_action_box.append(&card);
         }
+
+        // Dashed Sidebar Drop Zone at the bottom of the sequence list
+        let drop_zone = Box::new(Orientation::Horizontal, 8);
+        drop_zone.add_css_class("multi-drop-zone");
+        drop_zone.set_halign(gtk::Align::Fill);
+        drop_zone.set_hexpand(true);
+
+        let drop_ico = gtk::Image::from_icon_name("list-add-symbolic");
+        drop_ico.add_css_class("dim-label");
+        drop_ico.set_pixel_size(15);
+        drop_ico.set_valign(gtk::Align::Center);
+
+        let drop_text = if steps.is_empty() {
+            "Drop actions from the sidebar here, or use + Add above"
+        } else {
+            "Drop another action from the sidebar here (or drag cards to reorder)"
+        };
+        let drop_lbl = Label::new(Some(drop_text));
+        drop_lbl.add_css_class("multi-drop-zone-label");
+        drop_lbl.set_halign(gtk::Align::Center);
+        drop_lbl.set_wrap(true);
+
+        let dz_inner = Box::new(Orientation::Horizontal, 8);
+        dz_inner.set_halign(gtk::Align::Center);
+        dz_inner.set_hexpand(true);
+        dz_inner.append(&drop_ico);
+        dz_inner.append(&drop_lbl);
+        drop_zone.append(&dz_inner);
+
+        let dz_drop = gtk::DropTarget::new(
+            String::static_type(),
+            gtk::gdk::DragAction::COPY | gtk::gdk::DragAction::MOVE,
+        );
+        {
+            let dz_enter = drop_zone.clone();
+            dz_drop.connect_enter(move |_t, _x, _y| {
+                dz_enter.add_css_class("drop-hover");
+                gtk::gdk::DragAction::COPY
+            });
+            let dz_leave = drop_zone.clone();
+            dz_drop.connect_leave(move |_t| {
+                dz_leave.remove_css_class("drop-hover");
+            });
+            let dz_done = drop_zone.clone();
+            let handler = handle_drop_payload.clone();
+            dz_drop.connect_drop(move |_t, val, _x, _y| {
+                dz_done.remove_css_class("drop-hover");
+                if let Ok(payload) = val.get::<String>() {
+                    handler(&payload, None)
+                } else {
+                    false
+                }
+            });
+        }
+        drop_zone.add_controller(dz_drop);
+
+        self.multi_action_box.append(&drop_zone);
+        self.multi_action_box.append(&drop_status_lbl);
     }
 
     pub fn mark_assigned(&self) {

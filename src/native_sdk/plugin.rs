@@ -134,9 +134,48 @@ pub enum MultiActionStep {
     SwitchPage { target: String },
     Brightness { percent: u8 },
     TriggerKey { key_index: usize },
+    PluginAction {
+        #[serde(default)]
+        step_id: String,
+        plugin_id: String,
+        #[serde(default)]
+        plugin_name: String,
+        action_id: String,
+        #[serde(default)]
+        action_name: String,
+        #[serde(default)]
+        icon_name: String,
+        #[serde(default)]
+        settings: HashMap<String, Value>,
+    },
 }
 
 impl MultiActionStep {
+    /// Generates a collision-free stable identifier for a plugin step inside a Multi-Action.
+    pub fn generate_step_id() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        format!("s{ms:x}_{n}")
+    }
+
+    /// Computes the device-scoped virtual bridge slot for a Multi-Action plugin step.
+    /// Format: `"{device_key}::ma_{parent_slot}_{step_id}"`.
+    pub fn virtual_bridge_slot(device_key: &str, parent_slot: &str, step_id: &str) -> String {
+        format!("{device_key}::ma_{parent_slot}_{step_id}")
+    }
+
+    /// Returns `true` when `base_slot` (the part after `"{device_key}::"`) is a virtual
+    /// Multi-Action sub-slot whose visual outputs must not overwrite any physical deck slot.
+    pub fn is_virtual_multi_slot(base_slot: &str) -> bool {
+        base_slot.starts_with("ma_")
+    }
+
     pub fn summary(&self) -> String {
         match self {
             Self::Delay { ms } => format!("Delay {} ms", ms),
@@ -163,6 +202,23 @@ impl MultiActionStep {
             Self::SwitchPage { target } => format!("Switch Page: {}", target),
             Self::Brightness { percent } => format!("Brightness: {}%", percent),
             Self::TriggerKey { key_index } => format!("Trigger Key {}", key_index + 1),
+            Self::PluginAction {
+                plugin_name,
+                action_name,
+                action_id,
+                ..
+            } => {
+                let act = if !action_name.is_empty() {
+                    action_name.as_str()
+                } else {
+                    action_id.as_str()
+                };
+                if plugin_name.is_empty() {
+                    act.to_string()
+                } else {
+                    format!("{plugin_name}: {act}")
+                }
+            }
         }
     }
 }

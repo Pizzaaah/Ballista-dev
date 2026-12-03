@@ -1,5 +1,10 @@
 # Changelogs
 
+## 0.1.7
+- Added full **Multi-Action** sidebar drag-and-drop: drag both built-in actions and any native/StreamController plugin action directly from the sidebar into a Multi-Action sequence (or onto an existing step card to insert at that position), reorder steps via drag handles or ↑/↓ buttons, and configure dropped plugin steps through a live settings modal with focus-preserving inline editing.
+- Added an **available plugin updates indicator** on the Header Bar Store icon: tints the icon in Ballista's Updates Available amber with a top-right numeric badge (`1`–`9+`) and lists pending plugin updates in the hover tooltip via silent background checks (startup, periodic 4-hour refresh, and instant sync after installing/updating/removing plugins).
+- Added configurable brightness step increments for **Deck Control** (`2%`, `5%`, `10%`, `15%`, `25%` for keys; `1%`, `2%`, `5%`, `10%` for dials) and updated the Deck Control sidebar icon to `ballista-tray-symbolic`.
+
 ## 0.1.6
 - Added StreamController 1.5.x `src.backend.DeckManagement.Subclasses` compatibility shims (`KeyLabel`, `KeyImage`, `KeyVideo`, `SingleKeyAsset`, `KeyLayout`) and wired slot-scoped `_LabelManager` + `has_label_controls()` suppression so plugins like **Sports Scores** load cleanly with full live Action Settings and no overlapping `"Default"` label.
 - Added `plugin_init_error` diagnostics from the Python bridge to the Inspector so any broken third-party StreamController plugin surfaces its exact error message instead of silently falling back to a blank placeholder action.

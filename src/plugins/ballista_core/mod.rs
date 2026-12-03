@@ -116,7 +116,7 @@ impl BallistaPlugin for BallistaCorePlugin {
                 id: "ballista.deck_control".into(),
                 name: "Deck Control".into(),
                 description: "Switch pages, change profiles, adjust hardware brightness, or sleep/wake your deck.".into(),
-                icon_name: "display-brightness-symbolic".into(),
+                icon_name: "ballista-tray-symbolic".into(),
                 caps: TargetCaps::KEYS_AND_DIALS,
                 default_title: String::new(),
                 show_in_sidebar: true,
@@ -333,5 +333,193 @@ mod tests {
         assert!(strs.iter().any(|s| s.ends_with(".local/share/flatpak/exports/share/applications")));
         assert!(strs.iter().any(|s| s.ends_with(".local/share/applications")));
         assert!(strs.iter().any(|s| s == "/usr/share/applications"));
+    }
+
+    #[test]
+    fn deck_control_brightness_increments_and_tray_icon() {
+        use crate::native_sdk::{BrightnessOp, ConfigChange, HostCommand};
+
+        let plugin = BallistaCorePlugin::new();
+        let desc = plugin
+            .actions()
+            .into_iter()
+            .find(|d| d.id == "ballista.deck_control")
+            .expect("ballista.deck_control descriptor");
+        assert_eq!(desc.icon_name, "ballista-tray-symbolic");
+
+        // 1. Key surface: default ±10%, then 2% and 5% increments
+        let mut key_act = deck_control::DeckControlAction::new();
+        let mut key_settings = HashMap::new();
+        let profiles = vec!["Default".to_string()];
+
+        {
+            let mut ctx = ActionContext::new("key_0", &mut key_settings, &profiles, "Default", 0, 1, 80);
+            key_act.on_load(&mut ctx);
+            // Switch to Brightness (mode 4) -> Increase (brightness_op 1)
+            key_act.on_config_changed(&mut ctx, 0, ConfigChange { selected: Some(4), ..Default::default() });
+            key_act.on_config_changed(&mut ctx, 3, ConfigChange { selected: Some(1), ..Default::default() });
+            ctx.commands.clear();
+
+            // Backwards-compatible default = +10%
+            key_act.on_key_down(&mut ctx);
+            assert!(ctx
+                .commands
+                .drain(..)
+                .any(|c| matches!(c, HostCommand::SetBrightness(BrightnessOp::Delta(10)))));
+
+            // Select 2% (index 0 in KEY_BRIGHTNESS_STEPS)
+            key_act.on_config_changed(&mut ctx, 5, ConfigChange { selected: Some(0), ..Default::default() });
+            ctx.commands.clear();
+            key_act.on_key_down(&mut ctx);
+            assert!(ctx
+                .commands
+                .drain(..)
+                .any(|c| matches!(c, HostCommand::SetBrightness(BrightnessOp::Delta(2)))));
+
+            // Switch to Decrease (brightness_op 2) with 5% (index 1)
+            key_act.on_config_changed(&mut ctx, 3, ConfigChange { selected: Some(2), ..Default::default() });
+            key_act.on_config_changed(&mut ctx, 5, ConfigChange { selected: Some(1), ..Default::default() });
+            ctx.commands.clear();
+            key_act.on_key_down(&mut ctx);
+            assert!(ctx
+                .commands
+                .drain(..)
+                .any(|c| matches!(c, HostCommand::SetBrightness(BrightnessOp::Delta(-5)))));
+        }
+
+        // Verify key config rows show Brightness Step with 2% and 5% options
+        let key_cfg = ConfigContext {
+            slot: "key_0",
+            surface: SlotSurface::Key,
+            settings: &key_settings,
+            available_profiles: &profiles,
+            active_profile_name: "Default",
+            current_page_idx: 0,
+            total_pages: 1,
+            current_brightness: 80,
+        };
+        let key_rows = key_act.config_rows(&key_cfg);
+        assert!(key_rows[5].visible);
+        assert_eq!(key_rows[5].title, "Brightness Step");
+        assert!(key_rows[5].options.contains(&"2%".to_string()));
+        assert!(key_rows[5].options.contains(&"5%".to_string()));
+        assert_eq!(key_rows[5].selected, 1);
+
+        // 2. Dial surface: default ±5%, then 2% increment
+        let mut dial_act = deck_control::DeckControlAction::new();
+        let mut dial_settings = HashMap::new();
+        {
+            let mut ctx = ActionContext::new("dial_0", &mut dial_settings, &profiles, "Default", 0, 1, 80);
+            dial_act.on_load(&mut ctx);
+            ctx.commands.clear();
+            dial_act.on_dial_rotate(&mut ctx, 1);
+            assert!(ctx
+                .commands
+                .drain(..)
+                .any(|c| matches!(c, HostCommand::SetBrightness(BrightnessOp::Delta(5)))));
+
+            // Select 2% (index 1 in DIAL_BRIGHTNESS_STEPS)
+            dial_act.on_config_changed(&mut ctx, 1, ConfigChange { selected: Some(1), ..Default::default() });
+            ctx.commands.clear();
+            dial_act.on_dial_rotate(&mut ctx, -1);
+            assert!(ctx
+                .commands
+                .drain(..)
+                .any(|c| matches!(c, HostCommand::SetBrightness(BrightnessOp::Delta(-2)))));
+        }
+
+        let dial_cfg = ConfigContext {
+            slot: "dial_0",
+            surface: SlotSurface::Dial,
+            settings: &dial_settings,
+            available_profiles: &profiles,
+            active_profile_name: "Default",
+            current_page_idx: 0,
+            total_pages: 1,
+            current_brightness: 80,
+        };
+        let dial_rows = dial_act.config_rows(&dial_cfg);
+        assert!(dial_rows[1].visible);
+        assert_eq!(dial_rows[1].title, "Brightness Step");
+        assert_eq!(dial_rows[1].selected, 1);
+        assert!(dial_rows[3].subtitle.contains("±2%"));
+    }
+
+    #[test]
+    fn multi_action_sidebar_drop_mapping_and_plugin_step_roundtrip() {
+        use crate::native_sdk::MultiActionStep;
+        use crate::ui::inspector::selected_action_to_multi_step;
+        use crate::ui::sidebar::SelectedAction;
+
+        // Built-in action drop -> mapped to native MultiActionStep
+        let run_cmd = SelectedAction {
+            plugin_id: BALLISTA_CORE_PLUGIN_ID.into(),
+            plugin_name: "Ballista".into(),
+            action_id: "ballista.run_command".into(),
+            action_name: "Run Command".into(),
+            icon_name: "utilities-terminal-symbolic".into(),
+            caps: TargetCaps::KEYS_ONLY,
+        };
+        assert!(matches!(
+            selected_action_to_multi_step(&run_cmd),
+            Some(MultiActionStep::RunCommand { .. })
+        ));
+
+        // Recursive Multi-Action or dial-only Timer -> cleanly rejected
+        let recursive = SelectedAction {
+            plugin_id: BALLISTA_CORE_PLUGIN_ID.into(),
+            plugin_name: "Ballista".into(),
+            action_id: "ballista.multi_action".into(),
+            action_name: "Multi-Action".into(),
+            icon_name: "view-list-symbolic".into(),
+            caps: TargetCaps::KEYS_ONLY,
+        };
+        assert!(selected_action_to_multi_step(&recursive).is_none());
+
+        let dial_only = SelectedAction {
+            plugin_id: "com_oparada_BallistaOBS".into(),
+            plugin_name: "OBS Studio".into(),
+            action_id: "com_oparada_BallistaOBS::VolumeDial".into(),
+            action_name: "Audio Volume".into(),
+            icon_name: "audio-volume-high-symbolic".into(),
+            caps: TargetCaps::DIALS_ONLY,
+        };
+        assert!(selected_action_to_multi_step(&dial_only).is_none());
+
+        // External / native plugin action -> PluginAction with unique step_id & virtual slot
+        let obs_scene = SelectedAction {
+            plugin_id: "com_oparada_BallistaOBS".into(),
+            plugin_name: "OBS Studio".into(),
+            action_id: "com_oparada_BallistaOBS::SceneSwitch".into(),
+            action_name: "Scene Switch".into(),
+            icon_name: "video-display-symbolic".into(),
+            caps: TargetCaps::KEYS_ONLY,
+        };
+        let step = selected_action_to_multi_step(&obs_scene).expect("OBS action should convert");
+        let MultiActionStep::PluginAction {
+            ref step_id,
+            ref plugin_id,
+            ref action_id,
+            ..
+        } = step
+        else {
+            panic!("expected PluginAction step");
+        };
+        assert!(!step_id.is_empty());
+        assert_eq!(plugin_id, "com_oparada_BallistaOBS");
+        assert_eq!(action_id, "com_oparada_BallistaOBS::SceneSwitch");
+
+        let vslot = MultiActionStep::virtual_bridge_slot("DECK1", "key_2", step_id);
+        assert!(vslot.starts_with("DECK1::ma_key_2_"));
+        assert!(MultiActionStep::is_virtual_multi_slot(
+            vslot.split_once("::").unwrap().1
+        ));
+        assert!(!MultiActionStep::is_virtual_multi_slot("key_2"));
+
+        // Serde JSON roundtrip preserves PluginAction cleanly
+        let json = serde_json::to_string(&step).unwrap();
+        let restored: MultiActionStep = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, step);
+        assert_eq!(restored.summary(), "OBS Studio: Scene Switch");
     }
 }
