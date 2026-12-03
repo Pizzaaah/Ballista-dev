@@ -82,6 +82,17 @@ fn default_device_kind() -> DeviceKind {
     DeviceKind::StreamDeckPlus
 }
 
+fn is_default_page_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    trimmed
+        .strip_prefix("Page ")
+        .map(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or(false)
+}
+
 impl Profile {
     pub fn new(name: impl Into<String>) -> Self {
         Self::new_for_device(name, DeviceKind::StreamDeckPlus)
@@ -151,9 +162,11 @@ impl Profile {
                 "ballista.folder_back",
                 "Back",
             );
-            back.appearance.show_title = false;
+            back.appearance.title = "Back".to_string();
+            back.appearance.show_title = true;
             if let Some(st) = back.states.first_mut() {
-                st.show_title = false;
+                st.title = "Back".to_string();
+                st.show_title = true;
             }
             page.keys.insert(0, back);
         }
@@ -169,6 +182,42 @@ impl Profile {
         self.folder_stack.clear();
     }
 
+    /// Ensures all pages have sequential 0-based `id`s and that auto-generated `"Page N"` names
+    /// stay 1:1 with their 1-based position (preserving any genuine custom non-`"Page N"` names).
+    pub fn normalize_pages(&mut self) -> bool {
+        let mut changed = false;
+        if self.pages.is_empty() {
+            self.pages.push(Page::new(0));
+            self.current_page_idx = 0;
+            return true;
+        }
+        for (i, pg) in self.pages.iter_mut().enumerate() {
+            if pg.id != i {
+                pg.id = i;
+                changed = true;
+            }
+            if is_default_page_name(&pg.name) {
+                let expected = format!("Page {}", i + 1);
+                if pg.name != expected {
+                    pg.name = expected;
+                    changed = true;
+                }
+            }
+        }
+        if self.current_page_idx >= self.pages.len() {
+            self.current_page_idx = self.pages.len() - 1;
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn page_display_name(&self, idx: usize) -> String {
+        match self.pages.get(idx) {
+            Some(pg) if !is_default_page_name(&pg.name) => pg.name.trim().to_string(),
+            _ => format!("Page {}", idx + 1),
+        }
+    }
+
     pub fn add_page(&mut self) -> Option<usize> {
         if self.pages.len() >= 10 {
             return None; // Limit to 10 pages max
@@ -177,6 +226,7 @@ impl Profile {
         let new_id = self.pages.len();
         self.pages.push(Page::new(new_id));
         self.current_page_idx = new_id;
+        self.normalize_pages();
         Some(new_id)
     }
 
@@ -189,6 +239,7 @@ impl Profile {
         if self.current_page_idx >= self.pages.len() {
             self.current_page_idx = self.pages.len() - 1;
         }
+        self.normalize_pages();
         true
     }
 
@@ -266,6 +317,15 @@ impl ProfileStore {
         } else {
             Self::default()
         };
+
+        // Auto-heal any stale page IDs / duplicate "Page N" labels left by prior page deletions
+        let mut healed_any = false;
+        for prof in &mut store.profiles {
+            healed_any |= prof.normalize_pages();
+        }
+        if healed_any && path.exists() {
+            store.save();
+        }
 
         // Ensure every DeviceKind has at least one profile available
         for default_p in Self::default_profiles() {
@@ -420,5 +480,40 @@ mod tests {
         assert!(prof.is_in_folder());
         assert!(prof.set_page(0));
         assert!(!prof.is_in_folder());
+    }
+
+    #[test]
+    fn remove_page_and_normalize_prevent_duplicate_page_names() {
+        let mut prof = Profile::new_for_device("Test", DeviceKind::StreamDeckPlus);
+        prof.add_page(); // Page 1, Page 2
+        assert_eq!(prof.pages.len(), 2);
+
+        // Delete Page 1 (index 0) and then add a new page -> must stay Page 1 & Page 2 (never Page 2 & Page 2!)
+        assert!(prof.set_page(0));
+        assert!(prof.remove_current_page());
+        assert_eq!(prof.pages.len(), 1);
+        assert_eq!(prof.pages[0].id, 0);
+        assert_eq!(prof.pages[0].name, "Page 1");
+
+        prof.add_page();
+        assert_eq!(prof.pages.len(), 2);
+        assert_eq!(prof.pages[0].id, 0);
+        assert_eq!(prof.pages[0].name, "Page 1");
+        assert_eq!(prof.pages[1].id, 1);
+        assert_eq!(prof.pages[1].name, "Page 2");
+
+        // Auto-heals already-corrupted saved profiles like [(id=1, "Page 2"), (id=1, "Page 2")]
+        // while preserving genuine custom names.
+        prof.pages[0].id = 1;
+        prof.pages[0].name = "Page 2".into();
+        prof.pages[1].id = 1;
+        prof.pages[1].name = "Streaming".into();
+        assert!(prof.normalize_pages());
+        assert_eq!(prof.pages[0].id, 0);
+        assert_eq!(prof.pages[0].name, "Page 1");
+        assert_eq!(prof.pages[1].id, 1);
+        assert_eq!(prof.pages[1].name, "Streaming");
+        assert_eq!(prof.page_display_name(0), "Page 1");
+        assert_eq!(prof.page_display_name(1), "Streaming");
     }
 }

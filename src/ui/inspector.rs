@@ -1274,6 +1274,25 @@ impl PropertyInspector {
 
             let app = act.active_appearance();
 
+            let surface = match target {
+                InspectorTarget::Key(_) => crate::native_sdk::SlotSurface::Key,
+                InspectorTarget::Dial(_) => crate::native_sdk::SlotSurface::Dial,
+                InspectorTarget::Touchscreen => crate::native_sdk::SlotSurface::Touchscreen,
+            };
+            let title_editable = if target == InspectorTarget::Touchscreen {
+                false
+            } else {
+                self.native_host
+                    .borrow()
+                    .as_ref()
+                    .map(|h| h.is_title_editable(&act.plugin_id, &act.action_id, surface))
+                    .unwrap_or(true)
+            };
+            self.title_row.set_visible(title_editable);
+            self.font_row.set_visible(title_editable);
+            self.text_color_row.set_visible(title_editable);
+            self.pos_row.set_visible(title_editable);
+
             self.title_entry.set_text(&app.title);
 
             // Font & Size
@@ -1490,7 +1509,7 @@ impl PropertyInspector {
                 self.preview_top_label.set_visible(false);
                 self.preview_center_label.set_text("");
                 self.preview_center_label.set_visible(false);
-                if app.show_title && !app.title.is_empty() {
+                if title_editable && app.show_title && !app.title.is_empty() {
                     self.preview_inner_label.set_text(&app.title);
                     self.preview_inner_label.set_visible(true);
                 } else {
@@ -1543,6 +1562,11 @@ impl PropertyInspector {
                 }
             }
             self.delete_button.set_sensitive(false);
+            let show_title_controls = target != InspectorTarget::Touchscreen;
+            self.title_row.set_visible(show_title_controls);
+            self.font_row.set_visible(show_title_controls);
+            self.text_color_row.set_visible(show_title_controls);
+            self.pos_row.set_visible(show_title_controls);
             *self.current_plugin_id.borrow_mut() = None;
             *self.current_plugin_name.borrow_mut() = None;
             self.plugin_settings_button.set_visible(false);
@@ -1607,6 +1631,17 @@ impl PropertyInspector {
         }
         let app = act.active_appearance();
 
+        if !self.title_entry.has_focus() && self.title_entry.text().as_str() != app.title {
+            self.title_entry.set_text(&app.title);
+        }
+        if app.show_title {
+            self.title_toggle_btn.set_icon_name("view-reveal-symbolic");
+            self.title_toggle_btn.set_tooltip_text(Some("Hide Title on Key"));
+        } else {
+            self.title_toggle_btn.set_icon_name("view-conceal-symbolic");
+            self.title_toggle_btn.set_tooltip_text(Some("Show Title on Key"));
+        }
+
         if let Some(ref bg) = app.bg_color {
             self.btn_color_picker.set_rgba(&hex_to_rgba(bg));
         } else {
@@ -1660,6 +1695,21 @@ impl PropertyInspector {
             self.preview_icon.set_visible(false);
         }
 
+        let surface = match target {
+            InspectorTarget::Key(_) => crate::native_sdk::SlotSurface::Key,
+            InspectorTarget::Dial(_) => crate::native_sdk::SlotSurface::Dial,
+            InspectorTarget::Touchscreen => crate::native_sdk::SlotSurface::Touchscreen,
+        };
+        let title_editable = if target == InspectorTarget::Touchscreen {
+            false
+        } else {
+            self.native_host
+                .borrow()
+                .as_ref()
+                .map(|h| h.is_title_editable(&act.plugin_id, &act.action_id, surface))
+                .unwrap_or(true)
+        };
+
         if !app.show_title {
             self.preview_top_label.set_text("");
             self.preview_top_label.set_visible(false);
@@ -1685,7 +1735,7 @@ impl PropertyInspector {
             self.preview_top_label.set_visible(false);
             self.preview_center_label.set_text("");
             self.preview_center_label.set_visible(false);
-            if app.show_title && !app.title.is_empty() {
+            if title_editable && app.show_title && !app.title.is_empty() {
                 self.preview_inner_label.set_text(&app.title);
                 self.preview_inner_label.set_visible(true);
             } else {
@@ -2196,64 +2246,6 @@ impl PropertyInspector {
             .unwrap_or_default();
         let live_steps = Rc::new(RefCell::new(steps.clone()));
 
-        // Add Step Bar
-        let add_row = Box::new(Orientation::Horizontal, 8);
-        let add_lbl = Label::new(Some("Add Step:"));
-        add_lbl.set_size_request(100, -1);
-        add_lbl.set_xalign(0.0);
-
-        let step_kinds = StringList::new(&[
-            "Delay (ms)",
-            "Run Command",
-            "Hotkey",
-            "Type Text",
-            "Launch App",
-            "Open Website",
-            "Media Control",
-            "Switch Page",
-            "Set Brightness",
-            "Trigger Key",
-        ]);
-        let kind_dd = DropDown::new(Some(step_kinds), Option::<gtk::Expression>::None);
-        kind_dd.set_size_request(190, -1);
-
-        let add_btn = Button::with_label("+ Add");
-        add_btn.add_css_class("suggested-action");
-        {
-            let dd_ref = kind_dd.clone();
-            let live_ref = live_steps.clone();
-            let cb_ref = self.on_multi_steps_changed.clone();
-            let slot_s = slot.to_string();
-            let key_s = state_key.clone();
-            add_btn.connect_clicked(move |_| {
-                let new_step = match dd_ref.selected() {
-                    0 => MultiActionStep::Delay { ms: 500 },
-                    1 => MultiActionStep::RunCommand { command: String::new() },
-                    2 => MultiActionStep::Hotkey { keys: "Ctrl+Shift+M".into() },
-                    3 => MultiActionStep::TypeText { text: String::new(), press_enter: true },
-                    4 => MultiActionStep::LaunchApp { desktop_id: String::new(), app_name: String::new() },
-                    5 => MultiActionStep::OpenUrl { url: "https://".into() },
-                    6 => MultiActionStep::Media { action: "play_pause".into() },
-                    7 => MultiActionStep::SwitchPage { target: "next".into() },
-                    8 => MultiActionStep::Brightness { percent: 80 },
-                    _ => MultiActionStep::TriggerKey { key_index: 0 },
-                };
-                let next = {
-                    let mut st = live_ref.borrow_mut();
-                    st.push(new_step);
-                    st.clone()
-                };
-                if let Some(ref cb) = *cb_ref.borrow() {
-                    cb(slot_s.clone(), key_s.clone(), next, true);
-                }
-            });
-        }
-
-        add_row.append(&add_lbl);
-        add_row.append(&kind_dd);
-        add_row.append(&add_btn);
-        self.multi_action_box.append(&add_row);
-
         // Inline rejection notice label (hidden unless user drops an unsupported/recursive action)
         let drop_status_lbl = Label::new(None);
         drop_status_lbl.add_css_class("dim-label");
@@ -2439,10 +2431,35 @@ impl PropertyInspector {
                     card.append(&entry);
                 }
                 MultiActionStep::Hotkey { keys } => {
+                    let mode_btn = Button::with_label("Key");
+                    mode_btn.add_css_class("flat");
+                    mode_btn.set_tooltip_text(Some("Switch to Type Text"));
+                    {
+                        let live_c = live_steps.clone();
+                        let cb = self.on_multi_steps_changed.clone();
+                        let s_str = slot.to_string();
+                        let k_str = state_key.clone();
+                        mode_btn.connect_clicked(move |_| {
+                            let next = {
+                                let mut st = live_c.borrow_mut();
+                                if let Some(slot_step) = st.get_mut(idx) {
+                                    *slot_step = MultiActionStep::TypeText {
+                                        text: String::new(),
+                                        press_enter: true,
+                                    };
+                                }
+                                st.clone()
+                            };
+                            if let Some(ref f) = *cb.borrow() {
+                                f(s_str.clone(), k_str.clone(), next, true);
+                            }
+                        });
+                    }
                     let entry = Entry::new();
                     entry.set_placeholder_text(Some("Ctrl+Shift+M"));
                     entry.set_text(keys);
-                    entry.set_size_request(210, -1);
+                    entry.set_size_request(156, -1);
+                    entry.set_hexpand(true);
                     let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
                     let s_str = slot.to_string();
@@ -2459,13 +2476,38 @@ impl PropertyInspector {
                             f(s_str.clone(), k_str.clone(), next, false);
                         }
                     });
+                    card.append(&mode_btn);
                     card.append(&entry);
                 }
                 MultiActionStep::TypeText { text, .. } => {
+                    let mode_btn = Button::with_label("Text");
+                    mode_btn.add_css_class("flat");
+                    mode_btn.set_tooltip_text(Some("Switch to Hotkey"));
+                    {
+                        let live_c = live_steps.clone();
+                        let cb = self.on_multi_steps_changed.clone();
+                        let s_str = slot.to_string();
+                        let k_str = state_key.clone();
+                        mode_btn.connect_clicked(move |_| {
+                            let next = {
+                                let mut st = live_c.borrow_mut();
+                                if let Some(slot_step) = st.get_mut(idx) {
+                                    *slot_step = MultiActionStep::Hotkey {
+                                        keys: "Ctrl+Shift+M".into(),
+                                    };
+                                }
+                                st.clone()
+                            };
+                            if let Some(ref f) = *cb.borrow() {
+                                f(s_str.clone(), k_str.clone(), next, true);
+                            }
+                        });
+                    }
                     let entry = Entry::new();
                     entry.set_placeholder_text(Some("Text snippet to type..."));
                     entry.set_text(text);
-                    entry.set_size_request(210, -1);
+                    entry.set_size_request(156, -1);
+                    entry.set_hexpand(true);
                     let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
                     let s_str = slot.to_string();
@@ -2482,18 +2524,43 @@ impl PropertyInspector {
                             f(s_str.clone(), k_str.clone(), next, false);
                         }
                     });
+                    card.append(&mode_btn);
                     card.append(&entry);
                 }
                 MultiActionStep::LaunchApp { app_name, desktop_id } => {
+                    let mode_btn = Button::with_label("App");
+                    mode_btn.add_css_class("flat");
+                    mode_btn.set_tooltip_text(Some("Switch to Website URL"));
+                    {
+                        let live_c = live_steps.clone();
+                        let cb = self.on_multi_steps_changed.clone();
+                        let s_str = slot.to_string();
+                        let k_str = state_key.clone();
+                        mode_btn.connect_clicked(move |_| {
+                            let next = {
+                                let mut st = live_c.borrow_mut();
+                                if let Some(slot_step) = st.get_mut(idx) {
+                                    *slot_step = MultiActionStep::OpenUrl {
+                                        url: "https://".into(),
+                                    };
+                                }
+                                st.clone()
+                            };
+                            if let Some(ref f) = *cb.borrow() {
+                                f(s_str.clone(), k_str.clone(), next, true);
+                            }
+                        });
+                    }
                     let btn_label = if !app_name.is_empty() {
-                        format!("App: {}", app_name)
+                        app_name.clone()
                     } else if !desktop_id.is_empty() {
-                        format!("App: {}", desktop_id)
+                        desktop_id.clone()
                     } else {
                         "Choose Application...".to_string()
                     };
                     let pick_btn = Button::with_label(&btn_label);
-                    pick_btn.set_size_request(210, -1);
+                    pick_btn.set_size_request(156, -1);
+                    pick_btn.set_hexpand(true);
                     let apps_ref = self.installed_apps.clone();
                     let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
@@ -2522,13 +2589,39 @@ impl PropertyInspector {
                             }
                         });
                     });
+                    card.append(&mode_btn);
                     card.append(&pick_btn);
                 }
                 MultiActionStep::OpenUrl { url } => {
+                    let mode_btn = Button::with_label("URL");
+                    mode_btn.add_css_class("flat");
+                    mode_btn.set_tooltip_text(Some("Switch to Launch Application"));
+                    {
+                        let live_c = live_steps.clone();
+                        let cb = self.on_multi_steps_changed.clone();
+                        let s_str = slot.to_string();
+                        let k_str = state_key.clone();
+                        mode_btn.connect_clicked(move |_| {
+                            let next = {
+                                let mut st = live_c.borrow_mut();
+                                if let Some(slot_step) = st.get_mut(idx) {
+                                    *slot_step = MultiActionStep::LaunchApp {
+                                        desktop_id: String::new(),
+                                        app_name: String::new(),
+                                    };
+                                }
+                                st.clone()
+                            };
+                            if let Some(ref f) = *cb.borrow() {
+                                f(s_str.clone(), k_str.clone(), next, true);
+                            }
+                        });
+                    }
                     let entry = Entry::new();
                     entry.set_placeholder_text(Some("https://..."));
                     entry.set_text(url);
-                    entry.set_size_request(210, -1);
+                    entry.set_size_request(156, -1);
+                    entry.set_hexpand(true);
                     let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
                     let s_str = slot.to_string();
@@ -2545,6 +2638,7 @@ impl PropertyInspector {
                             f(s_str.clone(), k_str.clone(), next, false);
                         }
                     });
+                    card.append(&mode_btn);
                     card.append(&entry);
                 }
                 MultiActionStep::Media { action } => {
@@ -2577,12 +2671,52 @@ impl PropertyInspector {
                     card.append(&dd);
                 }
                 MultiActionStep::SwitchPage { target } => {
-                    let opts = ["next", "prev", "1", "2", "3", "4", "5"];
-                    let labels = ["Next Page", "Previous Page", "Page 1", "Page 2", "Page 3", "Page 4", "Page 5"];
-                    let dd = DropDown::new(Some(StringList::new(&labels)), Option::<gtk::Expression>::None);
-                    dd.set_size_request(210, -1);
-                    if let Some(pos) = opts.iter().position(|o| *o == target.as_str()) {
+                    let mode_btn = Button::with_label("Page");
+                    mode_btn.add_css_class("flat");
+                    mode_btn.set_tooltip_text(Some("Switch to Set Brightness"));
+                    {
+                        let live_c = live_steps.clone();
+                        let cb = self.on_multi_steps_changed.clone();
+                        let s_str = slot.to_string();
+                        let k_str = state_key.clone();
+                        mode_btn.connect_clicked(move |_| {
+                            let next = {
+                                let mut st = live_c.borrow_mut();
+                                if let Some(slot_step) = st.get_mut(idx) {
+                                    *slot_step = MultiActionStep::Brightness { percent: 80 };
+                                }
+                                st.clone()
+                            };
+                            if let Some(ref f) = *cb.borrow() {
+                                f(s_str.clone(), k_str.clone(), next, true);
+                            }
+                        });
+                    }
+                    let active_dkey = self.active_device_key.borrow().clone();
+                    let created_pages: Vec<String> = self
+                        .native_host
+                        .borrow()
+                        .as_ref()
+                        .map(|h| h.page_names_for(&active_dkey))
+                        .unwrap_or_else(|| vec!["Page 1".to_string()]);
+                    let mut opts: Vec<String> = vec!["next".to_string(), "prev".to_string()];
+                    let mut labels: Vec<String> =
+                        vec!["Next Page".to_string(), "Previous Page".to_string()];
+                    for (pi, pname) in created_pages.iter().enumerate() {
+                        opts.push(format!("{}", pi + 1));
+                        labels.push(pname.clone());
+                    }
+                    let label_refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+                    let dd = DropDown::new(
+                        Some(StringList::new(&label_refs)),
+                        Option::<gtk::Expression>::None,
+                    );
+                    dd.set_size_request(150, -1);
+                    dd.set_hexpand(true);
+                    if let Some(pos) = opts.iter().position(|o| o == target) {
                         dd.set_selected(pos as u32);
+                    } else if target.parse::<usize>().is_ok() && opts.len() > 2 {
+                        dd.set_selected((opts.len() - 1) as u32);
                     }
                     let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
@@ -2590,11 +2724,11 @@ impl PropertyInspector {
                     let k_str = state_key.clone();
                     dd.connect_selected_notify(move |d| {
                         let sel = d.selected() as usize;
-                        if let Some(&val) = opts.get(sel) {
+                        if let Some(val) = opts.get(sel) {
                             let next = {
                                 let mut st = live_c.borrow_mut();
                                 if let Some(MultiActionStep::SwitchPage { target }) = st.get_mut(idx) {
-                                    *target = val.to_string();
+                                    *target = val.clone();
                                 }
                                 st.clone()
                             };
@@ -2603,14 +2737,38 @@ impl PropertyInspector {
                             }
                         }
                     });
+                    card.append(&mode_btn);
                     card.append(&dd);
                 }
                 MultiActionStep::Brightness { percent } => {
-                    let lbl = Label::new(Some("Brightness %:"));
-                    lbl.set_valign(gtk::Align::Center);
+                    let mode_btn = Button::with_label("Bright");
+                    mode_btn.add_css_class("flat");
+                    mode_btn.set_tooltip_text(Some("Switch to Switch Page"));
+                    {
+                        let live_c = live_steps.clone();
+                        let cb = self.on_multi_steps_changed.clone();
+                        let s_str = slot.to_string();
+                        let k_str = state_key.clone();
+                        mode_btn.connect_clicked(move |_| {
+                            let next = {
+                                let mut st = live_c.borrow_mut();
+                                if let Some(slot_step) = st.get_mut(idx) {
+                                    *slot_step = MultiActionStep::SwitchPage {
+                                        target: "next".into(),
+                                    };
+                                }
+                                st.clone()
+                            };
+                            if let Some(ref f) = *cb.borrow() {
+                                f(s_str.clone(), k_str.clone(), next, true);
+                            }
+                        });
+                    }
                     let spin = SpinButton::with_range(0.0, 100.0, 5.0);
                     spin.set_value(*percent as f64);
-                    spin.set_size_request(100, -1);
+                    spin.set_size_request(96, -1);
+                    let pct_lbl = Label::new(Some("%"));
+                    pct_lbl.set_valign(gtk::Align::Center);
                     let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
                     let s_str = slot.to_string();
@@ -2627,8 +2785,9 @@ impl PropertyInspector {
                             f(s_str.clone(), k_str.clone(), next, false);
                         }
                     });
-                    card.append(&lbl);
+                    card.append(&mode_btn);
                     card.append(&spin);
+                    card.append(&pct_lbl);
                 }
                 MultiActionStep::TriggerKey { key_index } => {
                     let lbl = Label::new(Some("Trigger Key #:"));
@@ -2831,7 +2990,11 @@ impl PropertyInspector {
             self.multi_action_box.append(&card);
         }
 
-        // Dashed Sidebar Drop Zone at the bottom of the sequence list
+        // Dashed Sidebar Drop Zone (+ compact Delay button for timed pauses between sidebar actions)
+        let drop_row = Box::new(Orientation::Horizontal, 8);
+        drop_row.set_halign(gtk::Align::Fill);
+        drop_row.set_hexpand(true);
+
         let drop_zone = Box::new(Orientation::Horizontal, 8);
         drop_zone.add_css_class("multi-drop-zone");
         drop_zone.set_halign(gtk::Align::Fill);
@@ -2843,9 +3006,9 @@ impl PropertyInspector {
         drop_ico.set_valign(gtk::Align::Center);
 
         let drop_text = if steps.is_empty() {
-            "Drop actions from the sidebar here, or use + Add above"
+            "Drag & drop actions from the sidebar here"
         } else {
-            "Drop another action from the sidebar here (or drag cards to reorder)"
+            "Drop another sidebar action here (drag cards to reorder)"
         };
         let drop_lbl = Label::new(Some(drop_text));
         drop_lbl.add_css_class("multi-drop-zone-label");
@@ -2886,7 +3049,30 @@ impl PropertyInspector {
         }
         drop_zone.add_controller(dz_drop);
 
-        self.multi_action_box.append(&drop_zone);
+        let delay_btn = Button::with_label("+ Delay");
+        delay_btn.add_css_class("flat");
+        delay_btn.set_valign(gtk::Align::Center);
+        delay_btn.set_tooltip_text(Some("Insert a timed pause between sidebar actions"));
+        {
+            let live_ref = live_steps.clone();
+            let cb_ref = self.on_multi_steps_changed.clone();
+            let slot_s = slot.to_string();
+            let key_s = state_key.clone();
+            delay_btn.connect_clicked(move |_| {
+                let next = {
+                    let mut st = live_ref.borrow_mut();
+                    st.push(MultiActionStep::Delay { ms: 500 });
+                    st.clone()
+                };
+                if let Some(ref cb) = *cb_ref.borrow() {
+                    cb(slot_s.clone(), key_s.clone(), next, true);
+                }
+            });
+        }
+
+        drop_row.append(&drop_zone);
+        drop_row.append(&delay_btn);
+        self.multi_action_box.append(&drop_row);
         self.multi_action_box.append(&drop_status_lbl);
     }
 

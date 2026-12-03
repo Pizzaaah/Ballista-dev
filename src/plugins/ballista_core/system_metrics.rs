@@ -1992,6 +1992,8 @@ mod tests {
                 current_page_idx: 0,
                 total_pages: 1,
                 current_brightness: 80,
+                device_key: "",
+                available_decks: &[],
             }
         }
 

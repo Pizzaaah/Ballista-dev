@@ -407,7 +407,7 @@ headerbar.ballista-headerbar button.header-store-btn.has-updates:hover {
     border: 1.5px dashed @ballista_border_strong;
     border-radius: 10px;
     padding: 11px 14px;
-    min-width: 340px;
+    min-width: 280px;
     transition: border-color 120ms ease, background-color 120ms ease;
 }
 

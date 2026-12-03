@@ -3,7 +3,6 @@ use crate::native_sdk::plugin::{
     make_row, ActionContext, BallistaAction, ConfigChange, ConfigContext, HostCommand,
     MultiActionStep,
 };
-use crate::plugins::ballista_core::system_metrics::draw_cairo_text;
 use serde_json::json;
 
 const MULTI_MODES: &[&str] = &["Sequential", "Two-State Toggle"];
@@ -100,12 +99,13 @@ impl BallistaAction for MultiActionRunner {
     fn render_visual(&self, cr: &cairo::Context, w: f64, h: f64) -> bool {
         let min_d = w.min(h).max(24.0);
 
-        // Stacked action bars glyph representing a multi-step sequence
+        // Stacked action bars glyph representing a multi-step sequence.
+        // Never bake bottom caption text into Cairo — the editable Appearance Title owns key text.
         let bw = min_d * 0.50;
         let bh = (min_d * 0.075).clamp(4.0, 8.0);
         let gap = bh * 0.85;
         let start_x = (w - bw) / 2.0;
-        let start_y = h * 0.25;
+        let start_y = h * 0.24;
         for i in 0..3 {
             let y = start_y + i as f64 * (bh + gap);
             let alpha = if self.mode_idx == 1 && self.toggle_state == 1 {
@@ -121,29 +121,6 @@ impl BallistaAction for MultiActionRunner {
             cr.rectangle(start_x, y, bw - i as f64 * (bw * 0.12), bh);
             let _ = cr.fill();
         }
-
-        let count = if self.mode_idx == 1 && self.toggle_state == 1 {
-            self.steps_b.len()
-        } else {
-            self.steps_a.len()
-        };
-        let caption = if self.mode_idx == 1 {
-            format!("S{} · {} step{}", self.toggle_state + 1, count, if count == 1 { "" } else { "s" })
-        } else {
-            format!("{} step{}", count, if count == 1 { "" } else { "s" })
-        };
-        let sz = (min_d * 0.13).clamp(8.5, 14.0);
-        draw_cairo_text(
-            cr,
-            &caption,
-            4.0,
-            h - sz * 1.75,
-            sz,
-            (0.84, 0.84, 0.92),
-            true,
-            pango::Alignment::Center,
-            w - 8.0,
-        );
         true
     }
 }

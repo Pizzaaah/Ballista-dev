@@ -2796,6 +2796,17 @@ impl Canvas {
                         caps: action_caps,
                     };
 
+                    let title_editable = native_host_opt
+                        .as_ref()
+                        .map(|h| {
+                            h.is_title_editable(
+                                &action.plugin_id,
+                                &action.action_id,
+                                crate::native_sdk::SlotSurface::Key,
+                            )
+                        })
+                        .unwrap_or(true);
+
                     let (new_top, new_center, new_bottom) = if !app.show_title {
                         (String::new(), String::new(), String::new())
                     } else if app.has_plugin_labels() {
@@ -2804,7 +2815,7 @@ impl Canvas {
                             app.center_label.clone().unwrap_or_default(),
                             app.bottom_label.clone().unwrap_or_default(),
                         )
-                    } else {
+                    } else if title_editable {
                         let title = if app.title.is_empty() {
                             String::new()
                         } else {
@@ -2815,6 +2826,8 @@ impl Canvas {
                             TextVerticalAlign::Center => (String::new(), title, String::new()),
                             TextVerticalAlign::Bottom => (String::new(), String::new(), title),
                         }
+                    } else {
+                        (String::new(), String::new(), String::new())
                     };
 
                     let mut label_dirty = false;

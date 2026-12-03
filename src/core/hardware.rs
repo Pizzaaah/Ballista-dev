@@ -139,6 +139,17 @@ fn draw_key_appearance_labels(
     app: &KeyAppearance,
     elapsed_sec: f64,
 ) -> bool {
+    draw_key_appearance_labels_filtered(cr, w, h, app, elapsed_sec, true)
+}
+
+fn draw_key_appearance_labels_filtered(
+    cr: &Context,
+    w: f64,
+    h: f64,
+    app: &KeyAppearance,
+    elapsed_sec: f64,
+    allow_custom_title: bool,
+) -> bool {
     if !app.show_title {
         return false;
     }
@@ -183,7 +194,7 @@ fn draw_key_appearance_labels(
                 elapsed_sec,
             );
         }
-    } else if app.show_title && !app.title.is_empty() {
+    } else if allow_custom_title && app.show_title && !app.title.is_empty() {
         overflows |= draw_single_line_key_label(
             cr,
             w,
@@ -2020,6 +2031,7 @@ impl HardwareManager {
         appearance: Option<&KeyAppearance>,
         is_active: bool,
         elapsed_sec: f64,
+        allow_custom_title: bool,
     ) -> (Vec<u8>, bool) {
         let mut frame_buf = base_data.to_vec();
         let mut overflows = false;
@@ -2035,8 +2047,14 @@ impl HardwareManager {
                 ) {
                     Ok(surface) => {
                         if let Ok(cr) = Context::new(&surface) {
-                            overflows =
-                                draw_key_appearance_labels(&cr, w as f64, h as f64, app, elapsed_sec);
+                            overflows = draw_key_appearance_labels_filtered(
+                                &cr,
+                                w as f64,
+                                h as f64,
+                                app,
+                                elapsed_sec,
+                                allow_custom_title,
+                            );
                         }
                         frame_buf = surface
                             .take_data()
@@ -2101,6 +2119,7 @@ impl HardwareManager {
             appearance,
             is_active,
             0.0,
+            true,
         );
         encoded
     }
@@ -2815,6 +2834,20 @@ impl HardwareManager {
                     continue;
                 };
 
+                let allow_custom_title = action
+                    .map(|a| {
+                        native_host
+                            .as_ref()
+                            .map(|h| {
+                                h.is_title_editable(
+                                    &a.plugin_id,
+                                    &a.action_id,
+                                    crate::native_sdk::SlotSurface::Key,
+                                )
+                            })
+                            .unwrap_or(true)
+                    })
+                    .unwrap_or(true);
                 let (encoded_0, overflows) = Self::composite_key_frame(
                     kind,
                     kw,
@@ -2824,6 +2857,7 @@ impl HardwareManager {
                     appearance,
                     is_active,
                     0.0,
+                    allow_custom_title,
                 );
 
                 if overflows {
@@ -2883,6 +2917,7 @@ impl HardwareManager {
                                     Some(&app_owned),
                                     true,
                                     elapsed,
+                                    allow_custom_title,
                                 );
                                 match Self::write_key_image_direct(dev_arc_anim.as_ref(), kind, key, &frame_bytes) {
                                     Ok(()) => err_count = 0,
@@ -3587,6 +3622,20 @@ impl HardwareManager {
                 ) else {
                     return;
                 };
+                let allow_custom_title = action
+                    .map(|a| {
+                        native_host
+                            .as_ref()
+                            .map(|h| {
+                                h.is_title_editable(
+                                    &a.plugin_id,
+                                    &a.action_id,
+                                    crate::native_sdk::SlotSurface::Key,
+                                )
+                            })
+                            .unwrap_or(true)
+                    })
+                    .unwrap_or(true);
                 let (encoded_0, overflows) = Self::composite_key_frame(
                     kind,
                     kw,
@@ -3596,6 +3645,7 @@ impl HardwareManager {
                     appearance,
                     is_active,
                     0.0,
+                    allow_custom_title,
                 );
 
                 let key_anim_id = format!("key_{}_{}", dev_path.display(), key);
@@ -3653,6 +3703,7 @@ impl HardwareManager {
                                     Some(&app_owned),
                                     true,
                                     elapsed,
+                                    allow_custom_title,
                                 );
                                 match Self::write_key_image_direct(dev_arc_anim.as_ref(), kind, key, &frame_bytes) {
                                     Ok(()) => err_count = 0,

@@ -103,6 +103,39 @@ impl MainWindow {
         let devices = hardware_manager.borrow().scan_devices();
 
         let initially_locked = PowerMonitor::query_screen_locked_now();
+        {
+            let boot_dev_infos: Vec<crate::native_sdk::DeckDeviceInfo> = {
+                let mut model_counts: HashMap<String, usize> = HashMap::new();
+                for d in &devices {
+                    *model_counts.entry(d.name.clone()).or_insert(0) += 1;
+                }
+                let mut model_indices: HashMap<String, usize> = HashMap::new();
+                devices
+                    .iter()
+                    .map(|d| {
+                        let skey = d.stable_key();
+                        let count = *model_counts.get(&d.name).unwrap_or(&1);
+                        let display_name = if count > 1 {
+                            let idx = model_indices.entry(d.name.clone()).or_insert(0);
+                            *idx += 1;
+                            format!("{} #{}", d.name, idx)
+                        } else {
+                            d.name.clone()
+                        };
+                        let prof = profile_store.active_profile_for(&skey, d.kind);
+                        let page_names = (0..prof.pages.len().max(1))
+                            .map(|i| prof.page_display_name(i))
+                            .collect();
+                        crate::native_sdk::DeckDeviceInfo {
+                            device_key: skey,
+                            display_name,
+                            page_names,
+                        }
+                    })
+                    .collect()
+            };
+            native_host.set_available_decks(boot_dev_infos);
+        }
         let boot_targets: Vec<_> = devices
             .iter()
             .map(|d| {
@@ -839,15 +872,118 @@ impl MainWindow {
                                         InspectorTarget::Dial(d) => page.dial_actions.get_mut(&d),
                                         InspectorTarget::Touchscreen => page.touchscreen_action.as_mut(),
                                     } {
+                                        let was_empty = action.appearance.title.is_empty();
+                                        let next_show = if new_title.is_empty() {
+                                            false
+                                        } else if was_empty {
+                                            true
+                                        } else {
+                                            action.appearance.show_title
+                                        };
                                         action.appearance.title = new_title.clone();
-                                        action.appearance.show_title = !new_title.is_empty();
+                                        action.appearance.show_title = next_show;
                                         for st in action.states.iter_mut() {
                                             st.title = new_title.clone();
-                                            st.show_title = !new_title.is_empty();
+                                            st.show_title = next_show;
                                         }
                                         need_persist = true;
                                         need_full_render = true;
                                         need_single_redraw = true;
+                                    }
+                                }
+                            });
+                        }
+                        HostCommand::SetAutoTitle(new_title) => {
+                            mutate_dev_profile(&mut |prof| {
+                                if let Some(page) = prof.current_page_mut() {
+                                    if let Some(action) = match target {
+                                        InspectorTarget::Key(k) => page.keys.get_mut(&k),
+                                        InspectorTarget::Dial(d) => page.dial_actions.get_mut(&d),
+                                        InspectorTarget::Touchscreen => page.touchscreen_action.as_mut(),
+                                    } {
+                                        if action.appearance.custom_title_override {
+                                            return;
+                                        }
+                                        let was_empty = action.appearance.title.is_empty()
+                                            && !action.appearance.has_plugin_labels();
+                                        let next_show = if new_title.is_empty() {
+                                            false
+                                        } else if was_empty {
+                                            true
+                                        } else {
+                                            action.appearance.show_title
+                                        };
+                                        if action.appearance.title != new_title
+                                            || action.appearance.show_title != next_show
+                                            || action.appearance.has_plugin_labels()
+                                        {
+                                            action.appearance.title = new_title.clone();
+                                            action.appearance.show_title = next_show;
+                                            action.appearance.top_label = None;
+                                            action.appearance.center_label = None;
+                                            action.appearance.bottom_label = None;
+                                            for st in action.states.iter_mut() {
+                                                st.title = new_title.clone();
+                                                st.show_title = next_show;
+                                                st.top_label = None;
+                                                st.center_label = None;
+                                                st.bottom_label = None;
+                                            }
+                                            need_persist = true;
+                                            need_full_render = true;
+                                            need_single_redraw = true;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        HostCommand::SetAutoLabels { top, bottom, title } => {
+                            mutate_dev_profile(&mut |prof| {
+                                if let Some(page) = prof.current_page_mut() {
+                                    if let Some(action) = match target {
+                                        InspectorTarget::Key(k) => page.keys.get_mut(&k),
+                                        InspectorTarget::Dial(d) => page.dial_actions.get_mut(&d),
+                                        InspectorTarget::Touchscreen => page.touchscreen_action.as_mut(),
+                                    } {
+                                        if action.appearance.custom_title_override {
+                                            return;
+                                        }
+                                        let top_clean = top.clone().filter(|s| !s.is_empty());
+                                        let bot_clean = bottom.clone().filter(|s| !s.is_empty());
+                                        let was_empty = action.appearance.title.is_empty()
+                                            && !action.appearance.has_plugin_labels();
+                                        let has_any = top_clean.is_some()
+                                            || bot_clean.is_some()
+                                            || !title.is_empty();
+                                        let next_show = if !has_any {
+                                            false
+                                        } else if was_empty {
+                                            true
+                                        } else {
+                                            action.appearance.show_title
+                                        };
+                                        if action.appearance.top_label != top_clean
+                                            || action.appearance.center_label.is_some()
+                                            || action.appearance.bottom_label != bot_clean
+                                            || action.appearance.title != title
+                                            || action.appearance.show_title != next_show
+                                        {
+                                            action.appearance.top_label = top_clean.clone();
+                                            action.appearance.center_label = None;
+                                            action.appearance.bottom_label = bot_clean.clone();
+                                            action.appearance.title = title.clone();
+                                            action.appearance.show_title = next_show;
+                                            for st in action.states.iter_mut() {
+                                                st.top_label = top_clean.clone();
+                                                st.center_label = None;
+                                                st.bottom_label = bot_clean.clone();
+                                                st.title = title.clone();
+                                                st.show_title = next_show;
+                                            }
+                                            need_persist = true;
+                                            need_full_render = true;
+                                            need_single_redraw = true;
+                                        }
                                     }
                                 }
                             });
@@ -916,20 +1052,130 @@ impl MainWindow {
                                 need_full_hw_sync = true;
                             }
                         }
-                        HostCommand::SwitchPage(nav) => {
-                            let mut changed = false;
-                            mutate_dev_profile(&mut |prof| {
-                                changed = match nav {
-                                    PageNav::Next => prof.next_page(),
-                                    PageNav::Prev => prof.prev_page(),
-                                    PageNav::Index(i) => prof.set_page(i),
-                                };
-                            });
-                            if changed {
-                                need_persist = true;
-                                need_sync_page = true;
-                                need_full_render = true;
-                                need_full_hw_sync = true;
+                        HostCommand::SwitchPage {
+                            nav,
+                            target_device_key,
+                        } => {
+                            let eff_dkey = target_device_key
+                                .filter(|k| !k.is_empty())
+                                .unwrap_or_else(|| device_key.clone());
+                            if eff_dkey == device_key {
+                                let mut changed = false;
+                                mutate_dev_profile(&mut |prof| {
+                                    changed = match nav {
+                                        PageNav::Next => prof.next_page(),
+                                        PageNav::Prev => prof.prev_page(),
+                                        PageNav::Index(i) => prof.set_page(i),
+                                    };
+                                });
+                                if changed {
+                                    need_persist = true;
+                                    need_sync_page = true;
+                                    need_full_render = true;
+                                    need_full_hw_sync = true;
+                                }
+                            } else {
+                                // Cross-device Go to Page: switch page on the targeted deck without disturbing the source deck!
+                                let eff_dev = devs_nat
+                                    .borrow()
+                                    .iter()
+                                    .find(|d| d.stable_key() == eff_dkey)
+                                    .cloned();
+                                if let Some(ref dest_dev) = eff_dev {
+                                    let eff_is_gui = eff_dkey == active_gui_key;
+                                    let mut changed = false;
+                                    let mut updated_prof: Option<Profile> = None;
+                                    if eff_is_gui {
+                                        let mut prof = prof_nat.borrow_mut();
+                                        changed = match nav {
+                                            PageNav::Next => prof.next_page(),
+                                            PageNav::Prev => prof.prev_page(),
+                                            PageNav::Index(i) => prof.set_page(i),
+                                        };
+                                        if changed {
+                                            updated_prof = Some(prof.clone());
+                                        }
+                                    } else {
+                                        let mut prof_list = profs_nat.borrow_mut();
+                                        if let Some(p_idx) = find_profile_idx_for_device(
+                                            &prof_list,
+                                            &act_by_dev_nat.borrow(),
+                                            &eff_dkey,
+                                            dest_dev.kind,
+                                        ) {
+                                            changed = match nav {
+                                                PageNav::Next => prof_list[p_idx].next_page(),
+                                                PageNav::Prev => prof_list[p_idx].prev_page(),
+                                                PageNav::Index(i) => prof_list[p_idx].set_page(i),
+                                            };
+                                            if changed {
+                                                if prof_list[p_idx].id == prof_nat.borrow().id {
+                                                    *prof_nat.borrow_mut() = prof_list[p_idx].clone();
+                                                }
+                                                updated_prof = Some(prof_list[p_idx].clone());
+                                            }
+                                        }
+                                    }
+                                    if changed {
+                                        if let Some(eff_prof) = updated_prof {
+                                            if eff_is_gui {
+                                                persist_nat();
+                                            } else {
+                                                ProfileStore::save_profiles_async(
+                                                    &profs_nat.borrow(),
+                                                    &act_by_dev_nat.borrow(),
+                                                );
+                                            }
+                                            sync_available_decks_snapshot(
+                                                &devs_nat.borrow(),
+                                                &profs_nat.borrow(),
+                                                &act_by_dev_nat.borrow(),
+                                                &active_gui_key,
+                                                &prof_nat.borrow(),
+                                                &nh_nat,
+                                            );
+                                            let eff_p_names: Vec<String> = profs_nat
+                                                .borrow()
+                                                .iter()
+                                                .filter(|p| p.device_kind == dest_dev.kind)
+                                                .map(|p| p.name.clone())
+                                                .collect();
+                                            let eff_b = WindowState::load().brightness_for(&eff_dkey);
+                                            sync_device_runtime(
+                                                &eff_dkey,
+                                                &eff_prof,
+                                                eff_p_names,
+                                                eff_b,
+                                                &pm_nat.borrow(),
+                                                &nh_nat,
+                                            );
+                                            let gui_open = win_nat.is_visible() && win_nat.is_mapped();
+                                            if eff_is_gui {
+                                                hidden_frames_nat.borrow_mut().clear();
+                                                if gui_open {
+                                                    canvas_nat.render_profile_page(&eff_prof);
+                                                    let cur_target = *insp_nat.current_target.borrow();
+                                                    insp_nat.set_key_action(get_target_ref(&eff_prof, cur_target));
+                                                } else {
+                                                    stale_nat.set(true);
+                                                }
+                                            }
+                                            let eff_sleeping = sleep_nat
+                                                .borrow()
+                                                .get(&eff_dkey)
+                                                .copied()
+                                                .unwrap_or(false);
+                                            if !eff_sleeping && !sys_sleep_nat.get() {
+                                                hw_nat.borrow().sync_hardware_page(
+                                                    &dest_dev.dev_path,
+                                                    &eff_dkey,
+                                                    dest_dev.kind,
+                                                    &eff_prof,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         HostCommand::SwitchProfile(target_name) => {
@@ -957,6 +1203,14 @@ impl MainWindow {
                                     .position(|n| n == &next_p.name)
                                     .unwrap_or(0);
                                 ProfileStore::save_profiles_async(&profs_b, &act_by_dev_nat.borrow());
+                                sync_available_decks_snapshot(
+                                    &devs_nat.borrow(),
+                                    &profs_b,
+                                    &act_by_dev_nat.borrow(),
+                                    &active_gui_key,
+                                    &prof_nat.borrow(),
+                                    &nh_nat,
+                                );
                                 drop(profs_b);
                                 if is_gui_deck {
                                     hdr_nat.update_profiles(&p_names, sel_pos);
@@ -1053,10 +1307,12 @@ impl MainWindow {
                                         }
                                         action.appearance.title = picked.name.clone();
                                         action.appearance.show_title = true;
+                                        action.appearance.custom_title_override = false;
                                         action.appearance.icon_path = resolved_icon.clone();
                                         for st in action.states.iter_mut() {
                                             st.title = picked.name.clone();
                                             st.show_title = true;
+                                            st.custom_title_override = false;
                                             st.icon_path = resolved_icon.clone();
                                         }
                                     }
@@ -1105,9 +1361,11 @@ impl MainWindow {
                                                 action.raw_settings.insert("file_path".into(), serde_json::json!(p_str));
                                                 action.appearance.title = label.clone();
                                                 action.appearance.show_title = true;
+                                                action.appearance.custom_title_override = false;
                                                 for st in action.states.iter_mut() {
                                                     st.title = label.clone();
                                                     st.show_title = true;
+                                                    st.custom_title_override = false;
                                                 }
                                             }
                                         }
@@ -1325,7 +1583,15 @@ impl MainWindow {
                                 "prev" => PageNav::Prev,
                                 num => PageNav::Index(num.parse::<usize>().unwrap_or(1).saturating_sub(1)),
                             };
-                            disp_multi(dkey, "multi".into(), vec![HostCommand::SwitchPage(nav)], None);
+                            disp_multi(
+                                dkey,
+                                "multi".into(),
+                                vec![HostCommand::SwitchPage {
+                                    nav,
+                                    target_device_key: None,
+                                }],
+                                None,
+                            );
                         }
                         MultiActionStep::Brightness { percent } => {
                             disp_multi(
@@ -1763,10 +2029,15 @@ impl MainWindow {
 
                 if is_native {
                     if let Some(desc) = nh_assign.find_descriptor(&sel.plugin_id, &sel.action_id) {
-                        action.appearance.title = desc.default_title.clone();
-                        action.appearance.show_title = !desc.default_title.is_empty();
+                        if desc.title_editable.supports(target_surface) {
+                            action.appearance.title = desc.default_title.clone();
+                            action.appearance.show_title = !desc.default_title.is_empty();
+                        } else {
+                            action.appearance.title.clear();
+                            action.appearance.show_title = false;
+                        }
                         if let Some(st) = action.states.first_mut() {
-                            st.title = desc.default_title;
+                            st.title = action.appearance.title.clone();
                             st.show_title = action.appearance.show_title;
                         }
                     }
@@ -3257,6 +3528,14 @@ impl MainWindow {
                 insp_cur.set_active_device_key(&dev_key);
                 hdr.update_profiles(&p_names, selected_pos);
                 let prof = p_cur.borrow();
+                sync_available_decks_snapshot(
+                    &d_cur.borrow(),
+                    &profs.borrow(),
+                    &act_by_dev.borrow(),
+                    &dev_key,
+                    &prof,
+                    &nh_cur,
+                );
                 let cur_b = WindowState::load().brightness_for(&dev_key);
                 sync_device_runtime(
                     &dev_key,
@@ -3485,6 +3764,17 @@ impl MainWindow {
                 let active_keys: std::collections::HashSet<String> =
                     new_devs.iter().map(|d| d.stable_key()).collect();
                 nh_r.retain_devices(&active_keys);
+                {
+                    let gui_key = active_device_key_for(&devs_r, &act_idx_r, prof_r.borrow().device_kind);
+                    sync_available_decks_snapshot(
+                        &new_devs,
+                        &profs_r.borrow(),
+                        &act_map_r.borrow(),
+                        &gui_key,
+                        &prof_r.borrow(),
+                        &nh_r,
+                    );
+                }
 
                 let st = WindowState::load();
                 let profs_snap = profs_r.borrow().clone();
@@ -3909,6 +4199,7 @@ impl MainWindow {
         // ===================== Connect Pagination Actions =====================
         let prof_page_add = profile.clone();
         let profs_page_add = profiles.clone();
+        let active_by_device_page_add = active_by_device.clone();
         let canvas_page_add = canvas.clone();
         let insp_page_add = inspector.clone();
         let pm_page_add = plugin_manager.clone();
@@ -3935,6 +4226,14 @@ impl MainWindow {
                 .map(|pr| pr.name.clone())
                 .collect();
             let cur_b = WindowState::load().brightness_for(&dkey);
+            sync_available_decks_snapshot(
+                &devs_page_add.borrow(),
+                &profs_page_add.borrow(),
+                &active_by_device_page_add.borrow(),
+                &dkey,
+                &p,
+                &nh_page_add,
+            );
             sync_device_runtime(&dkey, &p, p_names, cur_b, &pm_page_add.borrow(), &nh_page_add);
             canvas_page_add.render_profile_page(&p);
             let cur_target = *insp_page_add.current_target.borrow();
@@ -3946,6 +4245,7 @@ impl MainWindow {
 
         let prof_page_del = profile.clone();
         let profs_page_del = profiles.clone();
+        let active_by_device_page_del = active_by_device.clone();
         let canvas_page_del = canvas.clone();
         let insp_page_del = inspector.clone();
         let pm_page_del = plugin_manager.clone();
@@ -3972,6 +4272,14 @@ impl MainWindow {
                 .map(|pr| pr.name.clone())
                 .collect();
             let cur_b = WindowState::load().brightness_for(&dkey);
+            sync_available_decks_snapshot(
+                &devs_page_del.borrow(),
+                &profs_page_del.borrow(),
+                &active_by_device_page_del.borrow(),
+                &dkey,
+                &p,
+                &nh_page_del,
+            );
             sync_device_runtime(&dkey, &p, p_names, cur_b, &pm_page_del.borrow(), &nh_page_del);
             canvas_page_del.render_profile_page(&p);
             let cur_target = *insp_page_del.current_target.borrow();
@@ -4031,6 +4339,7 @@ impl MainWindow {
         let persist_title = persist_profiles.clone();
 
         let insp_ui_title = inspector.clone();
+        let nh_title = native_host.clone();
         inspector.title_entry.connect_changed(move |entry| {
             if insp_updating_title.get() {
                 return;
@@ -4040,21 +4349,60 @@ impl MainWindow {
             let st = insp_ui_title.selected_state_idx.get();
             let mut show_now = true;
             let mut align_now = TextVerticalAlign::Bottom;
+            let mut folder_sync: Option<String> = None;
             {
                 let mut prof = prof_title.borrow_mut();
                 if let Some(page) = prof.current_page_mut() {
                     mutate_target_appearance(page, target, st, |app| {
+                        let was_empty = app.title.is_empty();
                         app.title = text.clone();
                         app.top_label = None;
                         app.center_label = None;
                         app.bottom_label = None;
                         app.custom_title_override = true;
+                        if was_empty && !app.show_title && !text.is_empty() {
+                            app.show_title = true;
+                        }
                         show_now = app.show_title;
                         align_now = app.vertical_align;
                     });
+                    if let Some(act) = match target {
+                        InspectorTarget::Key(k) => page.keys.get_mut(&k),
+                        InspectorTarget::Dial(d) => page.dial_actions.get_mut(&d),
+                        InspectorTarget::Touchscreen => page.touchscreen_action.as_mut(),
+                    } {
+                        if act.action_id == "ballista.folder" {
+                            let clean = if text.trim().is_empty() {
+                                "Folder".to_string()
+                            } else {
+                                text.clone()
+                            };
+                            act.raw_settings
+                                .insert("folder_name".into(), serde_json::json!(clean));
+                            act.parameters.insert("folder_name".into(), clean.clone());
+                            folder_sync = Some(clean);
+                        }
+                    }
                 }
             }
+            if let Some(fname) = folder_sync {
+                let dkey = active_device_key_for(&devs_title, &act_title, prof_title.borrow().device_kind);
+                let slot = format_target_slot(target);
+                let mut upd = HashMap::new();
+                upd.insert("folder_name".into(), serde_json::json!(fname));
+                let _ = nh_title.update_slot_settings(&dkey, &slot, upd);
+            }
             persist_title();
+            insp_ui_title.title_toggle_btn.set_icon_name(if show_now {
+                "view-reveal-symbolic"
+            } else {
+                "view-conceal-symbolic"
+            });
+            insp_ui_title.title_toggle_btn.set_tooltip_text(Some(if show_now {
+                "Hide Title on Key"
+            } else {
+                "Show Title on Key"
+            }));
             insp_ui_title.preview_top_label.set_text("");
             insp_ui_title.preview_top_label.set_visible(false);
             insp_ui_title.preview_center_label.set_text("");
@@ -5434,6 +5782,51 @@ fn destroy_multi_action_virtual_slots(
             }
         }
     }
+}
+
+fn sync_available_decks_snapshot(
+    devices: &[ConnectedDevice],
+    profiles: &[Profile],
+    active_by_device: &HashMap<String, String>,
+    gui_device_key: &str,
+    gui_profile: &Profile,
+    native_host: &NativePluginHost,
+) {
+    let mut model_counts: HashMap<String, usize> = HashMap::new();
+    for d in devices {
+        *model_counts.entry(d.name.clone()).or_insert(0) += 1;
+    }
+    let mut model_indices: HashMap<String, usize> = HashMap::new();
+    let mut infos = Vec::with_capacity(devices.len());
+    for d in devices {
+        let skey = d.stable_key();
+        let count = *model_counts.get(&d.name).unwrap_or(&1);
+        let display_name = if count > 1 {
+            let idx = model_indices.entry(d.name.clone()).or_insert(0);
+            *idx += 1;
+            format!("{} #{}", d.name, idx)
+        } else {
+            d.name.clone()
+        };
+        let prof_ref: Option<&Profile> = if skey == gui_device_key {
+            Some(gui_profile)
+        } else {
+            find_profile_idx_for_device(profiles, active_by_device, &skey, d.kind)
+                .and_then(|idx| profiles.get(idx))
+        };
+        let page_names: Vec<String> = match prof_ref {
+            Some(p) if !p.pages.is_empty() => (0..p.pages.len())
+                .map(|i| p.page_display_name(i))
+                .collect(),
+            _ => vec!["Page 1".to_string()],
+        };
+        infos.push(crate::native_sdk::DeckDeviceInfo {
+            device_key: skey,
+            display_name,
+            page_names,
+        });
+    }
+    native_host.set_available_decks(infos);
 }
 
 fn sync_device_runtime(

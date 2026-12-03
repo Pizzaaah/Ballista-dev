@@ -44,6 +44,11 @@ impl Default for TargetCaps {
 }
 
 impl TargetCaps {
+    pub const NONE: Self = Self {
+        keys: false,
+        dials: false,
+        touchscreen: false,
+    };
     pub const KEYS_ONLY: Self = Self {
         keys: true,
         dials: false,
@@ -97,6 +102,10 @@ pub struct ActionDescriptor {
     pub icon_name: String,
     pub caps: TargetCaps,
     pub default_title: String,
+    /// Declares which hardware surfaces expose editable Appearance title controls for this action.
+    /// Live self-rendered widgets (System Metrics, Clock, Media, Timer, native Dial cards) set `TargetCaps::NONE`
+    /// or `TargetCaps::KEYS_ONLY` so dead or colliding title inputs are cleanly hidden.
+    pub title_editable: TargetCaps,
     /// If true, the action appears in the sidebar catalog; internal actions (like folder Back) set false.
     pub show_in_sidebar: bool,
 }
@@ -223,6 +232,13 @@ impl MultiActionStep {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeckDeviceInfo {
+    pub device_key: String,
+    pub display_name: String,
+    pub page_names: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum HostCommand {
     SetLabel {
@@ -236,13 +252,26 @@ pub enum HostCommand {
         icon_name: Option<String>,
     },
     SetTitle(String),
+    /// Updates the action's default title only when the user has not manually customized it.
+    SetAutoTitle(String),
+    /// Updates dual top/bottom automatic labels (e.g. Device Name + Page #) only when the user
+    /// has not manually customized the key title.
+    SetAutoLabels {
+        top: Option<String>,
+        bottom: Option<String>,
+        title: String,
+    },
     SetBackgroundColor(Option<String>),
     EnterFolder {
         folder_id: String,
         folder_name: String,
     },
     ExitFolder,
-    SwitchPage(PageNav),
+    SwitchPage {
+        nav: PageNav,
+        /// Optional target deck `stable_key()`. When `None`, switches pages on the deck that fired the action.
+        target_device_key: Option<String>,
+    },
     SwitchProfile(String),
     SetBrightness(BrightnessOp),
     ToggleSleep,
@@ -276,6 +305,8 @@ pub struct ConfigContext<'a> {
     pub current_page_idx: usize,
     pub total_pages: usize,
     pub current_brightness: u8,
+    pub device_key: &'a str,
+    pub available_decks: &'a [DeckDeviceInfo],
 }
 
 impl<'a> ConfigContext<'a> {
@@ -322,6 +353,8 @@ pub struct ActionContext<'a> {
     pub current_page_idx: usize,
     pub total_pages: usize,
     pub current_brightness: u8,
+    pub device_key: &'a str,
+    pub available_decks: &'a [DeckDeviceInfo],
     pub commands: Vec<HostCommand>,
 }
 
@@ -335,6 +368,31 @@ impl<'a> ActionContext<'a> {
         total_pages: usize,
         current_brightness: u8,
     ) -> Self {
+        Self::with_decks(
+            slot,
+            settings,
+            available_profiles,
+            active_profile_name,
+            current_page_idx,
+            total_pages,
+            current_brightness,
+            "",
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_decks(
+        slot: &'a str,
+        settings: &'a mut HashMap<String, Value>,
+        available_profiles: &'a [String],
+        active_profile_name: &'a str,
+        current_page_idx: usize,
+        total_pages: usize,
+        current_brightness: u8,
+        device_key: &'a str,
+        available_decks: &'a [DeckDeviceInfo],
+    ) -> Self {
         Self {
             slot,
             surface: SlotSurface::from_slot(slot),
@@ -344,6 +402,8 @@ impl<'a> ActionContext<'a> {
             current_page_idx,
             total_pages: total_pages.max(1),
             current_brightness,
+            device_key,
+            available_decks,
             commands: Vec::new(),
         }
     }
