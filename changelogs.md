@@ -1,5 +1,10 @@
 # Changelogs
 
+## 0.1.8
+- Added **Custom Page Naming & Per-Page Locking**: rename pages directly from the centered Page Name & Lock pill in the Property Inspector header (defaulting to `Page 1`, `Page 2`, …) and lock individual pages — including nested Folders — against accidental edits, drag-and-drop moves, clears, or page deletion while keeping live hardware execution intact. Locked page chips highlight in red with explanatory hover tooltips.
+- Added cross-device **Deck Control → Go to Page** targeting: pick any connected Stream Deck and strictly its existing created pages, with automatic top (Device Name) and bottom (Custom Page Name) labels that live-sync across all connected decks on page rename, addition, or deletion. Custom page names also propagate to `Page Switcher` dials, `Multi-Action → SwitchPage`, and Folder breadcrumbs.
+- Added **surface-aware editable titles** and streamlined **Multi-Action** editing: Appearance title/typography controls now appear only on actions with editable titles (hiding them on live widgets like System Metrics, Clock, Media, Timer, and native Dial cards), **Launcher** auto-updates its editable title on app/file selection, and Multi-Action uses sidebar drag-and-drop plus `+ Delay`.
+
 ## 0.1.7
 - Added full **Multi-Action** sidebar drag-and-drop: drag both built-in actions and any native/StreamController plugin action directly from the sidebar into a Multi-Action sequence (or onto an existing step card to insert at that position), reorder steps via drag handles or ↑/↓ buttons, and configure dropped plugin steps through a live settings modal with focus-preserving inline editing.
 - Added an **available plugin updates indicator** on the Header Bar Store icon: tints the icon in Ballista's Updates Available amber with a top-right numeric badge (`1`–`9+`) and lists pending plugin updates in the hover tooltip via silent background checks (startup, periodic 4-hour refresh, and instant sync after installing/updating/removing plugins).

@@ -605,6 +605,9 @@ impl MainWindow {
         let persist_param = persist_profiles.clone();
 
         *inspector.on_parameter_changed.borrow_mut() = Some(std::boxed::Box::new(move |key, val| {
+            if prof_param.borrow().is_current_page_locked() {
+                return;
+            }
             let target = *insp_param.current_target.borrow();
             let mut appearance_affected = false;
             let mut settings_json = HashMap::new();
@@ -1156,6 +1159,7 @@ impl MainWindow {
                                                     canvas_nat.render_profile_page(&eff_prof);
                                                     let cur_target = *insp_nat.current_target.borrow();
                                                     insp_nat.set_key_action(get_target_ref(&eff_prof, cur_target));
+                                                    insp_nat.sync_page_header(&eff_prof);
                                                 } else {
                                                     stale_nat.set(true);
                                                 }
@@ -1465,6 +1469,7 @@ impl MainWindow {
                                 canvas_nat.render_profile_page(&dev_prof);
                                 let cur_target = *insp_nat.current_target.borrow();
                                 insp_nat.set_key_action(get_target_ref(&dev_prof, cur_target));
+                                insp_nat.sync_page_header(&dev_prof);
                             } else {
                                 stale_nat.set(true);
                             }
@@ -1731,6 +1736,9 @@ impl MainWindow {
             let persist_ms = persist_profiles.clone();
             inspector.on_multi_steps_changed.borrow_mut().replace(std::boxed::Box::new(
                 move |slot, state_key, mut steps, rebuild_ui| {
+                    if prof_ms.borrow().is_current_page_locked() {
+                        return;
+                    }
                     // Ensure every PluginAction step carries a stable unique step_id
                     for st in &mut steps {
                         if let MultiActionStep::PluginAction { step_id, .. } = st {
@@ -1846,6 +1854,9 @@ impl MainWindow {
                 .on_configure_multi_step
                 .borrow_mut()
                 .replace(std::boxed::Box::new(move |req| {
+                    if prof_cfg.borrow().is_current_page_locked() {
+                        return;
+                    }
                     let dkey = active_device_key_for(
                         &devs_cfg,
                         &act_cfg,
@@ -1883,6 +1894,9 @@ impl MainWindow {
         let act_row = active_device_idx.clone();
         let prof_row = profile.clone();
         inspector.on_config_row_changed.borrow_mut().replace(std::boxed::Box::new(move |slot, index, selected, active, text, color, value| {
+            if prof_row.borrow().is_current_page_locked() {
+                return;
+            }
             let dkey = active_device_key_for(&devs_row, &act_row, prof_row.borrow().device_kind);
             if nh_row.has_slot(&dkey, &slot) {
                 let (cmds, updated) = nh_row.on_config_changed(
@@ -1918,6 +1932,9 @@ impl MainWindow {
         let act_btn = active_device_idx.clone();
         let prof_btn = profile.clone();
         inspector.on_config_button_clicked.borrow_mut().replace(std::boxed::Box::new(move |slot, index| {
+            if prof_btn.borrow().is_current_page_locked() {
+                return;
+            }
             let dkey = active_device_key_for(&devs_btn, &act_btn, prof_btn.borrow().device_kind);
             if nh_btn.has_slot(&dkey, &slot) {
                 let (cmds, updated) = nh_btn.on_button_clicked(&dkey, &slot, index);
@@ -1944,6 +1961,9 @@ impl MainWindow {
             let persist_assign = persist_profiles.clone();
 
             Rc::new(move |mut target, sel, mut select_in_ui| {
+                if prof_assign.borrow().is_current_page_locked() {
+                    return;
+                }
                 // Enforce Action Button Type Exclusivity (`TargetCaps`):
                 // - Direct drag-and-drop onto an incompatible slot is refused cleanly.
                 // - Right-click "Add" auto-targets a compatible slot on the active deck when available.
@@ -2999,6 +3019,7 @@ impl MainWindow {
         *inspector.current_key_idx.borrow_mut() = Some(0);
         let prof_init = profile.borrow();
         inspector.set_key_action(prof_init.current_page().and_then(|p| p.keys.get(&0)));
+        inspector.sync_page_header(&prof_init);
         drop(prof_init);
 
         // Wire canvas button click handlers
@@ -3389,6 +3410,7 @@ impl MainWindow {
                                 canvas_hw.render_profile_page(&p_imm);
                                 let cur_target = *inspector_hw.current_target.borrow();
                                 inspector_hw.set_key_action(get_target_ref(&p_imm, cur_target));
+                                inspector_hw.sync_page_header(&p_imm);
                                 Self::sync_hardware(&devs_hw, *act_hw.borrow(), &hwm_hw, &p_imm);
                                 persist_hw();
                             } else {
@@ -3548,6 +3570,7 @@ impl MainWindow {
                 c_cur.render_profile_page(&prof);
                 let cur_target = *insp_cur.current_target.borrow();
                 insp_cur.set_key_action(get_target_ref(&prof, cur_target));
+                insp_cur.sync_page_header(&prof);
                 if push_to_hw {
                     Self::sync_hardware(&d_cur, cur_idx, &h_cur, &prof);
                 }
@@ -3875,6 +3898,7 @@ impl MainWindow {
                     canvas_map.render_profile_page(&prof);
                     let cur_target = *insp_map.current_target.borrow();
                     insp_map.set_key_action(get_target_ref(&prof, cur_target));
+                    insp_map.sync_page_header(&prof);
 
                     let stashed: Vec<(String, (std::sync::Arc<Vec<u8>>, u32, u32))> =
                         hidden_frames_map.borrow_mut().drain().collect();
@@ -4207,6 +4231,7 @@ impl MainWindow {
         let hw_page_add = hardware_manager.clone();
         let devs_page_add = connected_devices.clone();
         let act_page_add = active_device_idx.clone();
+        let disp_page_add = dispatch_native.clone();
         let persist_page_add = persist_profiles.clone();
 
         canvas.add_page_btn.connect_clicked(move |_| {
@@ -4238,9 +4263,13 @@ impl MainWindow {
             canvas_page_add.render_profile_page(&p);
             let cur_target = *insp_page_add.current_target.borrow();
             insp_page_add.set_key_action(get_target_ref(&p, cur_target));
+            insp_page_add.sync_page_header(&p);
             Self::sync_hardware(&devs_page_add, *act_page_add.borrow(), &hw_page_add, &p);
             drop(p);
             persist_page_add();
+            for (dk, sl, cmds) in nh_page_add.refresh_action_across_decks("ballista.deck_control") {
+                disp_page_add(dk, sl, cmds, None);
+            }
         });
 
         let prof_page_del = profile.clone();
@@ -4253,6 +4282,7 @@ impl MainWindow {
         let hw_page_del = hardware_manager.clone();
         let devs_page_del = connected_devices.clone();
         let act_page_del = active_device_idx.clone();
+        let disp_page_del = dispatch_native.clone();
         let persist_page_del = persist_profiles.clone();
 
         canvas.remove_page_btn.connect_clicked(move |_| {
@@ -4263,30 +4293,48 @@ impl MainWindow {
             if !removed {
                 return;
             }
-            let p = prof_page_del.borrow();
-            let dkey = active_device_key_for(&devs_page_del, &act_page_del, p.device_kind);
-            let p_names: Vec<String> = profs_page_del
-                .borrow()
-                .iter()
-                .filter(|pr| pr.device_kind == p.device_kind)
-                .map(|pr| pr.name.clone())
-                .collect();
-            let cur_b = WindowState::load().brightness_for(&dkey);
-            sync_available_decks_snapshot(
-                &devs_page_del.borrow(),
-                &profs_page_del.borrow(),
-                &active_by_device_page_del.borrow(),
-                &dkey,
-                &p,
-                &nh_page_del,
-            );
-            sync_device_runtime(&dkey, &p, p_names, cur_b, &pm_page_del.borrow(), &nh_page_del);
-            canvas_page_del.render_profile_page(&p);
-            let cur_target = *insp_page_del.current_target.borrow();
-            insp_page_del.set_key_action(get_target_ref(&p, cur_target));
-            Self::sync_hardware(&devs_page_del, *act_page_del.borrow(), &hw_page_del, &p);
-            drop(p);
+            let dkey = {
+                let p = prof_page_del.borrow();
+                let dkey = active_device_key_for(&devs_page_del, &act_page_del, p.device_kind);
+                let p_names: Vec<String> = profs_page_del
+                    .borrow()
+                    .iter()
+                    .filter(|pr| pr.device_kind == p.device_kind)
+                    .map(|pr| pr.name.clone())
+                    .collect();
+                let cur_b = WindowState::load().brightness_for(&dkey);
+                sync_available_decks_snapshot(
+                    &devs_page_del.borrow(),
+                    &profs_page_del.borrow(),
+                    &active_by_device_page_del.borrow(),
+                    &dkey,
+                    &p,
+                    &nh_page_del,
+                );
+                sync_device_runtime(&dkey, &p, p_names, cur_b, &pm_page_del.borrow(), &nh_page_del);
+                canvas_page_del.render_profile_page(&p);
+                let cur_target = *insp_page_del.current_target.borrow();
+                insp_page_del.set_key_action(get_target_ref(&p, cur_target));
+                insp_page_del.sync_page_header(&p);
+                Self::sync_hardware(&devs_page_del, *act_page_del.borrow(), &hw_page_del, &p);
+                dkey
+            };
             persist_page_del();
+            for (dk, sl, cmds) in nh_page_del.refresh_action_across_decks("ballista.deck_control") {
+                disp_page_del(dk, sl, cmds, None);
+            }
+            let decks_snap = nh_page_del.available_decks_snapshot();
+            let bg_changed = sync_go_to_page_labels_across_profiles(
+                &devs_page_del.borrow(),
+                &dkey,
+                &mut prof_page_del.borrow_mut(),
+                &mut profs_page_del.borrow_mut(),
+                &active_by_device_page_del.borrow(),
+                &decks_snap,
+            );
+            if bg_changed {
+                persist_page_del();
+            }
         });
 
         let prof_page_sel = profile.clone();
@@ -4321,10 +4369,105 @@ impl MainWindow {
             canvas_page_sel.render_profile_page(&p);
             let cur_target = *insp_page_sel.current_target.borrow();
             insp_page_sel.set_key_action(get_target_ref(&p, cur_target));
+            insp_page_sel.sync_page_header(&p);
             Self::sync_hardware(&devs_page_sel, *act_page_sel.borrow(), &hw_page_sel, &p);
             drop(p);
             persist_page_sel();
         });
+
+        // Page Rename Bar: updates current page name, refreshes Go to Page keys & Page Switcher dials across ALL connected decks
+        {
+            let prof_ren = profile.clone();
+            let profs_ren = profiles.clone();
+            let active_by_dev_ren = active_by_device.clone();
+            let canvas_ren = canvas.clone();
+            let insp_ren = inspector.clone();
+            let nh_ren = native_host.clone();
+            let devs_ren = connected_devices.clone();
+            let act_ren = active_device_idx.clone();
+            let disp_ren = dispatch_native.clone();
+            let persist_ren = persist_profiles.clone();
+
+            inspector.set_page_renamed_callback(move |new_name| {
+                let renamed = {
+                    let mut p = prof_ren.borrow_mut();
+                    p.rename_current_page(&new_name)
+                };
+                if !renamed {
+                    return;
+                }
+                persist_ren();
+                let dkey = {
+                    let p = prof_ren.borrow();
+                    let dkey = active_device_key_for(&devs_ren, &act_ren, p.device_kind);
+                    sync_available_decks_snapshot(
+                        &devs_ren.borrow(),
+                        &profs_ren.borrow(),
+                        &active_by_dev_ren.borrow(),
+                        &dkey,
+                        &p,
+                        &nh_ren,
+                    );
+                    canvas_ren.refresh_page_metadata(&p);
+                    dkey
+                };
+
+                // 1. Live-refresh all active Deck Control keys & Page Switcher dials across ALL connected Stream Decks
+                for (dk, sl, cmds) in nh_ren.refresh_action_across_decks("ballista.deck_control") {
+                    disp_ren(dk, sl, cmds, None);
+                }
+
+                // 2. Keep Go to Page auto-labels synchronized on non-active pages & folders too
+                let decks_snap = nh_ren.available_decks_snapshot();
+                let bg_changed = sync_go_to_page_labels_across_profiles(
+                    &devs_ren.borrow(),
+                    &dkey,
+                    &mut prof_ren.borrow_mut(),
+                    &mut profs_ren.borrow_mut(),
+                    &active_by_dev_ren.borrow(),
+                    &decks_snap,
+                );
+                if bg_changed {
+                    persist_ren();
+                }
+
+                // 3. Patch open Property Inspector Target Page dropdowns in-place (focus-safe!)
+                let cur_target = *insp_ren.current_target.borrow();
+                let cur_slot = format_target_slot(cur_target);
+                let p = prof_ren.borrow();
+                if let Some(act) = get_target_ref(&p, cur_target) {
+                    if act.action_id == "ballista.deck_control" {
+                        if let Some(rows) = nh_ren.config_rows(&dkey, &cur_slot) {
+                            insp_ren.render_live_config_rows(&cur_slot, &rows);
+                        }
+                    } else if act.action_id == "ballista.multi_action" {
+                        insp_ren.render_multi_action_editor(&cur_slot, act);
+                    }
+                }
+            });
+        }
+
+        // Page Lock Toggle Button: switches circular chip <-> Cairo padlock chip and locks/unlocks all edits & deletion
+        {
+            let prof_lock = profile.clone();
+            let canvas_lock = canvas.clone();
+            let insp_lock = inspector.clone();
+            let persist_lock = persist_profiles.clone();
+
+            inspector.set_page_lock_toggled_callback(move |locked| {
+                let changed = {
+                    let mut p = prof_lock.borrow_mut();
+                    p.set_current_page_locked(locked)
+                };
+                if !changed {
+                    return;
+                }
+                persist_lock();
+                let p = prof_lock.borrow();
+                canvas_lock.render_profile_page(&p);
+                insp_lock.sync_page_header(&p);
+            });
+        }
 
         // ===================== Connect Inspector Controls =====================
 
@@ -5082,6 +5225,9 @@ impl MainWindow {
         let persist_del = persist_profiles.clone();
 
         inspector.delete_button.connect_clicked(move |_| {
+            if prof_del_key.borrow().is_current_page_locked() {
+                return;
+            }
             let target = *insp_del_key.current_target.borrow();
             // Protect a Folder's internal Back navigation key from accidental deletion
             let is_protected_back = {
@@ -5144,7 +5290,8 @@ impl MainWindow {
                 let target = *insp_kb.current_target.borrow();
                 let eligible = {
                     let prof = prof_kb.borrow();
-                    can_keyboard_delete_target(target, get_target_ref(&prof, target))
+                    !prof.is_current_page_locked()
+                        && can_keyboard_delete_target(target, get_target_ref(&prof, target))
                 };
                 if eligible && insp_kb.delete_button.is_sensitive() {
                     insp_kb.delete_button.emit_clicked();
@@ -5179,6 +5326,9 @@ impl MainWindow {
             let persist_mv = persist_profiles.clone();
 
             canvas.set_slot_moved_callback(move |from, to| {
+                if prof_mv.borrow().is_current_page_locked() {
+                    return;
+                }
                 if from == to
                     || matches!(from, InspectorTarget::Touchscreen)
                     || matches!(to, InspectorTarget::Touchscreen)
@@ -5632,6 +5782,7 @@ impl MainWindow {
                 can_swipe.render_profile_page(&p_imm);
                 let cur_target = *insp_swipe.current_target.borrow();
                 insp_swipe.set_key_action(get_target_ref(&p_imm, cur_target));
+                insp_swipe.sync_page_header(&p_imm);
                 Self::sync_hardware(&devs_swipe, *act_swipe.borrow(), &hw_swipe, &p_imm);
             });
             touch_overlay.add_controller(swipe_gesture);
@@ -5827,6 +5978,122 @@ fn sync_available_decks_snapshot(
         });
     }
     native_host.set_available_decks(infos);
+}
+
+fn sync_go_to_page_labels_in_page(
+    page: &mut crate::models::Page,
+    owner_device_key: &str,
+    decks: &[crate::native_sdk::DeckDeviceInfo],
+) -> bool {
+    let mut changed = false;
+    for action in page.keys.values_mut() {
+        if action.action_id != "ballista.deck_control" || action.appearance.custom_title_override {
+            continue;
+        }
+        let merged = action.merged_settings_json();
+        let mode = merged
+            .get("mode")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            })
+            .unwrap_or(0);
+        if mode != 2 {
+            continue;
+        }
+        let target_dev_key = merged
+            .get("target_device_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let eff_key = if target_dev_key.is_empty() {
+            owner_device_key
+        } else {
+            target_dev_key
+        };
+        let Some(deck_info) = decks.iter().find(|d| d.device_key == eff_key) else {
+            continue;
+        };
+        let target_page = merged
+            .get("target_page")
+            .and_then(|v| {
+                v.as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            })
+            .unwrap_or(1.0)
+            .round()
+            .max(1.0) as usize;
+        let page_idx = target_page
+            .saturating_sub(1)
+            .min(deck_info.page_names.len().saturating_sub(1));
+        let page_label = deck_info
+            .page_names
+            .get(page_idx)
+            .cloned()
+            .unwrap_or_else(|| format!("Page {target_page}"));
+        let dev_label = deck_info.display_name.clone();
+        let combined_title = format!("{dev_label} · {page_label}");
+        let top_opt = Some(dev_label);
+        let bot_opt = Some(page_label);
+
+        if action.appearance.top_label != top_opt
+            || action.appearance.center_label.is_some()
+            || action.appearance.bottom_label != bot_opt
+            || action.appearance.title != combined_title
+        {
+            action.appearance.top_label = top_opt.clone();
+            action.appearance.center_label = None;
+            action.appearance.bottom_label = bot_opt.clone();
+            action.appearance.title = combined_title.clone();
+            for st in action.states.iter_mut() {
+                st.top_label = top_opt.clone();
+                st.center_label = None;
+                st.bottom_label = bot_opt.clone();
+                st.title = combined_title.clone();
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn sync_go_to_page_labels_in_profile(
+    profile: &mut Profile,
+    owner_device_key: &str,
+    decks: &[crate::native_sdk::DeckDeviceInfo],
+) -> bool {
+    let mut changed = false;
+    for page in &mut profile.pages {
+        changed |= sync_go_to_page_labels_in_page(page, owner_device_key, decks);
+    }
+    for folder in profile.folders.values_mut() {
+        changed |= sync_go_to_page_labels_in_page(folder, owner_device_key, decks);
+    }
+    changed
+}
+
+fn sync_go_to_page_labels_across_profiles(
+    devices: &[ConnectedDevice],
+    gui_device_key: &str,
+    gui_profile: &mut Profile,
+    profiles: &mut [Profile],
+    active_by_device: &HashMap<String, String>,
+    decks: &[crate::native_sdk::DeckDeviceInfo],
+) -> bool {
+    let mut changed = sync_go_to_page_labels_in_profile(gui_profile, gui_device_key, decks);
+    for dev in devices {
+        let skey = dev.stable_key();
+        if let Some(p_idx) = find_profile_idx_for_device(profiles, active_by_device, &skey, dev.kind)
+        {
+            if profiles[p_idx].id == gui_profile.id {
+                if changed {
+                    profiles[p_idx] = gui_profile.clone();
+                }
+            } else {
+                changed |= sync_go_to_page_labels_in_profile(&mut profiles[p_idx], &skey, decks);
+            }
+        }
+    }
+    changed
 }
 
 fn sync_device_runtime(

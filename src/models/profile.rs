@@ -17,6 +17,8 @@ pub enum TouchscreenMode {
 pub struct Page {
     pub id: usize,
     pub name: String,
+    #[serde(default)]
+    pub locked: bool,
     pub keys: HashMap<usize, KeyAction>,
     #[serde(default)]
     pub dial_actions: HashMap<usize, KeyAction>,
@@ -31,6 +33,7 @@ impl Page {
         Self {
             id,
             name: format!("Page {}", id + 1),
+            locked: false,
             keys: HashMap::new(),
             dial_actions: HashMap::new(),
             touchscreen_action: None,
@@ -133,7 +136,7 @@ impl Profile {
     }
 
     pub fn folder_breadcrumb(&self) -> String {
-        let mut parts = vec![format!("Page {}", self.current_page_idx + 1)];
+        let mut parts = vec![self.page_display_name(self.current_page_idx)];
         for (_, name) in &self.folder_stack {
             parts.push(name.clone());
         }
@@ -218,6 +221,48 @@ impl Profile {
         }
     }
 
+    pub fn is_page_locked(&self, idx: usize) -> bool {
+        self.pages.get(idx).map(|pg| pg.locked).unwrap_or(false)
+    }
+
+    /// Returns whether the active top-level page (or the parent page of any nested folder) is locked.
+    pub fn is_current_page_locked(&self) -> bool {
+        self.is_page_locked(self.current_page_idx)
+    }
+
+    /// Renames the current top-level page (refused when locked). Empty names fall back to `"Page N"`.
+    pub fn rename_current_page(&mut self, name: &str) -> bool {
+        if self.is_current_page_locked() {
+            return false;
+        }
+        let idx = self.current_page_idx;
+        let Some(pg) = self.pages.get_mut(idx) else {
+            return false;
+        };
+        let trimmed = name.trim();
+        let next = if trimmed.is_empty() {
+            format!("Page {}", idx + 1)
+        } else {
+            trimmed.to_string()
+        };
+        if pg.name == next {
+            return false;
+        }
+        pg.name = next;
+        true
+    }
+
+    pub fn set_current_page_locked(&mut self, locked: bool) -> bool {
+        let Some(pg) = self.pages.get_mut(self.current_page_idx) else {
+            return false;
+        };
+        if pg.locked == locked {
+            return false;
+        }
+        pg.locked = locked;
+        true
+    }
+
     pub fn add_page(&mut self) -> Option<usize> {
         if self.pages.len() >= 10 {
             return None; // Limit to 10 pages max
@@ -231,8 +276,8 @@ impl Profile {
     }
 
     pub fn remove_current_page(&mut self) -> bool {
-        if self.pages.len() <= 1 {
-            return false; // Preserve at least one page
+        if self.pages.len() <= 1 || self.is_current_page_locked() {
+            return false; // Preserve at least one page & never delete a locked page
         }
         self.folder_stack.clear();
         self.pages.remove(self.current_page_idx);
@@ -515,5 +560,46 @@ mod tests {
         assert_eq!(prof.pages[1].name, "Streaming");
         assert_eq!(prof.page_display_name(0), "Page 1");
         assert_eq!(prof.page_display_name(1), "Streaming");
+    }
+
+    #[test]
+    fn page_naming_locking_and_folder_inheritance() {
+        let mut prof = Profile::new_for_device("Test", DeviceKind::StreamDeckPlus);
+        assert!(!prof.is_current_page_locked());
+        assert_eq!(prof.page_display_name(0), "Page 1");
+
+        // Custom rename + breadcrumb reflection
+        assert!(prof.rename_current_page("  SD+ Home  "));
+        assert_eq!(prof.page_display_name(0), "SD+ Home");
+        prof.enter_folder("f-obs", "OBS");
+        assert_eq!(prof.folder_breadcrumb(), "SD+ Home  ›  OBS");
+        assert!(!prof.is_current_page_locked());
+
+        // Locking parent page inherits into nested folders and blocks rename & delete
+        assert!(prof.set_current_page_locked(true));
+        assert!(prof.is_current_page_locked());
+        assert!(!prof.rename_current_page("Should Fail"));
+        assert_eq!(prof.page_display_name(0), "SD+ Home");
+
+        prof.exit_folder();
+        prof.add_page();
+        assert_eq!(prof.pages.len(), 2);
+        assert!(prof.set_page(0));
+        assert!(prof.is_current_page_locked());
+        assert!(!prof.remove_current_page());
+        assert_eq!(prof.pages.len(), 2);
+
+        // Unlocking re-enables empty-name fallback and page deletion
+        assert!(prof.set_current_page_locked(false));
+        assert!(prof.rename_current_page("   "));
+        assert_eq!(prof.page_display_name(0), "Page 1");
+        assert!(prof.remove_current_page());
+        assert_eq!(prof.pages.len(), 1);
+
+        // Legacy Page JSON without `locked` deserializes safely as unlocked
+        let legacy_json = r#"{"id":0,"name":"Legacy","keys":{}}"#;
+        let legacy: Page = serde_json::from_str(legacy_json).unwrap();
+        assert!(!legacy.locked);
+        assert_eq!(legacy.name, "Legacy");
     }
 }

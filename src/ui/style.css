@@ -348,6 +348,11 @@ headerbar.ballista-headerbar button.header-store-btn.has-updates:hover {
     color: @ballista_fg;
 }
 
+.folder-lock-badge {
+    color: @destructive_color;
+    margin-left: 2px;
+}
+
 /* Visual Application Picker & Multi-Action Step Editor */
 .app-picker-root {
     background-color: @ballista_dialog_bg;
@@ -466,6 +471,27 @@ headerbar.ballista-headerbar button.header-store-btn.has-updates:hover {
     box-shadow: 0 2px 8px alpha(@accent_bg_color, 0.45);
 }
 
+/* Locked pages render as red circular chips (subtle red ring when inactive, solid red when active) */
+.page-chip.locked {
+    background-color: alpha(@destructive_bg_color, 0.16);
+    border: 1px solid alpha(@destructive_bg_color, 0.55);
+    color: @destructive_color;
+}
+
+.page-chip.locked:hover {
+    background-color: alpha(@destructive_bg_color, 0.28);
+    border-color: alpha(@destructive_bg_color, 0.80);
+    color: @destructive_fg_color;
+}
+
+.page-chip.locked.active,
+.page-chip.locked.active:hover {
+    background-color: @destructive_bg_color;
+    border: none;
+    color: @destructive_fg_color;
+    box-shadow: 0 2px 8px alpha(@destructive_bg_color, 0.50);
+}
+
 .page-add-chip, .page-remove-chip {
     min-width: 26px;
     min-height: 26px;
@@ -479,12 +505,90 @@ headerbar.ballista-headerbar button.header-store-btn.has-updates:hover {
     background-color: alpha(@window_fg_color, 0.08);
 }
 
+/* Centered Page Name & Lock Pill in the Property Inspector Header */
+.page-name-pill {
+    background-color: @ballista_pill_bg;
+    border: 1px solid @ballista_border;
+    border-radius: 12px;
+    padding: 1px 6px;
+    transition: border-color 160ms ease, box-shadow 160ms ease, background-color 160ms ease;
+}
+
+.page-name-pill:focus-within {
+    border-color: alpha(@accent_bg_color, 0.70);
+    box-shadow: 0 0 0 2px alpha(@accent_bg_color, 0.16);
+}
+
+.page-name-pill.locked {
+    border-color: alpha(@destructive_bg_color, 0.55);
+    background-color: alpha(@destructive_bg_color, 0.08);
+}
+
+entry.page-name-entry {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    min-height: 32px;
+    padding: 2px 6px;
+    font-size: 13px;
+    font-weight: 700;
+    color: @ballista_fg_strong;
+}
+
+entry.page-name-entry > text {
+    padding: 3px 0;
+    min-height: 24px;
+}
+
+entry.page-name-entry:focus,
+entry.page-name-entry:focus-within {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+}
+
+.page-name-pill.locked entry.page-name-entry {
+    color: @ballista_fg_muted;
+}
+
+.page-lock-btn {
+    min-width: 26px;
+    min-height: 26px;
+    border-radius: 13px;
+    padding: 0;
+    color: @ballista_fg_subtle;
+    transition: all 140ms ease;
+}
+
+.page-lock-btn:hover {
+    color: @ballista_fg_strong;
+    background-color: alpha(@window_fg_color, 0.08);
+}
+
+.page-lock-btn.locked {
+    color: @destructive_color;
+    background-color: alpha(@destructive_bg_color, 0.18);
+}
+
+.page-lock-btn.locked:hover {
+    color: @destructive_fg_color;
+    background-color: @destructive_bg_color;
+}
+
 /* Property Inspector */
 .property-inspector {
     background-color: @ballista_panel_bg;
     border-top: 1px solid @ballista_border_subtle;
     padding: 16px 24px;
     min-height: 220px;
+}
+
+.property-inspector:focus,
+.property-inspector:focus-visible {
+    outline: none;
+    box-shadow: none;
 }
 
 .inspector-header {

@@ -120,6 +120,47 @@ impl NativePluginHost {
         guard.available_decks = decks;
     }
 
+    /// Returns a cloned snapshot of all connected decks and their created page names.
+    pub fn available_decks_snapshot(&self) -> Vec<DeckDeviceInfo> {
+        let guard = self.inner.lock().unwrap();
+        guard.available_decks.clone()
+    }
+
+    /// Re-runs `on_load` on all active instances matching `action_id` across EVERY connected device
+    /// so cross-deck actions (like `ballista.deck_control` Go to Page keys & Page Switcher dials)
+    /// immediately pick up renamed, added, or deleted pages across all decks.
+    pub fn refresh_action_across_decks(
+        &self,
+        action_id: &str,
+    ) -> Vec<(String, String, Vec<HostCommand>)> {
+        let mut guard = self.inner.lock().unwrap();
+        let avail_decks = guard.available_decks.clone();
+        let mut results = Vec::new();
+        for (device_key, rt) in guard.decks.iter_mut() {
+            let deck = rt.deck.clone();
+            for (slot, inst) in rt.instances.iter_mut() {
+                if inst.action_id == action_id {
+                    let mut ctx = ActionContext::with_decks(
+                        slot,
+                        &mut inst.settings,
+                        &deck.available_profiles,
+                        &deck.active_profile_name,
+                        deck.current_page_idx,
+                        deck.total_pages,
+                        deck.current_brightness,
+                        device_key,
+                        &avail_decks,
+                    );
+                    inst.action.on_load(&mut ctx);
+                    if !ctx.commands.is_empty() {
+                        results.push((device_key.clone(), slot.clone(), ctx.commands));
+                    }
+                }
+            }
+        }
+        results
+    }
+
     /// Returns the created page names for `device_key`'s active profile (always >= 1 entry).
     pub fn page_names_for(&self, device_key: &str) -> Vec<String> {
         let guard = self.inner.lock().unwrap();

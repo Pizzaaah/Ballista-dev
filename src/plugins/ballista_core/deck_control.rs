@@ -39,6 +39,7 @@ pub struct DeckControlAction {
     live_brightness: u8,
     live_page_idx: usize,
     live_total_pages: usize,
+    live_page_name: String,
     live_profile: String,
     live_profiles: Vec<String>,
     last_rotate_step: Option<Instant>,
@@ -62,10 +63,26 @@ impl DeckControlAction {
             live_brightness: 80,
             live_page_idx: 0,
             live_total_pages: 1,
+            live_page_name: "Page 1".to_string(),
             live_profile: "Default Profile".to_string(),
             live_profiles: Vec::new(),
             last_rotate_step: None,
         }
+    }
+
+    fn resolve_live_page_name(
+        available_decks: &[DeckDeviceInfo],
+        device_key: &str,
+        page_idx: usize,
+    ) -> String {
+        if let Some(d) = available_decks.iter().find(|d| d.device_key == device_key) {
+            if let Some(name) = d.page_names.get(page_idx) {
+                if !name.trim().is_empty() {
+                    return name.clone();
+                }
+            }
+        }
+        format!("Page {}", page_idx + 1)
     }
 
     fn resolve_device_options(
@@ -171,6 +188,8 @@ impl DeckControlAction {
         self.live_brightness = ctx.current_brightness;
         self.live_page_idx = ctx.current_page_idx;
         self.live_total_pages = ctx.total_pages.max(1);
+        self.live_page_name =
+            Self::resolve_live_page_name(ctx.available_decks, ctx.device_key, ctx.current_page_idx);
         self.live_profile = ctx.active_profile_name.to_string();
         self.live_profiles = ctx.available_profiles.to_vec();
     }
@@ -260,10 +279,18 @@ impl DeckControlAction {
                     w * 0.5 - pad_x,
                 );
 
-                let num_sz = (h * 0.25).clamp(14.0, 26.0);
+                let char_count = self.live_page_name.chars().count();
+                let scale = if char_count > 14 {
+                    0.165
+                } else if char_count > 9 {
+                    0.20
+                } else {
+                    0.25
+                };
+                let num_sz = (h * scale).clamp(12.0, 26.0);
                 draw_cairo_text(
                     cr,
-                    &format!("Page {}", self.live_page_idx + 1),
+                    &self.live_page_name,
                     pad_x,
                     h * 0.44 - num_sz * 0.54,
                     num_sz,
@@ -570,14 +597,18 @@ impl BallistaAction for DeckControlAction {
     }
 
     fn on_tick(&mut self, ctx: &mut ActionContext) {
+        let next_page_name =
+            Self::resolve_live_page_name(ctx.available_decks, ctx.device_key, ctx.current_page_idx);
         let changed = self.live_brightness != ctx.current_brightness
             || self.live_page_idx != ctx.current_page_idx
             || self.live_total_pages != ctx.total_pages
+            || self.live_page_name != next_page_name
             || self.live_profile != ctx.active_profile_name;
         if changed {
             self.live_brightness = ctx.current_brightness;
             self.live_page_idx = ctx.current_page_idx;
             self.live_total_pages = ctx.total_pages.max(1);
+            self.live_page_name = next_page_name;
             self.live_profile = ctx.active_profile_name.to_string();
             self.live_profiles = ctx.available_profiles.to_vec();
             ctx.mark_dirty();
@@ -885,5 +916,102 @@ impl BallistaAction for DeckControlAction {
             w - 8.0,
         );
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn go_to_page_and_page_switcher_use_custom_page_names() {
+        let mut settings = HashMap::new();
+        settings.insert("mode".into(), json!(2));
+        settings.insert("target_device_key".into(), json!("sd-plus"));
+        settings.insert("target_device_name".into(), json!("Stream Deck +"));
+        settings.insert("target_page".into(), json!(2));
+
+        let decks = vec![DeckDeviceInfo {
+            device_key: "sd-plus".into(),
+            display_name: "Stream Deck +".into(),
+            page_names: vec!["SD+ Home".into(), "SD+ OBS".into()],
+        }];
+        let profiles = vec!["Default Profile".to_string()];
+
+        let mut key_act = DeckControlAction::new();
+        {
+            let mut ctx = ActionContext::with_decks(
+                "key_0",
+                &mut settings,
+                &profiles,
+                "Default Profile",
+                0,
+                2,
+                80,
+                "sd-xl",
+                &decks,
+            );
+            key_act.on_load(&mut ctx);
+            let auto_lbl = ctx.commands.iter().find_map(|c| match c {
+                HostCommand::SetAutoLabels { top, bottom, title } => {
+                    Some((top.clone(), bottom.clone(), title.clone()))
+                }
+                _ => None,
+            });
+            assert_eq!(
+                auto_lbl,
+                Some((
+                    Some("Stream Deck +".into()),
+                    Some("SD+ OBS".into()),
+                    "Stream Deck + · SD+ OBS".into()
+                ))
+            );
+        }
+
+        // Page Switcher dial picks up custom page name on load and updates on tick after rename
+        let mut dial_settings = HashMap::new();
+        dial_settings.insert("dial_mode".into(), json!(1));
+        let mut dial_act = DeckControlAction::new();
+        {
+            let mut ctx = ActionContext::with_decks(
+                "dial_0",
+                &mut dial_settings,
+                &profiles,
+                "Default Profile",
+                1,
+                2,
+                80,
+                "sd-plus",
+                &decks,
+            );
+            dial_act.on_load(&mut ctx);
+            assert_eq!(dial_act.live_page_name, "SD+ OBS");
+        }
+
+        let renamed_decks = vec![DeckDeviceInfo {
+            device_key: "sd-plus".into(),
+            display_name: "Stream Deck +".into(),
+            page_names: vec!["SD+ Home".into(), "Studio Live".into()],
+        }];
+        {
+            let mut ctx = ActionContext::with_decks(
+                "dial_0",
+                &mut dial_settings,
+                &profiles,
+                "Default Profile",
+                1,
+                2,
+                80,
+                "sd-plus",
+                &renamed_decks,
+            );
+            dial_act.on_tick(&mut ctx);
+            assert_eq!(dial_act.live_page_name, "Studio Live");
+            assert!(ctx
+                .commands
+                .iter()
+                .any(|c| matches!(c, HostCommand::DirtyVisual)));
+        }
     }
 }
