@@ -1805,7 +1805,13 @@ impl HardwareManager {
         }
     }
 
-    /// Write a touchscreen strip JPEG to Stream Deck + (800x100) or Stream Deck + XL (1200x100 rotated 90° CCW)
+    /// Write a touchscreen strip JPEG to Stream Deck + (800x100) or Stream Deck + XL (1200x100 rotated 90° CCW).
+    ///
+    /// Per Elgato's official Stream Deck + XL HID specification:
+    /// - Full-strip (`1200x100`) uploads use Command `0x02 0x0B` (*Update Window Image*, 8-byte header).
+    /// - Partial window uploads (e.g. `200x100` dial slices) use Command `0x02 0x0C`
+    ///   (*Update Partial Window Image*, 16-byte header) with **logical** `(x_pos, y_pos, width, height)`
+    ///   coordinates ("without accounting for image rotation"), while the JPEG payload itself is rotated 90° CCW.
     pub fn write_touchscreen_image_direct(
         dev: &dyn DeckDevice,
         kind: DeviceKind,
@@ -1815,29 +1821,55 @@ impl HardwareManager {
         height: u16,
         jpeg_data: &[u8],
     ) -> Result<(), String> {
-        const REPORT_LEN: usize = 1024;
-        const HEADER_LEN: usize = 16;
-        const PAYLOAD_LEN: usize = REPORT_LEN - HEADER_LEN; // 1008 bytes
-
-        // Per python-elgato-streamdeck StreamDeckPlusXL.py:
-        // Stream Deck + XL hardware panel is mounted rotated 90° CCW, so logical (x, y, w, h)
-        // maps to physical (y, total_w - (x + w), h, w). For full-strip (0, 0, 1200, 100) this
-        // yields (0, 0, 100, 1200), and for partial 200x100 dial slices it targets the exact rect.
-        let (int_x, int_y, int_w, int_h) = if kind == DeviceKind::StreamDeckPlusXL {
-            let total_w = kind.touchscreen_size().map(|(w, _)| w as u16).unwrap_or(1200);
-            (
-                y_pos,
-                total_w.saturating_sub(x_pos.saturating_add(width)),
-                height,
-                width,
-            )
-        } else {
-            (x_pos, y_pos, width, height)
-        };
-
         if jpeg_data.is_empty() {
             return Ok(());
         }
+        const REPORT_LEN: usize = 1024;
+
+        let is_plus_xl_full_strip = kind == DeviceKind::StreamDeckPlusXL
+            && kind
+                .touchscreen_size()
+                .map_or(false, |(tw, th)| x_pos == 0 && y_pos == 0 && width as u32 == tw && height as u32 == th);
+
+        if is_plus_xl_full_strip {
+            const FULL_HEADER_LEN: usize = 8;
+            const FULL_PAYLOAD_LEN: usize = REPORT_LEN - FULL_HEADER_LEN; // 1016 bytes
+            let mut bytes_remaining = jpeg_data.len();
+            let mut page_number: u16 = 0;
+            let mut packets: Vec<Vec<u8>> =
+                Vec::with_capacity((jpeg_data.len() + FULL_PAYLOAD_LEN - 1) / FULL_PAYLOAD_LEN);
+
+            while bytes_remaining > 0 {
+                let this_length = std::cmp::min(bytes_remaining, FULL_PAYLOAD_LEN);
+                let is_last: u8 = if this_length == bytes_remaining { 1 } else { 0 };
+                let bytes_sent = page_number as usize * FULL_PAYLOAD_LEN;
+
+                let mut packet = vec![0u8; REPORT_LEN];
+                packet[0] = 0x02; // Output Report ID
+                packet[1] = 0x0B; // Update Window Image (full strip)
+                packet[2] = 0x00; // Reserved
+                packet[3] = is_last;
+                packet[4] = (this_length & 0xFF) as u8;
+                packet[5] = ((this_length >> 8) & 0xFF) as u8;
+                packet[6] = (page_number & 0xFF) as u8;
+                packet[7] = ((page_number >> 8) & 0xFF) as u8;
+
+                packet[FULL_HEADER_LEN..FULL_HEADER_LEN + this_length]
+                    .copy_from_slice(&jpeg_data[bytes_sent..bytes_sent + this_length]);
+                packets.push(packet);
+
+                page_number += 1;
+                bytes_remaining -= this_length;
+            }
+
+            return dev
+                .write_packets(&packets)
+                .map_err(|e| format!("write_touchscreen_image failed: {e}"));
+        }
+
+        const HEADER_LEN: usize = 16;
+        const PAYLOAD_LEN: usize = REPORT_LEN - HEADER_LEN; // 1008 bytes
+
         let mut bytes_remaining = jpeg_data.len();
         let mut page_number: u16 = 0;
         let mut packets: Vec<Vec<u8>> =
@@ -1850,15 +1882,15 @@ impl HardwareManager {
 
             let mut packet = vec![0u8; REPORT_LEN];
             packet[0] = 0x02; // Output Report ID
-            packet[1] = 0x0C; // Set touchscreen image command
-            packet[2] = (int_x & 0xFF) as u8;
-            packet[3] = ((int_x >> 8) & 0xFF) as u8;
-            packet[4] = (int_y & 0xFF) as u8;
-            packet[5] = ((int_y >> 8) & 0xFF) as u8;
-            packet[6] = (int_w & 0xFF) as u8;
-            packet[7] = ((int_w >> 8) & 0xFF) as u8;
-            packet[8] = (int_h & 0xFF) as u8;
-            packet[9] = ((int_h >> 8) & 0xFF) as u8;
+            packet[1] = 0x0C; // Update Partial Window Image (logical coordinates)
+            packet[2] = (x_pos & 0xFF) as u8;
+            packet[3] = ((x_pos >> 8) & 0xFF) as u8;
+            packet[4] = (y_pos & 0xFF) as u8;
+            packet[5] = ((y_pos >> 8) & 0xFF) as u8;
+            packet[6] = (width & 0xFF) as u8;
+            packet[7] = ((width >> 8) & 0xFF) as u8;
+            packet[8] = (height & 0xFF) as u8;
+            packet[9] = ((height >> 8) & 0xFF) as u8;
             packet[10] = is_last;
             packet[11] = (page_number & 0xFF) as u8;
             packet[12] = ((page_number >> 8) & 0xFF) as u8;
@@ -4310,5 +4342,110 @@ mod tests {
             !Arc::ptr_eq(&first, &third),
             "Label change must invalidate cached live key JPEG"
         );
+    }
+
+    #[test]
+    fn stream_deck_plus_xl_touchscreen_packets_follow_elgato_hid_spec() {
+        struct RawPacketDeck {
+            packets: Mutex<Vec<Vec<u8>>>,
+        }
+        impl DeckDevice for RawPacketDeck {
+            fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), String> {
+                self.packets.lock().unwrap().extend(packets.iter().cloned());
+                Ok(())
+            }
+            fn send_feature_report(&self, _data: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+            fn read_input_report(&self, _buf: &mut [u8]) -> Result<usize, String> {
+                Ok(0)
+            }
+        }
+
+        // 1. Partial dial updates on Stream Deck + XL MUST send logical (x, y, w, h) on 0x02 0x0C
+        let deck = RawPacketDeck {
+            packets: Mutex::new(Vec::new()),
+        };
+        let payload = vec![0x5Au8; 1500]; // 2 chunks (1008 + 492)
+        for dial_idx in 0u16..6u16 {
+            let x = dial_idx * 200;
+            deck.packets.lock().unwrap().clear();
+            HardwareManager::write_touchscreen_image_direct(
+                &deck,
+                DeviceKind::StreamDeckPlusXL,
+                x,
+                0,
+                200,
+                100,
+                &payload,
+            )
+            .expect("partial Plus XL write must succeed");
+            let pkts = deck.packets.lock().unwrap();
+            assert_eq!(pkts.len(), 2);
+            for (chunk_idx, p) in pkts.iter().enumerate() {
+                assert_eq!(p.len(), 1024);
+                assert_eq!(p[0], 0x02);
+                assert_eq!(p[1], 0x0C);
+                assert_eq!(u16::from_le_bytes([p[2], p[3]]), x, "logical X for dial {dial_idx}");
+                assert_eq!(u16::from_le_bytes([p[4], p[5]]), 0, "logical Y must be 0");
+                assert_eq!(u16::from_le_bytes([p[6], p[7]]), 200, "logical width must be 200");
+                assert_eq!(u16::from_le_bytes([p[8], p[9]]), 100, "logical height must be 100");
+                assert_eq!(p[10], if chunk_idx == 1 { 1 } else { 0 });
+                assert_eq!(u16::from_le_bytes([p[11], p[12]]), chunk_idx as u16);
+                let expected_len: u16 = if chunk_idx == 0 { 1008 } else { 492 };
+                assert_eq!(u16::from_le_bytes([p[13], p[14]]), expected_len);
+                assert_eq!(p[15], 0x00);
+            }
+        }
+
+        // 2. Full-strip (0, 0, 1200, 100) on Stream Deck + XL uses 0x02 0x0B (8-byte header)
+        deck.packets.lock().unwrap().clear();
+        HardwareManager::write_touchscreen_image_direct(
+            &deck,
+            DeviceKind::StreamDeckPlusXL,
+            0,
+            0,
+            1200,
+            100,
+            &payload,
+        )
+        .expect("full Plus XL write must succeed");
+        {
+            let pkts = deck.packets.lock().unwrap();
+            assert_eq!(pkts.len(), 2); // 1016 + 484
+            assert_eq!(pkts[0][0], 0x02);
+            assert_eq!(pkts[0][1], 0x0B);
+            assert_eq!(pkts[0][2], 0x00);
+            assert_eq!(pkts[0][3], 0);
+            assert_eq!(u16::from_le_bytes([pkts[0][4], pkts[0][5]]), 1016);
+            assert_eq!(u16::from_le_bytes([pkts[0][6], pkts[0][7]]), 0);
+
+            assert_eq!(pkts[1][0], 0x02);
+            assert_eq!(pkts[1][1], 0x0B);
+            assert_eq!(pkts[1][3], 1);
+            assert_eq!(u16::from_le_bytes([pkts[1][4], pkts[1][5]]), 484);
+            assert_eq!(u16::from_le_bytes([pkts[1][6], pkts[1][7]]), 1);
+        }
+
+        // 3. Stream Deck + (800x100) continues using 0x02 0x0C unchanged for both full and partial
+        deck.packets.lock().unwrap().clear();
+        HardwareManager::write_touchscreen_image_direct(
+            &deck,
+            DeviceKind::StreamDeckPlus,
+            0,
+            0,
+            800,
+            100,
+            &payload,
+        )
+        .expect("Stream Deck + full write must succeed");
+        {
+            let pkts = deck.packets.lock().unwrap();
+            assert_eq!(pkts[0][0], 0x02);
+            assert_eq!(pkts[0][1], 0x0C);
+            assert_eq!(u16::from_le_bytes([pkts[0][2], pkts[0][3]]), 0);
+            assert_eq!(u16::from_le_bytes([pkts[0][6], pkts[0][7]]), 800);
+            assert_eq!(u16::from_le_bytes([pkts[0][8], pkts[0][9]]), 100);
+        }
     }
 }

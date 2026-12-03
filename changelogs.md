@@ -1,5 +1,9 @@
 # Changelogs
 
+## 0.1.10
+- Fixed **Stream Deck + XL** partial touchscreen dial updates (`0x02 0x0C`) not rendering on hardware: removed the incorrect coordinate swap/inversion in the USB HID packet header so partial `200×100` dial updates send unrotated logical coordinates per Elgato's official Stream Deck + XL HID specification (while keeping the 90° CCW JPEG payload rotation).
+- Switched **Stream Deck + XL** full-strip (`1200×100`) touchscreen uploads to Elgato's dedicated `0x02 0x0B` (*Update Window Image*) command and added HID packet regression tests covering all 6 Plus XL dial segments, Plus XL full-strip updates, and Stream Deck + compatibility.
+
 ## 0.1.9
 - Added **Multi-Page Folders** (up to 10 pages per folder with full custom naming, locking, and persistence) and optional **"Slide on touch strip to exit folder"** on Stream Deck + / + XL (hides Key 0 Back so slot 1 can hold a regular action, restoring non-destructively if disabled).
 - Added Multi-Action **"Use Action Icon"** per-step toggle with an aligned 5-slot step rail and live multi-state media/state synchronization (including animated GIFs and live plugin toggle states such as Discord Mute/Deafen).
