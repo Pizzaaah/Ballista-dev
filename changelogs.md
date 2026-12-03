@@ -1,5 +1,12 @@
 # Changelogs
 
+## 0.1.9
+- Added **Multi-Page Folders** (up to 10 pages per folder with full custom naming, locking, and persistence) and optional **"Slide on touch strip to exit folder"** on Stream Deck + / + XL (hides Key 0 Back so slot 1 can hold a regular action, restoring non-destructively if disabled).
+- Added Multi-Action **"Use Action Icon"** per-step toggle with an aligned 5-slot step rail and live multi-state media/state synchronization (including animated GIFs and live plugin toggle states such as Discord Mute/Deafen).
+- Major **UI Snappiness & Performance Overhaul**: cached & debounced `WindowState` I/O, instant Ballista Store opening from local cache with background refresh + rich search + keyboard navigation (`Escape`, `Alt+Left`, Lightbox arrows), instant App Picker with progressive icon loading, zero-polling POSIX signal handling, single-slot hardware syncing, debounced key/page typing, and main-window shortcuts (`Ctrl+F`, `Escape`, `Ctrl+,`).
+- **Hardware, Bridge & Built-in Plugin Upgrades**: non-blocking split-socket Network Deck handling with clean EOF shutdown, parallel network dock probing, lazy Python bridge startup, shared `Condvar` key-hold worker, persistent `/dev/uinput` hotkeys (eliminating ~126ms latency per press and double-typing), idle-gated MPRIS/Run Command/GPU polling, wall-clock Timer Dial accuracy, and `lto = "thin"` stripped release builds (~35% smaller binary).
+- **Settings & Updater Polish**: fixed secondary-device profile persistence in Preferences, moved Autostart toggle off the GTK main thread, switched folder/log launchers to `gtk::FileLauncher`, guarded closed-parent manual update checks, and prevented clicking **Update** from disabling future update checks.
+
 ## 0.1.8
 - Added **Custom Page Naming & Per-Page Locking**: rename pages directly from the centered Page Name & Lock pill in the Property Inspector header (defaulting to `Page 1`, `Page 2`, …) and lock individual pages — including nested Folders — against accidental edits, drag-and-drop moves, clears, or page deletion while keeping live hardware execution intact. Locked page chips highlight in red with explanatory hover tooltips.
 - Added cross-device **Deck Control → Go to Page** targeting: pick any connected Stream Deck and strictly its existing created pages, with automatic top (Device Name) and bottom (Custom Page Name) labels that live-sync across all connected decks on page rename, addition, or deletion. Custom page names also propagate to `Page Switcher` dials, `Multi-Action → SwitchPage`, and Folder breadcrumbs.
