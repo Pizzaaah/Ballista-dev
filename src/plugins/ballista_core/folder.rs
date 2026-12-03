@@ -147,6 +147,11 @@ impl FolderBackAction {
 }
 
 impl BallistaAction for FolderBackAction {
+    fn on_load(&mut self, ctx: &mut ActionContext) {
+        ctx.push(HostCommand::SetAutoTitle("Back".to_string()));
+        ctx.mark_dirty();
+    }
+
     fn on_key_down(&mut self, ctx: &mut ActionContext) {
         ctx.push(HostCommand::ExitFolder);
     }
@@ -169,26 +174,14 @@ impl BallistaAction for FolderBackAction {
     fn render_visual(&self, cr: &cairo::Context, w: f64, h: f64) -> bool {
         let min_d = w.min(h).max(24.0);
 
-        let sz = (min_d * 0.34).clamp(14.0, 38.0);
+        let sz = (min_d * 0.36).clamp(14.0, 40.0);
         draw_cairo_text(
             cr,
             "↩",
             4.0,
-            h * 0.38 - sz * 0.56,
+            h * 0.41 - sz * 0.56,
             sz,
             (0.847, 0.706, 0.996),
-            true,
-            pango::Alignment::Center,
-            w - 8.0,
-        );
-        let lbl_sz = (min_d * 0.135).clamp(8.5, 14.0);
-        draw_cairo_text(
-            cr,
-            "Back",
-            4.0,
-            h - lbl_sz * 1.75,
-            lbl_sz,
-            (0.92, 0.92, 0.96),
             true,
             pango::Alignment::Center,
             w - 8.0,

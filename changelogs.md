@@ -1,5 +1,26 @@
 # Changelogs
 
+## 0.1.8
+- Added **Custom Page Naming & Per-Page Locking**: rename pages directly from the centered Page Name & Lock pill in the Property Inspector header (defaulting to `Page 1`, `Page 2`, …) and lock individual pages — including nested Folders — against accidental edits, drag-and-drop moves, clears, or page deletion while keeping live hardware execution intact. Locked page chips highlight in red with explanatory hover tooltips.
+- Added cross-device **Deck Control → Go to Page** targeting: pick any connected Stream Deck and strictly its existing created pages, with automatic top (Device Name) and bottom (Custom Page Name) labels that live-sync across all connected decks on page rename, addition, or deletion. Custom page names also propagate to `Page Switcher` dials, `Multi-Action → SwitchPage`, and Folder breadcrumbs.
+- Added **surface-aware editable titles** and streamlined **Multi-Action** editing: Appearance title/typography controls now appear only on actions with editable titles (hiding them on live widgets like System Metrics, Clock, Media, Timer, and native Dial cards), **Launcher** auto-updates its editable title on app/file selection, and Multi-Action uses sidebar drag-and-drop plus `+ Delay`.
+
+## 0.1.7
+- Added full **Multi-Action** sidebar drag-and-drop: drag both built-in actions and any native/StreamController plugin action directly from the sidebar into a Multi-Action sequence (or onto an existing step card to insert at that position), reorder steps via drag handles or ↑/↓ buttons, and configure dropped plugin steps through a live settings modal with focus-preserving inline editing.
+- Added an **available plugin updates indicator** on the Header Bar Store icon: tints the icon in Ballista's Updates Available amber with a top-right numeric badge (`1`–`9+`) and lists pending plugin updates in the hover tooltip via silent background checks (startup, periodic 4-hour refresh, and instant sync after installing/updating/removing plugins).
+- Added configurable brightness step increments for **Deck Control** (`2%`, `5%`, `10%`, `15%`, `25%` for keys; `1%`, `2%`, `5%`, `10%` for dials) and updated the Deck Control sidebar icon to `ballista-tray-symbolic`.
+
+## 0.1.6
+- Added StreamController 1.5.x `src.backend.DeckManagement.Subclasses` compatibility shims (`KeyLabel`, `KeyImage`, `KeyVideo`, `SingleKeyAsset`, `KeyLayout`) and wired slot-scoped `_LabelManager` + `has_label_controls()` suppression so plugins like **Sports Scores** load cleanly with full live Action Settings and no overlapping `"Default"` label.
+- Added `plugin_init_error` diagnostics from the Python bridge to the Inspector so any broken third-party StreamController plugin surfaces its exact error message instead of silently falling back to a blank placeholder action.
+- Added 500ms key hold detection (`hold_start` / `hold_stop`) and clean `short_up` dispatch in the plugin bridge so StreamController plugins using both short-press and long-press actions work properly.
+
+## 0.1.5
+- Replaced the long inline changelog dialog, terminal popup, Zenity window, and notification spam with a clean enclosed 4-stage in-app updater modal (`Update available` → `Downloading` → `Installing` → `Update complete`) with a `Read the change log` link and `Restart Ballista` button.
+- Isolated self-update compilation into `~/.cache/ballista/updater-src` with atomic binary/bridge replacement, silent diagnostics logged to `~/.local/share/ballista/logs/updater.log`, and cgroup-safe `Restart Ballista` handoff for both direct launches and `ballista.service`.
+- Added a **Software Updates → Check for Updates** button with toast feedback in **Settings → About**, and triggered automatic update checks cleanly on the first visible window reveal.
+- Hardened `install.sh` and `updater.sh` against same-directory (`SCRIPT_DIR == DATA_DIR`) crashes, bridge self-deletion, and unsafe user-data backups.
+
 ## 0.1.4
 - Presented the startup update `AdwAlertDialog` directly on the mapped `MainWindow` after startup (using `async_channel` + `glib::spawn_future_local`) so update notifications reliably appear on Wayland and X11.
 - Added structured `tracing` logs for update checks and triggered a clean full quit when launching the terminal updater.

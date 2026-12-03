@@ -731,6 +731,7 @@ pub struct Canvas {
     pub container: Box,
     pub folder_bar_box: Box,
     pub folder_breadcrumb_label: Label,
+    pub folder_lock_badge: gtk::Image,
     pub folder_back_btn: Button,
     pub on_folder_back: Rc<RefCell<Option<std::boxed::Box<dyn Fn()>>>>,
     pub native_host: Rc<RefCell<Option<crate::native_sdk::NativePluginHost>>>,
@@ -783,6 +784,7 @@ pub struct Canvas {
     pub page_chips: Rc<RefCell<Vec<Button>>>,
     pub add_page_btn: Button,
     pub remove_page_btn: Button,
+    pub is_page_locked: Rc<Cell<bool>>,
     pub on_page_selected: Rc<RefCell<Option<std::boxed::Box<dyn Fn(usize)>>>>,
     pub active_ui_animations: Rc<RefCell<std::collections::HashMap<usize, glib::SourceId>>>,
     pub key_pressed_since: Rc<RefCell<std::collections::HashMap<usize, std::time::Instant>>>,
@@ -825,9 +827,16 @@ impl Canvas {
         let folder_breadcrumb_label = Label::new(Some("Page 1"));
         folder_breadcrumb_label.add_css_class("folder-breadcrumb-label");
 
+        let folder_lock_badge = gtk::Image::from_icon_name("changes-prevent-symbolic");
+        folder_lock_badge.set_pixel_size(13);
+        folder_lock_badge.add_css_class("folder-lock-badge");
+        folder_lock_badge.set_tooltip_text(Some("Parent page is locked — click the padlock in the inspector header to unlock"));
+        folder_lock_badge.set_visible(false);
+
         folder_bar_box.append(&folder_back_btn);
         folder_bar_box.append(&folder_icon);
         folder_bar_box.append(&folder_breadcrumb_label);
+        folder_bar_box.append(&folder_lock_badge);
         container.append(&folder_bar_box);
 
         let on_folder_back: Rc<RefCell<Option<std::boxed::Box<dyn Fn()>>>> =
@@ -873,6 +882,8 @@ impl Canvas {
         pagination_bar.set_center_widget(Some(&page_pill_box));
         container.append(&pagination_bar);
 
+        let is_page_locked = Rc::new(Cell::new(false));
+
         let css_provider = gtk::CssProvider::new();
         if let Some(display) = gtk::gdk::Display::default() {
             gtk::style_context_add_provider_for_display(
@@ -886,6 +897,7 @@ impl Canvas {
             container,
             folder_bar_box,
             folder_breadcrumb_label,
+            folder_lock_badge,
             folder_back_btn,
             on_folder_back,
             native_host: Rc::new(RefCell::new(None)),
@@ -938,6 +950,7 @@ impl Canvas {
             page_chips: Rc::new(RefCell::new(Vec::new())),
             add_page_btn,
             remove_page_btn,
+            is_page_locked,
             on_page_selected: Rc::new(RefCell::new(None)),
             active_ui_animations: Rc::new(RefCell::new(std::collections::HashMap::new())),
             key_pressed_since: Rc::new(RefCell::new(std::collections::HashMap::new())),
@@ -952,6 +965,38 @@ impl Canvas {
 
     pub fn set_page_callback<F: Fn(usize) + 'static>(&self, f: F) {
         *self.on_page_selected.borrow_mut() = Some(std::boxed::Box::new(f));
+    }
+
+    /// Updates page chip tooltips, folder breadcrumb & Neo info bar after an inline page rename.
+    pub fn refresh_page_metadata(&self, profile: &Profile) {
+        let total_pages = profile.pages.len();
+        let cur_idx = profile.current_page_idx;
+        for (i, chip) in self.page_chips.borrow().iter().enumerate() {
+            let name = profile.page_display_name(i);
+            let tip = if profile.is_page_locked(i) {
+                format!("{name} — This page is locked")
+            } else {
+                name
+            };
+            chip.set_tooltip_text(Some(&tip));
+        }
+        if profile.is_in_folder() {
+            self.folder_breadcrumb_label.set_text(&profile.folder_breadcrumb());
+        }
+        if let Some(ref neo_lbl) = *self.neo_info_label.borrow() {
+            let cur_name = profile.page_display_name(cur_idx);
+            let default_name = format!("Page {}", cur_idx + 1);
+            if cur_name == default_name {
+                neo_lbl.set_text(&format!("Page {} / {}", cur_idx + 1, total_pages.max(1)));
+            } else {
+                neo_lbl.set_text(&format!(
+                    "{} ({}/{})",
+                    cur_name,
+                    cur_idx + 1,
+                    total_pages.max(1)
+                ));
+            }
+        }
     }
 
     pub fn set_folder_back_callback<F: Fn() + 'static>(&self, f: F) {
@@ -1255,8 +1300,12 @@ impl Canvas {
                     drag_src.set_propagation_phase(gtk::PropagationPhase::Capture);
 
                     let meta_prep = self.key_drag_meta.clone();
+                    let locked_prep = self.is_page_locked.clone();
                     let k_prep = idx;
                     drag_src.connect_prepare(move |_src, _x, _y| {
+                        if locked_prep.get() {
+                            return None;
+                        }
                         let has = meta_prep
                             .borrow()
                             .get(k_prep)
@@ -1330,8 +1379,12 @@ impl Canvas {
                 let drag_state_enter = self.dragging_source.clone();
                 let drag_caps_enter = self.active_drag_caps.clone();
                 let meta_enter = self.key_drag_meta.clone();
+                let locked_enter = self.is_page_locked.clone();
                 let k_enter = idx;
                 drop_target.connect_enter(move |_target, _x, _y| {
+                    if locked_enter.get() {
+                        return gtk::gdk::DragAction::empty();
+                    }
                     let src = *drag_state_enter.borrow();
                     let dest = crate::ui::inspector::InspectorTarget::Key(k_enter);
                     let meta_b = meta_enter.borrow();
@@ -1361,8 +1414,12 @@ impl Canvas {
                 let drag_state_motion = self.dragging_source.clone();
                 let drag_caps_motion = self.active_drag_caps.clone();
                 let meta_motion = self.key_drag_meta.clone();
+                let locked_motion = self.is_page_locked.clone();
                 let k_motion = idx;
                 drop_target.connect_motion(move |_target, _x, _y| {
+                    if locked_motion.get() {
+                        return gtk::gdk::DragAction::empty();
+                    }
                     let src = *drag_state_motion.borrow();
                     let dest = crate::ui::inspector::InspectorTarget::Key(k_motion);
                     let meta_b = meta_motion.borrow();
@@ -1392,10 +1449,14 @@ impl Canvas {
                 let meta_drop = self.key_drag_meta.clone();
                 let btn_drop = btn.clone();
                 let veil_drop = drop_veil.clone();
+                let locked_drop = self.is_page_locked.clone();
                 let k_idx = idx;
                 drop_target.connect_drop(move |_target, value, _x, _y| {
                     btn_drop.remove_css_class("drop-hover");
                     veil_drop.set_visible(false);
+                    if locked_drop.get() {
+                        return false;
+                    }
                     let cur_caps = drag_caps_drop.get();
                     drag_caps_drop.set(None);
                     if let Ok(json_str) = value.get::<String>() {
@@ -1628,8 +1689,12 @@ impl Canvas {
                     drag_src.set_propagation_phase(gtk::PropagationPhase::Capture);
 
                     let meta_prep = self.dial_drag_meta.clone();
+                    let locked_prep = self.is_page_locked.clone();
                     let d_prep = slot_idx;
                     drag_src.connect_prepare(move |_src, _x, _y| {
+                        if locked_prep.get() {
+                            return None;
+                        }
                         let has = meta_prep
                             .borrow()
                             .get(d_prep)
@@ -1705,8 +1770,12 @@ impl Canvas {
                 let drag_state_enter = self.dragging_source.clone();
                 let drag_caps_enter = self.active_drag_caps.clone();
                 let dial_meta_enter = self.dial_drag_meta.clone();
+                let locked_seg_enter = self.is_page_locked.clone();
                 let d_slot = slot_idx;
                 drop_target.connect_enter(move |_target, _x, _y| {
+                    if locked_seg_enter.get() {
+                        return gtk::gdk::DragAction::empty();
+                    }
                     let src = *drag_state_enter.borrow();
                     let dest = crate::ui::inspector::InspectorTarget::Dial(d_slot);
                     let meta_b = dial_meta_enter.borrow();
@@ -1741,8 +1810,12 @@ impl Canvas {
                 let drag_state_motion = self.dragging_source.clone();
                 let drag_caps_motion = self.active_drag_caps.clone();
                 let dial_meta_motion = self.dial_drag_meta.clone();
+                let locked_seg_motion = self.is_page_locked.clone();
                 let d_motion = slot_idx;
                 drop_target.connect_motion(move |_target, _x, _y| {
+                    if locked_seg_motion.get() {
+                        return gtk::gdk::DragAction::empty();
+                    }
                     let src = *drag_state_motion.borrow();
                     let dest = crate::ui::inspector::InspectorTarget::Dial(d_motion);
                     let meta_b = dial_meta_motion.borrow();
@@ -1779,6 +1852,7 @@ impl Canvas {
                 let veil_drop = slot_drop_veil.clone();
                 let dial_hov_drop = dial_drop_hovered.get(slot_idx).cloned();
                 let dial_areas_drop = self.dial_draw_areas.clone();
+                let locked_seg_drop = self.is_page_locked.clone();
                 drop_target.connect_drop(move |_target, value, _x, _y| {
                     veil_drop.set_visible(false);
                     if let Some(ref cell) = dial_hov_drop {
@@ -1786,6 +1860,9 @@ impl Canvas {
                     }
                     if let Some(da) = dial_areas_drop.borrow().get(d_slot) {
                         da.queue_draw();
+                    }
+                    if locked_seg_drop.get() {
+                        return false;
                     }
                     let cur_caps = drag_caps_drop.get();
                     drag_caps_drop.set(None);
@@ -1847,8 +1924,20 @@ impl Canvas {
 
             // Drag and Drop Target for Actions dropped onto Touchscreen Panoramic
             let touch_drop = gtk::DropTarget::new(glib::Type::STRING, gtk::gdk::DragAction::COPY);
+            let locked_touch_enter = self.is_page_locked.clone();
+            touch_drop.connect_enter(move |_target, _x, _y| {
+                if locked_touch_enter.get() {
+                    gtk::gdk::DragAction::empty()
+                } else {
+                    gtk::gdk::DragAction::COPY
+                }
+            });
+            let locked_touch_drop = self.is_page_locked.clone();
             let dropped_cb_touch = self.on_action_dropped.clone();
             touch_drop.connect_drop(move |_target, value, _x, _y| {
+                if locked_touch_drop.get() {
+                    return false;
+                }
                 if let Ok(json_str) = value.get::<String>() {
                     if let Ok(action) = serde_json::from_str::<crate::ui::sidebar::SelectedAction>(&json_str) {
                         if let Some(ref cb) = *dropped_cb_touch.borrow() {
@@ -1936,8 +2025,12 @@ impl Canvas {
                 let drag_state_enter = self.dragging_source.clone();
                 let drag_caps_enter = self.active_drag_caps.clone();
                 let dial_meta_enter = self.dial_drag_meta.clone();
+                let locked_dial_enter = self.is_page_locked.clone();
                 let d_enter = dial_idx;
                 dial_drop.connect_enter(move |_target, _x, _y| {
+                    if locked_dial_enter.get() {
+                        return gtk::gdk::DragAction::empty();
+                    }
                     let src = *drag_state_enter.borrow();
                     let dest = crate::ui::inspector::InspectorTarget::Dial(d_enter);
                     let meta_b = dial_meta_enter.borrow();
@@ -1972,8 +2065,12 @@ impl Canvas {
                 let drag_state_dial_motion = self.dragging_source.clone();
                 let drag_caps_dial_motion = self.active_drag_caps.clone();
                 let dial_meta_dial_motion = self.dial_drag_meta.clone();
+                let locked_dial_motion = self.is_page_locked.clone();
                 let d_dial_motion = dial_idx;
                 dial_drop.connect_motion(move |_target, _x, _y| {
+                    if locked_dial_motion.get() {
+                        return gtk::gdk::DragAction::empty();
+                    }
                     let src = *drag_state_dial_motion.borrow();
                     let dest = crate::ui::inspector::InspectorTarget::Dial(d_dial_motion);
                     let meta_b = dial_meta_dial_motion.borrow();
@@ -2008,12 +2105,16 @@ impl Canvas {
                 let drop_hov_done = is_drop_hov.clone();
                 let da_drop_done = da.clone();
                 let touch_veil_done = touch_drop_veils.get(dial_idx).cloned();
+                let locked_dial_drop = self.is_page_locked.clone();
                 let d_num = dial_idx;
                 dial_drop.connect_drop(move |_target, value, _x, _y| {
                     drop_hov_done.set(false);
                     da_drop_done.queue_draw();
                     if let Some(ref veil) = touch_veil_done {
                         veil.set_visible(false);
+                    }
+                    if locked_dial_drop.get() {
+                        return false;
                     }
                     let cur_caps = drag_caps_dial_drop.get();
                     drag_caps_dial_drop.set(None);
@@ -2705,9 +2806,11 @@ impl Canvas {
     pub fn render_profile_page(&self, profile: &Profile) {
         let total_pages = profile.pages.len();
         let cur_idx = profile.current_page_idx;
+        let is_locked = profile.is_current_page_locked();
+        self.is_page_locked.set(is_locked);
 
-        // Incrementally update dynamic page chips [ (1) ] [ 2 ] [ 3 ] ...
-        // Only rebuild chip widgets when the page count changes (avoids GTK widget churn on every switch).
+        // Incrementally update dynamic circular page chips [ (1) ] [ 2 ] [ 3 ] ...
+        // Locked pages highlight in red with an explanatory tooltip.
         if self.page_chips.borrow().len() != total_pages {
             while let Some(child) = self.page_chips_box.first_child() {
                 self.page_chips_box.remove(&child);
@@ -2717,9 +2820,6 @@ impl Canvas {
             for i in 0..total_pages {
                 let chip = Button::with_label(&format!("{}", i + 1));
                 chip.add_css_class("page-chip");
-                if i == cur_idx {
-                    chip.add_css_class("active");
-                }
 
                 let cb_ref = self.on_page_selected.clone();
                 chip.connect_clicked(move |_| {
@@ -2731,22 +2831,48 @@ impl Canvas {
                 self.page_chips_box.append(&chip);
                 self.page_chips.borrow_mut().push(chip);
             }
-        } else {
-            for (i, chip) in self.page_chips.borrow().iter().enumerate() {
-                if i == cur_idx {
-                    chip.add_css_class("active");
-                } else {
-                    chip.remove_css_class("active");
-                }
+        }
+
+        for (i, chip) in self.page_chips.borrow().iter().enumerate() {
+            let active = i == cur_idx;
+            let locked = profile.is_page_locked(i);
+            if active {
+                chip.add_css_class("active");
+            } else {
+                chip.remove_css_class("active");
             }
+            if locked {
+                chip.add_css_class("locked");
+            } else {
+                chip.remove_css_class("locked");
+            }
+            let page_name = profile.page_display_name(i);
+            let tip = if locked {
+                format!("{page_name} — This page is locked")
+            } else {
+                page_name
+            };
+            chip.set_tooltip_text(Some(&tip));
         }
 
         self.add_page_btn.set_sensitive(total_pages < 10);
-        self.remove_page_btn.set_sensitive(total_pages > 1);
+        self.remove_page_btn
+            .set_sensitive(total_pages > 1 && !is_locked);
+        if is_locked {
+            self.remove_page_btn
+                .set_tooltip_text(Some("Unlock page before deleting"));
+        } else if total_pages <= 1 {
+            self.remove_page_btn
+                .set_tooltip_text(Some("Cannot delete the only remaining page"));
+        } else {
+            self.remove_page_btn
+                .set_tooltip_text(Some("Delete Current Page"));
+        }
 
         // Update Folder Breadcrumb Bar when inside a Folder
         if profile.is_in_folder() {
             self.folder_breadcrumb_label.set_text(&profile.folder_breadcrumb());
+            self.folder_lock_badge.set_visible(is_locked);
             self.folder_bar_box.set_visible(true);
             self.page_pill_box.set_visible(false);
         } else {
@@ -2754,8 +2880,19 @@ impl Canvas {
             self.page_pill_box.set_visible(true);
         }
 
+        let cur_default = format!("Page {}", cur_idx + 1);
+        let cur_display_name = profile.page_display_name(cur_idx);
         if let Some(ref neo_lbl) = *self.neo_info_label.borrow() {
-            neo_lbl.set_text(&format!("Page {} / {}", cur_idx + 1, total_pages.max(1)));
+            if cur_display_name == cur_default {
+                neo_lbl.set_text(&format!("Page {} / {}", cur_idx + 1, total_pages.max(1)));
+            } else {
+                neo_lbl.set_text(&format!(
+                    "{} ({}/{})",
+                    cur_display_name,
+                    cur_idx + 1,
+                    total_pages.max(1)
+                ));
+            }
         }
 
         let mut css = String::new();
@@ -2796,6 +2933,17 @@ impl Canvas {
                         caps: action_caps,
                     };
 
+                    let title_editable = native_host_opt
+                        .as_ref()
+                        .map(|h| {
+                            h.is_title_editable(
+                                &action.plugin_id,
+                                &action.action_id,
+                                crate::native_sdk::SlotSurface::Key,
+                            )
+                        })
+                        .unwrap_or(true);
+
                     let (new_top, new_center, new_bottom) = if !app.show_title {
                         (String::new(), String::new(), String::new())
                     } else if app.has_plugin_labels() {
@@ -2804,7 +2952,7 @@ impl Canvas {
                             app.center_label.clone().unwrap_or_default(),
                             app.bottom_label.clone().unwrap_or_default(),
                         )
-                    } else {
+                    } else if title_editable {
                         let title = if app.title.is_empty() {
                             String::new()
                         } else {
@@ -2815,6 +2963,8 @@ impl Canvas {
                             TextVerticalAlign::Center => (String::new(), title, String::new()),
                             TextVerticalAlign::Bottom => (String::new(), String::new(), title),
                         }
+                    } else {
+                        (String::new(), String::new(), String::new())
                     };
 
                     let mut label_dirty = false;

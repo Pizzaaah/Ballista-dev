@@ -44,6 +44,11 @@ impl Default for TargetCaps {
 }
 
 impl TargetCaps {
+    pub const NONE: Self = Self {
+        keys: false,
+        dials: false,
+        touchscreen: false,
+    };
     pub const KEYS_ONLY: Self = Self {
         keys: true,
         dials: false,
@@ -97,6 +102,10 @@ pub struct ActionDescriptor {
     pub icon_name: String,
     pub caps: TargetCaps,
     pub default_title: String,
+    /// Declares which hardware surfaces expose editable Appearance title controls for this action.
+    /// Live self-rendered widgets (System Metrics, Clock, Media, Timer, native Dial cards) set `TargetCaps::NONE`
+    /// or `TargetCaps::KEYS_ONLY` so dead or colliding title inputs are cleanly hidden.
+    pub title_editable: TargetCaps,
     /// If true, the action appears in the sidebar catalog; internal actions (like folder Back) set false.
     pub show_in_sidebar: bool,
 }
@@ -134,9 +143,48 @@ pub enum MultiActionStep {
     SwitchPage { target: String },
     Brightness { percent: u8 },
     TriggerKey { key_index: usize },
+    PluginAction {
+        #[serde(default)]
+        step_id: String,
+        plugin_id: String,
+        #[serde(default)]
+        plugin_name: String,
+        action_id: String,
+        #[serde(default)]
+        action_name: String,
+        #[serde(default)]
+        icon_name: String,
+        #[serde(default)]
+        settings: HashMap<String, Value>,
+    },
 }
 
 impl MultiActionStep {
+    /// Generates a collision-free stable identifier for a plugin step inside a Multi-Action.
+    pub fn generate_step_id() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        format!("s{ms:x}_{n}")
+    }
+
+    /// Computes the device-scoped virtual bridge slot for a Multi-Action plugin step.
+    /// Format: `"{device_key}::ma_{parent_slot}_{step_id}"`.
+    pub fn virtual_bridge_slot(device_key: &str, parent_slot: &str, step_id: &str) -> String {
+        format!("{device_key}::ma_{parent_slot}_{step_id}")
+    }
+
+    /// Returns `true` when `base_slot` (the part after `"{device_key}::"`) is a virtual
+    /// Multi-Action sub-slot whose visual outputs must not overwrite any physical deck slot.
+    pub fn is_virtual_multi_slot(base_slot: &str) -> bool {
+        base_slot.starts_with("ma_")
+    }
+
     pub fn summary(&self) -> String {
         match self {
             Self::Delay { ms } => format!("Delay {} ms", ms),
@@ -163,8 +211,32 @@ impl MultiActionStep {
             Self::SwitchPage { target } => format!("Switch Page: {}", target),
             Self::Brightness { percent } => format!("Brightness: {}%", percent),
             Self::TriggerKey { key_index } => format!("Trigger Key {}", key_index + 1),
+            Self::PluginAction {
+                plugin_name,
+                action_name,
+                action_id,
+                ..
+            } => {
+                let act = if !action_name.is_empty() {
+                    action_name.as_str()
+                } else {
+                    action_id.as_str()
+                };
+                if plugin_name.is_empty() {
+                    act.to_string()
+                } else {
+                    format!("{plugin_name}: {act}")
+                }
+            }
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeckDeviceInfo {
+    pub device_key: String,
+    pub display_name: String,
+    pub page_names: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -180,13 +252,26 @@ pub enum HostCommand {
         icon_name: Option<String>,
     },
     SetTitle(String),
+    /// Updates the action's default title only when the user has not manually customized it.
+    SetAutoTitle(String),
+    /// Updates dual top/bottom automatic labels (e.g. Device Name + Page #) only when the user
+    /// has not manually customized the key title.
+    SetAutoLabels {
+        top: Option<String>,
+        bottom: Option<String>,
+        title: String,
+    },
     SetBackgroundColor(Option<String>),
     EnterFolder {
         folder_id: String,
         folder_name: String,
     },
     ExitFolder,
-    SwitchPage(PageNav),
+    SwitchPage {
+        nav: PageNav,
+        /// Optional target deck `stable_key()`. When `None`, switches pages on the deck that fired the action.
+        target_device_key: Option<String>,
+    },
     SwitchProfile(String),
     SetBrightness(BrightnessOp),
     ToggleSleep,
@@ -220,6 +305,8 @@ pub struct ConfigContext<'a> {
     pub current_page_idx: usize,
     pub total_pages: usize,
     pub current_brightness: u8,
+    pub device_key: &'a str,
+    pub available_decks: &'a [DeckDeviceInfo],
 }
 
 impl<'a> ConfigContext<'a> {
@@ -266,6 +353,8 @@ pub struct ActionContext<'a> {
     pub current_page_idx: usize,
     pub total_pages: usize,
     pub current_brightness: u8,
+    pub device_key: &'a str,
+    pub available_decks: &'a [DeckDeviceInfo],
     pub commands: Vec<HostCommand>,
 }
 
@@ -279,6 +368,31 @@ impl<'a> ActionContext<'a> {
         total_pages: usize,
         current_brightness: u8,
     ) -> Self {
+        Self::with_decks(
+            slot,
+            settings,
+            available_profiles,
+            active_profile_name,
+            current_page_idx,
+            total_pages,
+            current_brightness,
+            "",
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_decks(
+        slot: &'a str,
+        settings: &'a mut HashMap<String, Value>,
+        available_profiles: &'a [String],
+        active_profile_name: &'a str,
+        current_page_idx: usize,
+        total_pages: usize,
+        current_brightness: u8,
+        device_key: &'a str,
+        available_decks: &'a [DeckDeviceInfo],
+    ) -> Self {
         Self {
             slot,
             surface: SlotSurface::from_slot(slot),
@@ -288,6 +402,8 @@ impl<'a> ActionContext<'a> {
             current_page_idx,
             total_pages: total_pages.max(1),
             current_brightness,
+            device_key,
+            available_decks,
             commands: Vec::new(),
         }
     }

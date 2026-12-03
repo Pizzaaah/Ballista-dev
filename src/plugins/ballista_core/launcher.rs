@@ -2,7 +2,6 @@ use crate::core::plugin_bridge::BridgeConfigRow;
 use crate::native_sdk::plugin::{
     make_row, ActionContext, BallistaAction, ConfigChange, ConfigContext, HostCommand,
 };
-use crate::plugins::ballista_core::system_metrics::draw_cairo_text;
 use serde_json::json;
 use std::process::Command;
 
@@ -404,6 +403,7 @@ impl BallistaAction for LauncherAction {
             }
             _ => {
                 // 3x3 App Grid emblem before user picks an app
+                // (No baked bottom caption — editable Appearance Title displays "Launcher" or chosen app name)
                 let cell = min_d * 0.11;
                 let gap = min_d * 0.055;
                 let total = cell * 3.0 + gap * 2.0;
@@ -421,17 +421,6 @@ impl BallistaAction for LauncherAction {
                     }
                 }
                 let _ = cr.fill();
-                draw_cairo_text(
-                    cr,
-                    "Pick App",
-                    4.0,
-                    h - (min_d * 0.21),
-                    (min_d * 0.125).clamp(8.5, 13.0),
-                    (0.78, 0.78, 0.86),
-                    true,
-                    pango::Alignment::Center,
-                    w - 8.0,
-                );
             }
         }
         true

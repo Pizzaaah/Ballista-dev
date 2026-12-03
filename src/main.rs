@@ -60,24 +60,45 @@ fn main() -> glib::ExitCode {
     let win_cli = main_win_cell.clone();
     let hold_cli = hold_guard_cell.clone();
     app.connect_command_line(move |app, cmdline| {
-        let start_background = cmdline.arguments().iter().any(|arg| {
-            let s = arg.to_string_lossy();
-            s == "--background" || s == "-b" || s == "--tray"
-        });
+        let args: Vec<String> = cmdline
+            .arguments()
+            .iter()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        let start_background = args
+            .iter()
+            .any(|s| s == "--background" || s == "-b" || s == "--tray");
+        let fake_version = args
+            .windows(2)
+            .find(|w| w[0] == "--fake-version")
+            .map(|w| w[1].trim().to_string())
+            .filter(|v| !v.is_empty());
 
         let mut slot = win_cli.borrow_mut();
         if let Some(ref existing) = *slot {
-            if !start_background {
+            if !start_background || fake_version.is_some() {
                 existing.show_and_present();
+            }
+            if let Some(fv) = fake_version {
+                let win_ref = existing.window.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+                    ui::updater::check_for_update_with_local_version(&win_ref, fv);
+                });
             }
         } else {
             // Keep background service alive even when the window is closed/hidden
             *hold_cli.borrow_mut() = Some(app.hold());
             let main_win = Rc::new(ui::MainWindow::new(app, hold_cli.clone()));
-            if !start_background {
+            if !start_background || fake_version.is_some() {
                 main_win.show_and_present();
             } else {
                 tracing::info!("Ballista started in background tray service mode");
+            }
+            if let Some(fv) = fake_version {
+                let win_ref = main_win.window.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || {
+                    ui::updater::check_for_update_with_local_version(&win_ref, fv);
+                });
             }
             *slot = Some(main_win);
         }

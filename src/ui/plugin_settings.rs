@@ -15,6 +15,12 @@ use std::rc::Rc;
 pub type ActivePluginSettingsRegistry =
     Rc<RefCell<Option<(String, std::boxed::Box<dyn Fn(&[BridgeConfigRow])>)>>>;
 
+#[derive(Clone)]
+enum SettingsDialogTarget {
+    PluginGlobal { plugin_id: String },
+    ActionSlot { virtual_slot: String },
+}
+
 pub fn open_plugin_settings_dialog(
     parent: &impl IsA<gtk::Window>,
     plugin_id: &str,
@@ -22,12 +28,64 @@ pub fn open_plugin_settings_dialog(
     plugin_manager: Rc<RefCell<PluginManager>>,
     active_dialog_cb: ActivePluginSettingsRegistry,
 ) {
+    open_live_settings_dialog(
+        parent,
+        SettingsDialogTarget::PluginGlobal {
+            plugin_id: plugin_id.to_string(),
+        },
+        &format!("{plugin_name} Settings"),
+        &format!("{plugin_name} Settings"),
+        "Changes apply immediately to the live plugin instance",
+        "This plugin does not expose any global configuration settings.",
+        plugin_manager,
+        active_dialog_cb,
+    );
+}
+
+pub fn open_action_step_settings_dialog(
+    parent: &impl IsA<gtk::Window>,
+    virtual_slot: &str,
+    plugin_name: &str,
+    action_name: &str,
+    plugin_manager: Rc<RefCell<PluginManager>>,
+    active_dialog_cb: ActivePluginSettingsRegistry,
+) {
+    let title = if plugin_name.is_empty() {
+        format!("{action_name} Settings")
+    } else {
+        format!("{plugin_name}: {action_name}")
+    };
+    open_live_settings_dialog(
+        parent,
+        SettingsDialogTarget::ActionSlot {
+            virtual_slot: virtual_slot.to_string(),
+        },
+        &title,
+        action_name,
+        "Changes save automatically to this Multi-Action step",
+        "This action does not expose any configurable settings.",
+        plugin_manager,
+        active_dialog_cb,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_live_settings_dialog(
+    parent: &impl IsA<gtk::Window>,
+    target: SettingsDialogTarget,
+    window_title: &str,
+    group_title: &str,
+    group_desc: &str,
+    empty_msg: &str,
+    plugin_manager: Rc<RefCell<PluginManager>>,
+    active_dialog_cb: ActivePluginSettingsRegistry,
+) {
     let window = Window::builder()
-        .title(&format!("{plugin_name} Settings"))
+        .title(window_title)
         .transient_for(parent)
         .modal(true)
-        .default_width(600)
-        .default_height(500)
+        .default_width(580)
+        .default_height(460)
         .build();
 
     window.add_css_class("ballista-modal");
@@ -59,14 +117,14 @@ pub fn open_plugin_settings_dialog(
     group_holder.set_margin_start(16);
     group_holder.set_margin_end(16);
 
-    let loading_lbl = Label::new(Some("Loading plugin settings..."));
+    let loading_lbl = Label::new(Some("Loading settings..."));
     loading_lbl.add_css_class("dim-label");
     loading_lbl.set_margin_top(24);
     group_holder.append(&loading_lbl);
 
     let custom_group = PreferencesGroup::new();
-    custom_group.set_title(&format!("{plugin_name} Configuration"));
-    custom_group.set_description(Some("Live settings provided by this plugin"));
+    custom_group.set_title(group_title);
+    custom_group.set_description(Some(group_desc));
     page.add(&custom_group);
 
     let content_wrapper = Box::new(Orientation::Vertical, 0);
@@ -80,13 +138,62 @@ pub fn open_plugin_settings_dialog(
     let rendered_widgets: Rc<RefCell<Vec<gtk::Widget>>> = Rc::new(RefCell::new(Vec::new()));
     let is_syncing: Rc<Cell<bool>> = Rc::new(Cell::new(false));
 
-    let pid_str = plugin_id.to_string();
-    let pname_str = plugin_name.to_string();
+    let registry_key = match &target {
+        SettingsDialogTarget::PluginGlobal { plugin_id } => plugin_id.clone(),
+        SettingsDialogTarget::ActionSlot { virtual_slot } => virtual_slot.clone(),
+    };
+    let target_render = target.clone();
+    let group_title_str = group_title.to_string();
+    let group_desc_str = group_desc.to_string();
+    let empty_msg_str = empty_msg.to_string();
     let pm_render = plugin_manager.clone();
     let holder_ref = group_holder.clone();
     let rendered_rows_ref = rendered_rows.clone();
     let rendered_widgets_ref = rendered_widgets.clone();
     let syncing_ref = is_syncing.clone();
+
+    let send_row_change = Rc::new(
+        move |pm: &Rc<RefCell<PluginManager>>,
+              tgt: &SettingsDialogTarget,
+              row_idx: usize,
+              selected: Option<usize>,
+              active: Option<bool>,
+              text: Option<String>,
+              color: Option<String>,
+              value: Option<f64>| {
+            match tgt {
+                SettingsDialogTarget::PluginGlobal { plugin_id } => {
+                    pm.borrow().bridge.set_plugin_settings_row(
+                        plugin_id, row_idx, selected, active, text, color, value,
+                    );
+                }
+                SettingsDialogTarget::ActionSlot { virtual_slot } => {
+                    pm.borrow().bridge.set_action_config_row(
+                        virtual_slot,
+                        row_idx,
+                        selected,
+                        active,
+                        text,
+                        color,
+                        value,
+                    );
+                }
+            }
+        },
+    );
+
+    let send_button_trigger = Rc::new(
+        move |pm: &Rc<RefCell<PluginManager>>, tgt: &SettingsDialogTarget, row_idx: usize| {
+            match tgt {
+                SettingsDialogTarget::PluginGlobal { plugin_id } => {
+                    pm.borrow().bridge.trigger_plugin_settings_button(plugin_id, row_idx);
+                }
+                SettingsDialogTarget::ActionSlot { virtual_slot } => {
+                    pm.borrow().bridge.trigger_action_config_button(virtual_slot, row_idx);
+                }
+            }
+        },
+    );
 
     let render_rows = Rc::new(move |rows: &[BridgeConfigRow]| {
         let visible_rows: Vec<BridgeConfigRow> = rows.iter().filter(|r| r.visible).cloned().collect();
@@ -209,7 +316,7 @@ pub fn open_plugin_settings_dialog(
         rendered_widgets_ref.borrow_mut().clear();
 
         if visible_rows.is_empty() {
-            let empty = Label::new(Some("This plugin does not expose any global configuration settings."));
+            let empty = Label::new(Some(&empty_msg_str));
             empty.add_css_class("dim-label");
             empty.set_margin_top(28);
             empty.set_wrap(true);
@@ -219,16 +326,18 @@ pub fn open_plugin_settings_dialog(
         }
 
         let group = PreferencesGroup::new();
-        group.set_title(&format!("{pname_str} Settings"));
-        group.set_description(Some("Changes apply immediately to the live plugin instance"));
+        group.set_title(&group_title_str);
+        group.set_description(Some(&group_desc_str));
 
         syncing_ref.set(true);
 
         for row in &visible_rows {
-            let pid_cb = pid_str.clone();
+            let tgt_cb = target_render.clone();
             let row_idx = row.index;
             let pm_cb = pm_render.clone();
             let sync_guard = syncing_ref.clone();
+            let send_change = send_row_change.clone();
+            let send_btn = send_button_trigger.clone();
 
             match row.row_type.as_str() {
                 "EntryRow" => {
@@ -243,15 +352,7 @@ pub fn open_plugin_settings_dialog(
                             return;
                         }
                         let txt = e.text().to_string();
-                        pm_cb.borrow().bridge.set_plugin_settings_row(
-                            &pid_cb,
-                            row_idx,
-                            None,
-                            None,
-                            Some(txt),
-                            None,
-                            None,
-                        );
+                        send_change(&pm_cb, &tgt_cb, row_idx, None, None, Some(txt), None, None);
                     });
 
                     group.add(&er);
@@ -269,15 +370,7 @@ pub fn open_plugin_settings_dialog(
                             return;
                         }
                         let txt = e.text().to_string();
-                        pm_cb.borrow().bridge.set_plugin_settings_row(
-                            &pid_cb,
-                            row_idx,
-                            None,
-                            None,
-                            Some(txt),
-                            None,
-                            None,
-                        );
+                        send_change(&pm_cb, &tgt_cb, row_idx, None, None, Some(txt), None, None);
                     });
 
                     group.add(&pr);
@@ -296,8 +389,9 @@ pub fn open_plugin_settings_dialog(
                         if sync_guard.get() {
                             return;
                         }
-                        pm_cb.borrow().bridge.set_plugin_settings_row(
-                            &pid_cb,
+                        send_change(
+                            &pm_cb,
+                            &tgt_cb,
                             row_idx,
                             None,
                             Some(s.is_active()),
@@ -336,8 +430,9 @@ pub fn open_plugin_settings_dialog(
                         if sync_guard.get() {
                             return;
                         }
-                        pm_cb.borrow().bridge.set_plugin_settings_row(
-                            &pid_cb,
+                        send_change(
+                            &pm_cb,
+                            &tgt_cb,
                             row_idx,
                             Some(c.selected() as usize),
                             None,
@@ -365,8 +460,9 @@ pub fn open_plugin_settings_dialog(
                         if sync_guard.get() {
                             return;
                         }
-                        pm_cb.borrow().bridge.set_plugin_settings_row(
-                            &pid_cb,
+                        send_change(
+                            &pm_cb,
+                            &tgt_cb,
                             row_idx,
                             None,
                             None,
@@ -399,8 +495,9 @@ pub fn open_plugin_settings_dialog(
                         if sync_guard.get() {
                             return;
                         }
-                        pm_cb.borrow().bridge.set_plugin_settings_row(
-                            &pid_cb,
+                        send_change(
+                            &pm_cb,
+                            &tgt_cb,
                             row_idx,
                             None,
                             None,
@@ -431,15 +528,7 @@ pub fn open_plugin_settings_dialog(
                             return;
                         }
                         let hex = rgba_to_hex(&c.rgba());
-                        pm_cb.borrow().bridge.set_plugin_settings_row(
-                            &pid_cb,
-                            row_idx,
-                            None,
-                            None,
-                            None,
-                            Some(hex),
-                            None,
-                        );
+                        send_change(&pm_cb, &tgt_cb, row_idx, None, None, None, Some(hex), None);
                     });
 
                     ar.add_suffix(&cb);
@@ -467,7 +556,7 @@ pub fn open_plugin_settings_dialog(
                     }
 
                     btn.connect_clicked(move |_| {
-                        pm_cb.borrow().bridge.trigger_plugin_settings_button(&pid_cb, row_idx);
+                        send_btn(&pm_cb, &tgt_cb, row_idx);
                     });
 
                     ar.add_suffix(&btn);
@@ -491,10 +580,10 @@ pub fn open_plugin_settings_dialog(
         syncing_ref.set(false);
     });
 
-    // Register live callback so incoming BridgeEvent::PluginSettingsRows updates this dialog live!
+    // Register live callback so incoming BridgeEvent updates this dialog live!
     let render_for_registry = render_rows.clone();
     *active_dialog_cb.borrow_mut() = Some((
-        plugin_id.to_string(),
+        registry_key,
         std::boxed::Box::new(move |rows: &[BridgeConfigRow]| {
             render_for_registry(rows);
         }),
@@ -508,10 +597,20 @@ pub fn open_plugin_settings_dialog(
     });
 
     // Immediately render cached rows if available, and request fresh live rows from the bridge
-    if let Some(cached) = plugin_manager.borrow().get_live_plugin_settings_rows(plugin_id) {
-        render_rows(&cached);
+    match &target {
+        SettingsDialogTarget::PluginGlobal { plugin_id } => {
+            if let Some(cached) = plugin_manager.borrow().get_live_plugin_settings_rows(plugin_id) {
+                render_rows(&cached);
+            }
+            plugin_manager.borrow().bridge.get_plugin_settings_rows(plugin_id);
+        }
+        SettingsDialogTarget::ActionSlot { virtual_slot } => {
+            if let Some(cached) = plugin_manager.borrow().get_live_config_rows(virtual_slot) {
+                render_rows(&cached);
+            }
+            plugin_manager.borrow().bridge.get_action_config_rows(virtual_slot);
+        }
     }
-    plugin_manager.borrow().bridge.get_plugin_settings_rows(plugin_id);
 
     window.present();
 }

@@ -1,7 +1,8 @@
 use crate::core::ConnectedDevice;
+use crate::ui::store::{format_store_updates_tooltip, PluginUpdateSummary};
 use adw::HeaderBar;
 use gtk::prelude::*;
-use gtk::{Box, Button, DropDown, Orientation, StringList};
+use gtk::{Box, Button, DropDown, Image, Label, Orientation, Overlay, StringList};
 
 #[derive(Clone)]
 pub struct Header {
@@ -9,6 +10,7 @@ pub struct Header {
     pub device_dropdown: DropDown,
     pub profile_dropdown: DropDown,
     pub store_button: Button,
+    pub store_badge: Label,
     pub settings_button: Button,
 }
 
@@ -66,9 +68,28 @@ impl Header {
             }
         }
 
-        let store_button = Button::from_icon_name("store-badge-symbolic");
+        let store_icon = Image::from_icon_name("store-badge-symbolic");
+        store_icon.set_pixel_size(16);
+        store_icon.set_halign(gtk::Align::Center);
+        store_icon.set_valign(gtk::Align::Center);
+
+        let store_badge = Label::new(None);
+        store_badge.add_css_class("store-update-count-badge");
+        store_badge.set_halign(gtk::Align::End);
+        store_badge.set_valign(gtk::Align::Start);
+        store_badge.set_can_target(false);
+        store_badge.set_visible(false);
+
+        let store_overlay = Overlay::new();
+        store_overlay.set_size_request(32, 32);
+        store_overlay.set_child(Some(&store_icon));
+        store_overlay.add_overlay(&store_badge);
+
+        let store_button = Button::new();
+        store_button.set_child(Some(&store_overlay));
         store_button.set_tooltip_text(Some("Plugin Store / Marketplace"));
         store_button.add_css_class("flat");
+        store_button.add_css_class("header-store-btn");
 
         let settings_button = Button::from_icon_name("emblem-system-symbolic");
         settings_button.set_tooltip_text(Some("Preferences & Settings"));
@@ -83,7 +104,31 @@ impl Header {
             device_dropdown,
             profile_dropdown,
             store_button,
+            store_badge,
             settings_button,
+        }
+    }
+
+    /// Updates the headerbar Store icon tint, numeric badge, and hover tooltip
+    /// based on currently available plugin updates from Ballista Market.
+    pub fn set_store_updates(&self, updates: &[PluginUpdateSummary]) {
+        if updates.is_empty() {
+            self.store_button.remove_css_class("has-updates");
+            self.store_badge.set_label("");
+            self.store_badge.set_visible(false);
+            self.store_button
+                .set_tooltip_text(Some("Plugin Store / Marketplace"));
+        } else {
+            self.store_button.add_css_class("has-updates");
+            let count_text = if updates.len() > 9 {
+                "9+".to_string()
+            } else {
+                updates.len().to_string()
+            };
+            self.store_badge.set_label(&count_text);
+            self.store_badge.set_visible(true);
+            let tooltip = format_store_updates_tooltip(updates);
+            self.store_button.set_tooltip_text(Some(&tooltip));
         }
     }
 

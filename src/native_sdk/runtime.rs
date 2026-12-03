@@ -2,7 +2,7 @@ use crate::core::plugin_bridge::BridgeConfigRow;
 use crate::models::Page;
 use crate::native_sdk::plugin::{
     ActionContext, ActionDescriptor, BallistaAction, BallistaPlugin, ConfigChange, ConfigContext,
-    HostCommand, SlotSurface, TargetCaps,
+    DeckDeviceInfo, HostCommand, SlotSurface, TargetCaps,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -55,6 +55,8 @@ struct NativeHostInner {
     /// Per-device isolated runtimes keyed by `ConnectedDevice::stable_key()` so EVERY connected
     /// Stream Deck ticks, renders, and executes actions simultaneously regardless of GUI selection.
     decks: HashMap<String, DeviceRuntime>,
+    /// Live snapshot of all connected Stream Decks and the created pages of each deck's active profile.
+    available_decks: Vec<DeckDeviceInfo>,
 }
 
 impl NativePluginHost {
@@ -63,6 +65,7 @@ impl NativePluginHost {
             inner: Arc::new(Mutex::new(NativeHostInner {
                 plugins: Vec::new(),
                 decks: HashMap::new(),
+                available_decks: Vec::new(),
             })),
         }
     }
@@ -103,10 +106,88 @@ impl NativePluginHost {
             .unwrap_or(TargetCaps::KEYS_AND_DIALS)
     }
 
+    /// Returns whether this action supports editable Appearance titles on `surface`.
+    /// External (StreamController / native market) plugins default to `true`.
+    pub fn is_title_editable(&self, plugin_id: &str, action_id: &str, surface: SlotSurface) -> bool {
+        self.find_descriptor(plugin_id, action_id)
+            .map(|d| d.title_editable.supports(surface))
+            .unwrap_or(true)
+    }
+
+    /// Updates the live multi-device catalog (connected decks & each deck's created pages).
+    pub fn set_available_decks(&self, decks: Vec<DeckDeviceInfo>) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.available_decks = decks;
+    }
+
+    /// Returns a cloned snapshot of all connected decks and their created page names.
+    pub fn available_decks_snapshot(&self) -> Vec<DeckDeviceInfo> {
+        let guard = self.inner.lock().unwrap();
+        guard.available_decks.clone()
+    }
+
+    /// Re-runs `on_load` on all active instances matching `action_id` across EVERY connected device
+    /// so cross-deck actions (like `ballista.deck_control` Go to Page keys & Page Switcher dials)
+    /// immediately pick up renamed, added, or deleted pages across all decks.
+    pub fn refresh_action_across_decks(
+        &self,
+        action_id: &str,
+    ) -> Vec<(String, String, Vec<HostCommand>)> {
+        let mut guard = self.inner.lock().unwrap();
+        let avail_decks = guard.available_decks.clone();
+        let mut results = Vec::new();
+        for (device_key, rt) in guard.decks.iter_mut() {
+            let deck = rt.deck.clone();
+            for (slot, inst) in rt.instances.iter_mut() {
+                if inst.action_id == action_id {
+                    let mut ctx = ActionContext::with_decks(
+                        slot,
+                        &mut inst.settings,
+                        &deck.available_profiles,
+                        &deck.active_profile_name,
+                        deck.current_page_idx,
+                        deck.total_pages,
+                        deck.current_brightness,
+                        device_key,
+                        &avail_decks,
+                    );
+                    inst.action.on_load(&mut ctx);
+                    if !ctx.commands.is_empty() {
+                        results.push((device_key.clone(), slot.clone(), ctx.commands));
+                    }
+                }
+            }
+        }
+        results
+    }
+
+    /// Returns the created page names for `device_key`'s active profile (always >= 1 entry).
+    pub fn page_names_for(&self, device_key: &str) -> Vec<String> {
+        let guard = self.inner.lock().unwrap();
+        if let Some(info) = guard
+            .available_decks
+            .iter()
+            .find(|d| d.device_key == device_key)
+        {
+            if !info.page_names.is_empty() {
+                return info.page_names.clone();
+            }
+        }
+        let count = guard
+            .decks
+            .get(device_key)
+            .map(|rt| rt.deck.total_pages.max(1))
+            .unwrap_or(1);
+        (1..=count).map(|i| format!("Page {i}")).collect()
+    }
+
     /// Drops runtimes for any disconnected devices not in `active_device_keys`.
     pub fn retain_devices(&self, active_device_keys: &HashSet<String>) {
         let mut guard = self.inner.lock().unwrap();
         guard.decks.retain(|k, _| active_device_keys.contains(k));
+        guard
+            .available_decks
+            .retain(|d| active_device_keys.contains(&d.device_key));
     }
 
     pub fn set_deck_state(
@@ -162,6 +243,7 @@ impl NativePluginHost {
             .or_default()
             .deck
             .clone();
+        let avail_decks = guard.available_decks.clone();
 
         let mut desired: Vec<(String, String, String, String, HashMap<String, Value>)> = Vec::new();
         for (k, act) in &page.keys {
@@ -207,7 +289,7 @@ impl NativePluginHost {
                     .and_then(|rt| rt.instances.get_mut(&slot))
                 {
                     inst.settings = settings;
-                    let mut ctx = ActionContext::new(
+                    let mut ctx = ActionContext::with_decks(
                         &slot,
                         &mut inst.settings,
                         &deck.available_profiles,
@@ -215,6 +297,8 @@ impl NativePluginHost {
                         deck.current_page_idx,
                         deck.total_pages,
                         deck.current_brightness,
+                        device_key,
+                        &avail_decks,
                     );
                     inst.action.on_load(&mut ctx);
                     let cmds = ctx.commands;
@@ -233,7 +317,7 @@ impl NativePluginHost {
 
             if let Some(mut action) = created {
                 let mut settings_mut = settings;
-                let mut ctx = ActionContext::new(
+                let mut ctx = ActionContext::with_decks(
                     &slot,
                     &mut settings_mut,
                     &deck.available_profiles,
@@ -241,6 +325,8 @@ impl NativePluginHost {
                     deck.current_page_idx,
                     deck.total_pages,
                     deck.current_brightness,
+                    device_key,
+                    &avail_decks,
                 );
                 action.on_load(&mut ctx);
                 let cmds = ctx.commands;
@@ -305,13 +391,14 @@ impl NativePluginHost {
         updates: HashMap<String, Value>,
     ) -> Vec<HostCommand> {
         let mut guard = self.inner.lock().unwrap();
+        let avail_decks = guard.available_decks.clone();
         if let Some(rt) = guard.decks.get_mut(device_key) {
             let deck = rt.deck.clone();
             if let Some(inst) = rt.instances.get_mut(slot) {
                 for (k, v) in updates {
                     inst.settings.insert(k, v);
                 }
-                let mut ctx = ActionContext::new(
+                let mut ctx = ActionContext::with_decks(
                     slot,
                     &mut inst.settings,
                     &deck.available_profiles,
@@ -319,6 +406,8 @@ impl NativePluginHost {
                     deck.current_page_idx,
                     deck.total_pages,
                     deck.current_brightness,
+                    device_key,
+                    &avail_decks,
                 );
                 inst.action.on_load(&mut ctx);
                 return ctx.commands;
@@ -340,6 +429,8 @@ impl NativePluginHost {
             current_page_idx: rt.deck.current_page_idx,
             total_pages: rt.deck.total_pages,
             current_brightness: rt.deck.current_brightness,
+            device_key,
+            available_decks: &guard.available_decks,
         };
         Some(inst.action.config_rows(&ctx))
     }
@@ -352,10 +443,11 @@ impl NativePluginHost {
         change: ConfigChange,
     ) -> (Vec<HostCommand>, Option<HashMap<String, Value>>) {
         let mut guard = self.inner.lock().unwrap();
+        let avail_decks = guard.available_decks.clone();
         if let Some(rt) = guard.decks.get_mut(device_key) {
             let deck = rt.deck.clone();
             if let Some(inst) = rt.instances.get_mut(slot) {
-                let mut ctx = ActionContext::new(
+                let mut ctx = ActionContext::with_decks(
                     slot,
                     &mut inst.settings,
                     &deck.available_profiles,
@@ -363,6 +455,8 @@ impl NativePluginHost {
                     deck.current_page_idx,
                     deck.total_pages,
                     deck.current_brightness,
+                    device_key,
+                    &avail_decks,
                 );
                 inst.action.on_config_changed(&mut ctx, row_idx, change);
                 let cmds = ctx.commands;
@@ -380,10 +474,11 @@ impl NativePluginHost {
         row_idx: usize,
     ) -> (Vec<HostCommand>, Option<HashMap<String, Value>>) {
         let mut guard = self.inner.lock().unwrap();
+        let avail_decks = guard.available_decks.clone();
         if let Some(rt) = guard.decks.get_mut(device_key) {
             let deck = rt.deck.clone();
             if let Some(inst) = rt.instances.get_mut(slot) {
-                let mut ctx = ActionContext::new(
+                let mut ctx = ActionContext::with_decks(
                     slot,
                     &mut inst.settings,
                     &deck.available_profiles,
@@ -391,6 +486,8 @@ impl NativePluginHost {
                     deck.current_page_idx,
                     deck.total_pages,
                     deck.current_brightness,
+                    device_key,
+                    &avail_decks,
                 );
                 inst.action.on_button_clicked(&mut ctx, row_idx);
                 let cmds = ctx.commands;
@@ -408,10 +505,11 @@ impl NativePluginHost {
         is_down: bool,
     ) -> (Vec<HostCommand>, Option<HashMap<String, Value>>) {
         let mut guard = self.inner.lock().unwrap();
+        let avail_decks = guard.available_decks.clone();
         if let Some(rt) = guard.decks.get_mut(device_key) {
             let deck = rt.deck.clone();
             if let Some(inst) = rt.instances.get_mut(slot) {
-                let mut ctx = ActionContext::new(
+                let mut ctx = ActionContext::with_decks(
                     slot,
                     &mut inst.settings,
                     &deck.available_profiles,
@@ -419,6 +517,8 @@ impl NativePluginHost {
                     deck.current_page_idx,
                     deck.total_pages,
                     deck.current_brightness,
+                    device_key,
+                    &avail_decks,
                 );
                 if is_down {
                     inst.action.on_key_down(&mut ctx);
@@ -440,10 +540,11 @@ impl NativePluginHost {
         delta: i32,
     ) -> (Vec<HostCommand>, Option<HashMap<String, Value>>) {
         let mut guard = self.inner.lock().unwrap();
+        let avail_decks = guard.available_decks.clone();
         if let Some(rt) = guard.decks.get_mut(device_key) {
             let deck = rt.deck.clone();
             if let Some(inst) = rt.instances.get_mut(slot) {
-                let mut ctx = ActionContext::new(
+                let mut ctx = ActionContext::with_decks(
                     slot,
                     &mut inst.settings,
                     &deck.available_profiles,
@@ -451,6 +552,8 @@ impl NativePluginHost {
                     deck.current_page_idx,
                     deck.total_pages,
                     deck.current_brightness,
+                    device_key,
+                    &avail_decks,
                 );
                 inst.action.on_dial_rotate(&mut ctx, delta);
                 let cmds = ctx.commands;
@@ -468,10 +571,11 @@ impl NativePluginHost {
         is_down: bool,
     ) -> (Vec<HostCommand>, Option<HashMap<String, Value>>) {
         let mut guard = self.inner.lock().unwrap();
+        let avail_decks = guard.available_decks.clone();
         if let Some(rt) = guard.decks.get_mut(device_key) {
             let deck = rt.deck.clone();
             if let Some(inst) = rt.instances.get_mut(slot) {
-                let mut ctx = ActionContext::new(
+                let mut ctx = ActionContext::with_decks(
                     slot,
                     &mut inst.settings,
                     &deck.available_profiles,
@@ -479,6 +583,8 @@ impl NativePluginHost {
                     deck.current_page_idx,
                     deck.total_pages,
                     deck.current_brightness,
+                    device_key,
+                    &avail_decks,
                 );
                 if is_down {
                     inst.action.on_dial_press(&mut ctx);
@@ -501,10 +607,11 @@ impl NativePluginHost {
         norm_y: f64,
     ) -> (Vec<HostCommand>, Option<HashMap<String, Value>>) {
         let mut guard = self.inner.lock().unwrap();
+        let avail_decks = guard.available_decks.clone();
         if let Some(rt) = guard.decks.get_mut(device_key) {
             let deck = rt.deck.clone();
             if let Some(inst) = rt.instances.get_mut(slot) {
-                let mut ctx = ActionContext::new(
+                let mut ctx = ActionContext::with_decks(
                     slot,
                     &mut inst.settings,
                     &deck.available_profiles,
@@ -512,6 +619,8 @@ impl NativePluginHost {
                     deck.current_page_idx,
                     deck.total_pages,
                     deck.current_brightness,
+                    device_key,
+                    &avail_decks,
                 );
                 inst.action
                     .on_touch_tap(&mut ctx, norm_x.clamp(0.0, 1.0), norm_y.clamp(0.0, 1.0));
@@ -529,6 +638,7 @@ impl NativePluginHost {
         let mut guard = self.inner.lock().unwrap();
         let now = Instant::now();
         let mut results = Vec::new();
+        let avail_decks = guard.available_decks.clone();
 
         for (device_key, rt) in guard.decks.iter_mut() {
             let deck = rt.deck.clone();
@@ -536,7 +646,7 @@ impl NativePluginHost {
                 if let Some(interval) = inst.action.tick_interval() {
                     if now.duration_since(inst.last_tick) >= interval {
                         inst.last_tick = now;
-                        let mut ctx = ActionContext::new(
+                        let mut ctx = ActionContext::with_decks(
                             slot,
                             &mut inst.settings,
                             &deck.available_profiles,
@@ -544,6 +654,8 @@ impl NativePluginHost {
                             deck.current_page_idx,
                             deck.total_pages,
                             deck.current_brightness,
+                            device_key,
+                            &avail_decks,
                         );
                         inst.action.on_tick(&mut ctx);
                         if !ctx.commands.is_empty() {

@@ -28,6 +28,7 @@
 @define-color ballista_dial_rim alpha(@window_fg_color, 0.14);
 @define-color ballista_accent_bright mix(@accent_bg_color, white, 0.22);
 @define-color ballista_dial_badge_fg mix(@window_fg_color, #14b8a6, 0.65);
+@define-color ballista_update_amber mix(@window_fg_color, #f59e0b, 0.85);
 
 window.ballista-main {
     background-color: @ballista_canvas_bg;
@@ -41,6 +42,37 @@ headerbar.ballista-headerbar {
     min-height: 48px;
     padding: 0 8px;
     color: @headerbar_fg_color;
+}
+
+headerbar.ballista-headerbar button.header-store-btn {
+    min-width: 34px;
+    min-height: 34px;
+    padding: 0;
+    border-radius: 6px;
+    transition: background-color 140ms ease, color 140ms ease;
+}
+
+headerbar.ballista-headerbar button.header-store-btn.has-updates {
+    color: @ballista_update_amber;
+    background-color: rgba(217, 119, 6, 0.12);
+}
+
+headerbar.ballista-headerbar button.header-store-btn.has-updates:hover {
+    color: @ballista_update_amber;
+    background-color: rgba(245, 158, 11, 0.22);
+}
+
+.store-update-count-badge {
+    background-color: #d97706;
+    color: #ffffff;
+    font-size: 9px;
+    font-weight: 800;
+    min-width: 7px;
+    min-height: 13px;
+    padding: 0 3px;
+    border-radius: 999px;
+    border: 1.5px solid @headerbar_bg_color;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
 }
 
 .device-dropdown {
@@ -316,6 +348,11 @@ headerbar.ballista-headerbar {
     color: @ballista_fg;
 }
 
+.folder-lock-badge {
+    color: @destructive_color;
+    margin-left: 2px;
+}
+
 /* Visual Application Picker & Multi-Action Step Editor */
 .app-picker-root {
     background-color: @ballista_dialog_bg;
@@ -341,6 +378,52 @@ headerbar.ballista-headerbar {
     border: 1px solid @ballista_border;
     border-radius: 10px;
     padding: 6px 10px;
+    transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.multi-step-card.drop-hover {
+    border-color: @accent_bg_color;
+    background-color: alpha(@accent_bg_color, 0.14);
+}
+
+.multi-step-drag-handle {
+    color: @ballista_fg_subtle;
+    opacity: 0.72;
+}
+
+.multi-step-drag-handle:hover {
+    color: @ballista_fg;
+    opacity: 1.0;
+}
+
+.multi-step-plugin-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: @ballista_fg_strong;
+}
+
+.multi-step-plugin-sub {
+    font-size: 11px;
+    color: @ballista_fg_muted;
+}
+
+.multi-drop-zone {
+    background-color: @ballista_subtle_bg;
+    border: 1.5px dashed @ballista_border_strong;
+    border-radius: 10px;
+    padding: 11px 14px;
+    min-width: 280px;
+    transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.multi-drop-zone.drop-hover {
+    border-color: @accent_bg_color;
+    background-color: alpha(@accent_bg_color, 0.16);
+}
+
+.multi-drop-zone-label {
+    font-size: 12px;
+    color: @ballista_fg_muted;
 }
 
 .multi-step-badge {
@@ -388,6 +471,27 @@ headerbar.ballista-headerbar {
     box-shadow: 0 2px 8px alpha(@accent_bg_color, 0.45);
 }
 
+/* Locked pages render as red circular chips (subtle red ring when inactive, solid red when active) */
+.page-chip.locked {
+    background-color: alpha(@destructive_bg_color, 0.16);
+    border: 1px solid alpha(@destructive_bg_color, 0.55);
+    color: @destructive_color;
+}
+
+.page-chip.locked:hover {
+    background-color: alpha(@destructive_bg_color, 0.28);
+    border-color: alpha(@destructive_bg_color, 0.80);
+    color: @destructive_fg_color;
+}
+
+.page-chip.locked.active,
+.page-chip.locked.active:hover {
+    background-color: @destructive_bg_color;
+    border: none;
+    color: @destructive_fg_color;
+    box-shadow: 0 2px 8px alpha(@destructive_bg_color, 0.50);
+}
+
 .page-add-chip, .page-remove-chip {
     min-width: 26px;
     min-height: 26px;
@@ -401,12 +505,90 @@ headerbar.ballista-headerbar {
     background-color: alpha(@window_fg_color, 0.08);
 }
 
+/* Centered Page Name & Lock Pill in the Property Inspector Header */
+.page-name-pill {
+    background-color: @ballista_pill_bg;
+    border: 1px solid @ballista_border;
+    border-radius: 12px;
+    padding: 1px 6px;
+    transition: border-color 160ms ease, box-shadow 160ms ease, background-color 160ms ease;
+}
+
+.page-name-pill:focus-within {
+    border-color: alpha(@accent_bg_color, 0.70);
+    box-shadow: 0 0 0 2px alpha(@accent_bg_color, 0.16);
+}
+
+.page-name-pill.locked {
+    border-color: alpha(@destructive_bg_color, 0.55);
+    background-color: alpha(@destructive_bg_color, 0.08);
+}
+
+entry.page-name-entry {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    min-height: 32px;
+    padding: 2px 6px;
+    font-size: 13px;
+    font-weight: 700;
+    color: @ballista_fg_strong;
+}
+
+entry.page-name-entry > text {
+    padding: 3px 0;
+    min-height: 24px;
+}
+
+entry.page-name-entry:focus,
+entry.page-name-entry:focus-within {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+}
+
+.page-name-pill.locked entry.page-name-entry {
+    color: @ballista_fg_muted;
+}
+
+.page-lock-btn {
+    min-width: 26px;
+    min-height: 26px;
+    border-radius: 13px;
+    padding: 0;
+    color: @ballista_fg_subtle;
+    transition: all 140ms ease;
+}
+
+.page-lock-btn:hover {
+    color: @ballista_fg_strong;
+    background-color: alpha(@window_fg_color, 0.08);
+}
+
+.page-lock-btn.locked {
+    color: @destructive_color;
+    background-color: alpha(@destructive_bg_color, 0.18);
+}
+
+.page-lock-btn.locked:hover {
+    color: @destructive_fg_color;
+    background-color: @destructive_bg_color;
+}
+
 /* Property Inspector */
 .property-inspector {
     background-color: @ballista_panel_bg;
     border-top: 1px solid @ballista_border_subtle;
     padding: 16px 24px;
     min-height: 220px;
+}
+
+.property-inspector:focus,
+.property-inspector:focus-visible {
+    outline: none;
+    box-shadow: none;
 }
 
 .inspector-header {
@@ -1167,4 +1349,121 @@ paned > separator:hover {
 .about-version-value {
     font-weight: 700;
     color: @ballista_fg_strong;
+}
+
+/* Enclosed Ballista Self-Updater Modal */
+.updater-dialog-root {
+    background-color: @ballista_dialog_bg;
+    color: @ballista_fg;
+    padding: 24px 28px 22px 28px;
+}
+
+.updater-title {
+    font-size: 20px;
+    font-weight: 800;
+    color: @ballista_fg_strong;
+}
+
+.updater-version {
+    font-size: 19px;
+    font-weight: 800;
+    color: @ballista_fg_strong;
+}
+
+.updater-stage-title {
+    font-size: 22px;
+    font-weight: 800;
+    color: @ballista_fg_strong;
+}
+
+.updater-changelog-link {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    padding: 3px 8px;
+    min-height: 0;
+    color: @accent_color;
+    font-size: 14.5px;
+    font-weight: 600;
+    border-radius: 6px;
+}
+
+.updater-changelog-link:hover {
+    color: @ballista_accent_bright;
+    background-color: alpha(@accent_bg_color, 0.12);
+}
+
+.updater-checkbox {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: @ballista_fg_muted;
+}
+
+.updater-btn-primary {
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
+    border: 1px solid alpha(@accent_bg_color, 0.85);
+    font-weight: 700;
+    font-size: 14.5px;
+    border-radius: 10px;
+    min-width: 122px;
+    min-height: 38px;
+    padding: 6px 18px;
+}
+
+.updater-btn-primary:hover {
+    background-color: @ballista_accent_bright;
+}
+
+.updater-btn-secondary {
+    background-color: @ballista_elevated_bg;
+    border: 1px solid @ballista_border_strong;
+    color: @ballista_fg_strong;
+    font-weight: 700;
+    font-size: 14.5px;
+    border-radius: 10px;
+    min-width: 122px;
+    min-height: 38px;
+    padding: 6px 18px;
+}
+
+.updater-btn-secondary:hover {
+    background-color: @ballista_elevated_hover;
+    border-color: alpha(@accent_bg_color, 0.45);
+}
+
+.updater-restart-btn {
+    min-width: 184px;
+    min-height: 44px;
+    font-size: 15.5px;
+    padding: 8px 26px;
+}
+
+.updater-btn-compact {
+    min-width: 82px;
+    min-height: 34px;
+    font-size: 12.5px;
+    padding: 5px 12px;
+}
+
+.updater-error-msg {
+    font-size: 12.5px;
+    color: @ballista_fg_muted;
+}
+
+progressbar.updater-progress {
+    min-height: 7px;
+}
+
+progressbar.updater-progress > trough {
+    min-height: 7px;
+    border-radius: 999px;
+    background-color: @ballista_subtle_bg;
+    border: 1px solid @ballista_border_strong;
+}
+
+progressbar.updater-progress > trough > progress {
+    min-height: 7px;
+    border-radius: 999px;
+    background-color: @accent_bg_color;
 }

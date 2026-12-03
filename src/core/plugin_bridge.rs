@@ -131,6 +131,13 @@ pub enum BridgeEvent {
         #[serde(default)]
         actions: Vec<BridgeActionMeta>,
     },
+    #[serde(rename = "plugin_init_error")]
+    PluginInitError {
+        plugin_id: String,
+        error: String,
+        #[serde(default)]
+        traceback: String,
+    },
     #[serde(rename = "set_media")]
     SetMedia {
         slot: String,
@@ -317,6 +324,15 @@ pub fn binary_file_stamp(path: &Path) -> Option<(u64, u64, u128)> {
     Some((ino, meta.len(), mtime_ns))
 }
 
+const KEY_HOLD_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[derive(Debug, Default, Clone, Copy)]
+struct KeyHoldState {
+    generation: u64,
+    pressed: bool,
+    hold_fired: bool,
+}
+
 struct NativeProcessHandle {
     stdin: ChildStdin,
     child: Child,
@@ -331,6 +347,7 @@ pub struct PluginBridge {
     native_plugins: Arc<Mutex<HashMap<String, NativeProcessHandle>>>,
     restarted_plugins: Arc<Mutex<HashSet<String>>>,
     slot_owners: Arc<Mutex<HashMap<String, String>>>,
+    key_hold_states: Arc<Mutex<HashMap<String, KeyHoldState>>>,
     event_callback: Arc<Mutex<Option<BridgeEventCallback>>>,
     pending_events: Arc<Mutex<Vec<BridgeEvent>>>,
 }
@@ -343,6 +360,7 @@ impl PluginBridge {
             native_plugins: Arc::new(Mutex::new(HashMap::new())),
             restarted_plugins: Arc::new(Mutex::new(HashSet::new())),
             slot_owners: Arc::new(Mutex::new(HashMap::new())),
+            key_hold_states: Arc::new(Mutex::new(HashMap::new())),
             event_callback: Arc::new(Mutex::new(None)),
             pending_events: Arc::new(Mutex::new(Vec::new())),
         }
@@ -741,6 +759,9 @@ impl PluginBridge {
     }
 
     pub fn destroy_action(&self, slot: &str) {
+        if let Ok(mut holds) = self.key_hold_states.lock() {
+            holds.remove(slot);
+        }
         let cmd = BridgeCommand {
             cmd: "destroy_action".into(),
             slot: Some(slot.into()),
@@ -758,6 +779,9 @@ impl PluginBridge {
         if let Ok(mut owners) = self.slot_owners.lock() {
             owners.clear();
         }
+        if let Ok(mut holds) = self.key_hold_states.lock() {
+            holds.clear();
+        }
         let cmd = BridgeCommand {
             cmd: "clear_all_actions".into(),
             ..Default::default()
@@ -770,6 +794,9 @@ impl PluginBridge {
         let prefix = format!("{device_key}::");
         if let Ok(mut owners) = self.slot_owners.lock() {
             owners.retain(|slot, _| !slot.starts_with(&prefix));
+        }
+        if let Ok(mut holds) = self.key_hold_states.lock() {
+            holds.retain(|slot, _| !slot.starts_with(&prefix));
         }
         let cmd = BridgeCommand {
             cmd: "clear_device_actions".into(),
@@ -892,16 +919,69 @@ impl PluginBridge {
         );
     }
 
-    pub fn send_key_event(&self, slot: &str, is_down: bool) {
+    pub fn send_key_event_kind(&self, slot: &str, event_kind: &str) {
         self.send_to_slot_owner_or_python(
             slot,
             BridgeCommand {
                 cmd: "key_event".into(),
                 slot: Some(slot.into()),
-                event: Some(if is_down { "down".into() } else { "up".into() }),
+                event: Some(event_kind.into()),
                 ..Default::default()
             },
         );
+    }
+
+    /// Dispatches a physical key press/release with StreamController-compatible hold detection:
+    /// - Press: immediately sends `"down"` and arms a 500ms hold timer (`"hold_start"`).
+    /// - Release (< 500ms): cancels hold timer and sends `"up"` followed by `"short_up"`.
+    /// - Release (>= 500ms after `"hold_start"`): sends `"up"` followed by `"hold_stop"` (suppresses `"short_up"`).
+    pub fn send_key_event(&self, slot: &str, is_down: bool) {
+        if is_down {
+            let press_gen = {
+                let mut map = self.key_hold_states.lock().unwrap();
+                let st = map.entry(slot.to_string()).or_default();
+                st.generation = st.generation.wrapping_add(1);
+                st.pressed = true;
+                st.hold_fired = false;
+                st.generation
+            };
+            self.send_key_event_kind(slot, "down");
+
+            let bridge_clone = self.clone();
+            let slot_owned = slot.to_string();
+            std::thread::spawn(move || {
+                std::thread::sleep(KEY_HOLD_THRESHOLD);
+                let should_fire = {
+                    let mut map = bridge_clone.key_hold_states.lock().unwrap();
+                    match map.get_mut(&slot_owned) {
+                        Some(st) if st.generation == press_gen && st.pressed && !st.hold_fired => {
+                            st.hold_fired = true;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if should_fire {
+                    bridge_clone.send_key_event_kind(&slot_owned, "hold_start");
+                }
+            });
+        } else {
+            let was_held = {
+                let mut map = self.key_hold_states.lock().unwrap();
+                let st = map.entry(slot.to_string()).or_default();
+                st.generation = st.generation.wrapping_add(1);
+                let held = st.hold_fired;
+                st.pressed = false;
+                st.hold_fired = false;
+                held
+            };
+            self.send_key_event_kind(slot, "up");
+            if was_held {
+                self.send_key_event_kind(slot, "hold_stop");
+            } else {
+                self.send_key_event_kind(slot, "short_up");
+            }
+        }
     }
 
     pub fn send_dial_event(&self, slot: &str, event_type: &str, delta: i32) {
@@ -1109,5 +1189,43 @@ mod tests {
         assert!(!bridge.take_restarted_plugin("com_example_Test"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_init_error_event_deserializes() {
+        let json = r#"{"event":"plugin_init_error","plugin_id":"com_example_Broken","error":"ModuleNotFoundError: No module named 'foo'","traceback":"Traceback..."}"#;
+        let ev: BridgeEvent = serde_json::from_str(json).expect("deserialize plugin_init_error");
+        match ev {
+            BridgeEvent::PluginInitError { plugin_id, error, traceback } => {
+                assert_eq!(plugin_id, "com_example_Broken");
+                assert!(error.contains("ModuleNotFoundError"));
+                assert_eq!(traceback, "Traceback...");
+            }
+            other => panic!("unexpected event variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn key_hold_state_tracks_short_press_and_hold_cleanly() {
+        let bridge = PluginBridge::new();
+        // Short press: press then immediate release clears pressed & never fires hold
+        bridge.send_key_event("deck::key_0", true);
+        {
+            let map = bridge.key_hold_states.lock().unwrap();
+            let st = map.get("deck::key_0").unwrap();
+            assert!(st.pressed);
+            assert!(!st.hold_fired);
+        }
+        bridge.send_key_event("deck::key_0", false);
+        {
+            let map = bridge.key_hold_states.lock().unwrap();
+            let st = map.get("deck::key_0").unwrap();
+            assert!(!st.pressed);
+            assert!(!st.hold_fired);
+        }
+        // Destroy clears hold state so stale timers never fire on a new page
+        bridge.send_key_event("deck::key_1", true);
+        bridge.destroy_action("deck::key_1");
+        assert!(!bridge.key_hold_states.lock().unwrap().contains_key("deck::key_1"));
     }
 }

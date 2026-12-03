@@ -8,6 +8,7 @@ pub mod settings;
 pub mod sidebar;
 pub mod store;
 pub mod theme;
+pub mod updater;
 pub mod window;
 
 #[allow(unused_imports)]

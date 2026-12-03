@@ -96,7 +96,7 @@ class ActionCore(_RPYC_BASE):
 
     def get_input(self):
         if self.deck_controller is not None:
-            return self.deck_controller.get_input(self.input_ident)
+            return self.deck_controller.get_input(self.input_ident, slot=self._ballista_slot)
         return None
 
     def get_state(self):

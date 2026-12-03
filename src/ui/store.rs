@@ -162,6 +162,193 @@ fn format_device_summary(devices: &[String]) -> String {
     format!("• Stream Deck {}", short_names.join(", "))
 }
 
+const MARKET_CATALOG_URL: &str =
+    "https://raw.githubusercontent.com/oparada1988/Ballista-Market/main/catalog.json";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginUpdateSummary {
+    pub id: String,
+    pub name: String,
+    pub installed_version: String,
+    pub latest_version: String,
+}
+
+pub fn format_store_updates_tooltip(updates: &[PluginUpdateSummary]) -> String {
+    if updates.is_empty() {
+        return "Plugin Store / Marketplace".to_string();
+    }
+    let header_line = if updates.len() == 1 {
+        "Plugin Store — 1 plugin update available".to_string()
+    } else {
+        format!(
+            "Plugin Store — {} plugin updates available",
+            updates.len()
+        )
+    };
+    let mut lines = Vec::with_capacity(updates.len() + 1);
+    lines.push(header_line);
+    for u in updates {
+        lines.push(format!(
+            "• {} ({} → {})",
+            u.name,
+            format_version_tag(&u.installed_version),
+            format_version_tag(&u.latest_version),
+        ));
+    }
+    lines.join("\n")
+}
+
+pub fn find_plugin_updates_from_catalog_json(
+    catalog_json: &str,
+    installed: &[(String, String, String)],
+) -> Vec<PluginUpdateSummary> {
+    if installed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(catalog_json) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("plugins").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let installed_map: std::collections::HashMap<&str, (&str, &str)> = installed
+        .iter()
+        .map(|(id, name, ver)| (id.as_str(), (name.as_str(), ver.as_str())))
+        .collect();
+
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut updates = Vec::new();
+    for p in arr {
+        let Some(id) = p.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(&(inst_name, inst_ver)) = installed_map.get(id) else {
+            continue;
+        };
+        let Some(latest_ver) = p.get("version").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if is_newer_version(latest_ver, inst_ver) && seen.insert(id.to_string()) {
+            let display_name = p
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(inst_name)
+                .to_string();
+            updates.push(PluginUpdateSummary {
+                id: id.to_string(),
+                name: display_name,
+                installed_version: inst_ver.to_string(),
+                latest_version: latest_ver.to_string(),
+            });
+        }
+    }
+
+    updates.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    updates
+}
+
+fn market_catalog_cache_path() -> PathBuf {
+    glib::user_cache_dir()
+        .join("ballista")
+        .join("market_catalog.json")
+}
+
+/// Fetches the latest Ballista Market catalog JSON atomically with a short timeout,
+/// preserving any existing cache file if offline or if the payload is invalid.
+pub fn refresh_market_catalog_json(timeout_secs: u64) -> Option<String> {
+    let cache_file = market_catalog_cache_path();
+    if let Some(cache_dir) = cache_file.parent() {
+        let _ = std::fs::create_dir_all(cache_dir);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_cache = cache_dir.join(format!(
+            "market_catalog.{}.{}.tmp",
+            std::process::id(),
+            nonce
+        ));
+        let fetch_ok = std::process::Command::new("curl")
+            .arg("-fsSL")
+            .arg("-m")
+            .arg(timeout_secs.max(1).to_string())
+            .arg("-o")
+            .arg(&tmp_cache)
+            .arg(MARKET_CATALOG_URL)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if fetch_ok && tmp_cache.exists() {
+            let valid_json = std::fs::read_to_string(&tmp_cache)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .and_then(|v| v.get("plugins").and_then(|p| p.as_array()).map(|_| ()))
+                .is_some();
+            if valid_json {
+                let _ = std::fs::rename(&tmp_cache, &cache_file);
+            } else {
+                let _ = std::fs::remove_file(&tmp_cache);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp_cache);
+        }
+    }
+    std::fs::read_to_string(&cache_file).ok()
+}
+
+fn snapshot_installed_plugins(pm: &PluginManager) -> Vec<(String, String, String)> {
+    pm.plugins
+        .values()
+        .map(|p| (p.id.clone(), p.name.clone(), p.version.clone()))
+        .collect()
+}
+
+/// Computes available plugin updates immediately from the locally cached catalog JSON (zero network I/O).
+pub fn check_cached_plugin_updates(pm: &PluginManager) -> Vec<PluginUpdateSummary> {
+    let Ok(data) = std::fs::read_to_string(market_catalog_cache_path()) else {
+        return Vec::new();
+    };
+    let installed = snapshot_installed_plugins(pm);
+    find_plugin_updates_from_catalog_json(&data, &installed)
+}
+
+/// Fetches the latest marketplace catalog on a background thread and compares against the
+/// live `PluginManager` state on the GTK main loop without blocking UI responsiveness.
+pub fn refresh_plugin_updates_async(
+    pm: Rc<RefCell<PluginManager>>,
+    on_updates: impl Fn(Vec<PluginUpdateSummary>) + 'static,
+) {
+    let (tx, rx) = async_channel::bounded::<Option<String>>(1);
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(refresh_market_catalog_json(5));
+    });
+    glib::spawn_future_local(async move {
+        if let Ok(Some(data)) = rx.recv().await {
+            let installed = snapshot_installed_plugins(&pm.borrow());
+            let updates = find_plugin_updates_from_catalog_json(&data, &installed);
+            if !updates.is_empty() {
+                tracing::info!(
+                    "Ballista Market check: {} plugin update(s) available ({})",
+                    updates.len(),
+                    updates
+                        .iter()
+                        .map(|u| format!("{} {}->{}", u.id, u.installed_version, u.latest_version))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            on_updates(updates);
+        }
+    });
+}
+
 fn market_plugin_cache_dir(plugin_id: &str) -> PathBuf {
     let dir = glib::user_cache_dir()
         .join("ballista")
@@ -174,30 +361,11 @@ fn market_plugin_cache_dir(plugin_id: &str) -> PathBuf {
 fn load_marketplace_catalog() -> MarketplaceCatalog {
     let cache_dir = glib::user_cache_dir().join("ballista");
     let _ = std::fs::create_dir_all(&cache_dir);
-    let cache_file = cache_dir.join("market_catalog.json");
     let img_cache_dir = cache_dir.join("market_images");
     let _ = std::fs::create_dir_all(&img_cache_dir);
 
     // Fetch live catalog from Ballista-Market atomically with 3s timeout (preserves cache when offline)
-    let url = "https://raw.githubusercontent.com/oparada1988/Ballista-Market/main/catalog.json";
-    let tmp_cache = cache_dir.join("market_catalog.json.tmp");
-    let fetch_ok = std::process::Command::new("curl")
-        .arg("-fsSL")
-        .arg("-m")
-        .arg("3")
-        .arg("-o")
-        .arg(&tmp_cache)
-        .arg(url)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if fetch_ok && tmp_cache.exists() {
-        let _ = std::fs::rename(&tmp_cache, &cache_file);
-    } else {
-        let _ = std::fs::remove_file(&tmp_cache);
-    }
-
-    if let Ok(data) = std::fs::read_to_string(&cache_file) {
+    if let Some(data) = refresh_market_catalog_json(3) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&data) {
             if let Some(arr) = val.get("plugins").and_then(|v| v.as_array()) {
                 let spotlight_ids: Vec<String> = val
@@ -3451,5 +3619,41 @@ mod tests {
         assert!(b.ends_with(".png"), "expected .png ext, got {b}");
         assert!(c.ends_with(".gif"), "expected .gif ext with query, got {c}");
         assert_ne!(a, c, "different URLs must produce distinct cache filenames");
+    }
+
+    #[test]
+    fn find_plugin_updates_matches_only_newer_installed_plugins_and_formats_tooltip() {
+        let catalog = r#"{
+            "plugins": [
+                { "id": "com_oparada_BallistaOBS", "name": "OBS Studio", "version": "0.2.3" },
+                { "id": "com_oparada_BallistaWeather", "name": "Ballista Weather", "version": "0.1.5" },
+                { "id": "com_oparada_MusicAssistant", "name": "Music Assistant", "version": "0.1.2" },
+                { "id": "com_uninstalled_Plugin", "name": "Not Installed", "version": "9.9.9" },
+                { "id": "com_oparada_BallistaOBS", "name": "OBS Studio", "version": "0.2.3" }
+            ]
+        }"#;
+        let installed = vec![
+            ("com_oparada_BallistaOBS".to_string(), "OBS".to_string(), "0.2.2".to_string()),
+            ("com_oparada_BallistaWeather".to_string(), "Weather".to_string(), "0.1.4".to_string()),
+            ("com_oparada_MusicAssistant".to_string(), "Music".to_string(), "0.1.2".to_string()),
+        ];
+
+        let updates = find_plugin_updates_from_catalog_json(catalog, &installed);
+        assert_eq!(updates.len(), 2);
+        // Sorted alphabetically by catalog display name
+        assert_eq!(updates[0].id, "com_oparada_BallistaWeather");
+        assert_eq!(updates[0].name, "Ballista Weather");
+        assert_eq!(updates[1].id, "com_oparada_BallistaOBS");
+        assert_eq!(updates[1].name, "OBS Studio");
+
+        let tooltip = format_store_updates_tooltip(&updates);
+        assert!(tooltip.contains("2 plugin updates available"));
+        assert!(tooltip.contains("• Ballista Weather (v0.1.4 → v0.1.5)"));
+        assert!(tooltip.contains("• OBS Studio (v0.2.2 → v0.2.3)"));
+
+        let single_tip = format_store_updates_tooltip(&updates[..1]);
+        assert!(single_tip.contains("1 plugin update available"));
+        assert_eq!(format_store_updates_tooltip(&[]), "Plugin Store / Marketplace");
+        assert!(find_plugin_updates_from_catalog_json("not json", &installed).is_empty());
     }
 }
