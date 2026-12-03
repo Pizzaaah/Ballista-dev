@@ -48,6 +48,7 @@ impl DeviceKind {
     }
 
     /// All supported Elgato USB Product IDs
+    #[cfg(test)]
     pub fn all_usb_pids() -> &'static [u16] {
         &[
             0x0060, 0x0063, 0x006C, 0x006D, 0x0080, 0x0084, 0x0086, 0x008F, 0x0090,

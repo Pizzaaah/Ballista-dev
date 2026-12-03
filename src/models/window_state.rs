@@ -1,7 +1,13 @@
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
+
+thread_local! {
+    static CACHED_WINDOW_STATE: RefCell<Option<WindowState>> = const { RefCell::new(None) };
+    static PENDING_SAVE_TIMER: RefCell<Option<glib::SourceId>> = const { RefCell::new(None) };
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CloseBehavior {
@@ -24,10 +30,6 @@ pub struct WindowState {
     pub window_height: i32,
     pub sidebar_position: i32,
     pub work_paned_position: i32,
-    #[serde(default = "default_store_width")]
-    pub store_width: i32,
-    #[serde(default = "default_store_height")]
-    pub store_height: i32,
     #[serde(default)]
     pub close_behavior: CloseBehavior,
     /// Application visual theme (Midnight Dark vs Follow System)
@@ -50,14 +52,6 @@ pub struct WindowState {
     pub auto_update_check: bool,
 }
 
-fn default_store_width() -> i32 {
-    940
-}
-
-fn default_store_height() -> i32 {
-    840
-}
-
 fn default_auto_update_check() -> bool {
     true
 }
@@ -69,8 +63,6 @@ impl Default for WindowState {
             window_height: 780,
             sidebar_position: 820,
             work_paned_position: 440,
-            store_width: 940,
-            store_height: 840,
             close_behavior: CloseBehavior::Ask,
             app_theme: AppTheme::MidnightDark,
             device_brightness: HashMap::new(),
@@ -101,7 +93,69 @@ impl WindowState {
         Self::default()
     }
 
-    pub fn save(&self) {
+    /// Returns a fast in-memory cached snapshot on the GTK main thread, loading from disk once.
+    pub fn load_cached() -> Self {
+        CACHED_WINDOW_STATE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if let Some(ref st) = *slot {
+                return st.clone();
+            }
+            let loaded = Self::load();
+            *slot = Some(loaded.clone());
+            loaded
+        })
+    }
+
+    /// Mutates the cached `WindowState` in memory and coalesces disk writes (~200ms debounce)
+    /// so dragging splitters, brightness sliders, or rotating dials never stalls the UI thread.
+    pub fn mutate_debounced(f: impl FnOnce(&mut Self)) {
+        CACHED_WINDOW_STATE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let st = slot.get_or_insert_with(Self::load);
+            f(st);
+        });
+        if !gtk::is_initialized_main_thread() {
+            Self::flush_pending_save();
+            return;
+        }
+        PENDING_SAVE_TIMER.with(|timer| {
+            if let Some(old) = timer.borrow_mut().take() {
+                old.remove();
+            }
+            let id = glib::timeout_add_local_once(std::time::Duration::from_millis(200), || {
+                PENDING_SAVE_TIMER.with(|t| {
+                    *t.borrow_mut() = None;
+                });
+                CACHED_WINDOW_STATE.with(|cell| {
+                    if let Some(ref st) = *cell.borrow() {
+                        st.write_to_disk();
+                    }
+                });
+            });
+            *timer.borrow_mut() = Some(id);
+        });
+    }
+
+    /// Immediately writes any pending debounced `WindowState` mutations to disk (safe on shutdown).
+    pub fn flush_pending_save() {
+        let had_pending = PENDING_SAVE_TIMER.with(|timer| {
+            if let Some(id) = timer.borrow_mut().take() {
+                id.remove();
+                true
+            } else {
+                false
+            }
+        });
+        if had_pending {
+            CACHED_WINDOW_STATE.with(|cell| {
+                if let Some(ref st) = *cell.borrow() {
+                    st.write_to_disk();
+                }
+            });
+        }
+    }
+
+    fn write_to_disk(&self) {
         let path = Self::config_path();
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
@@ -114,6 +168,19 @@ impl WindowState {
                 let _ = fs::write(&path, &data);
             }
         }
+    }
+
+    pub fn save(&self) {
+        // Cancel any queued debounced write and keep the in-memory cache coherent
+        PENDING_SAVE_TIMER.with(|timer| {
+            if let Some(id) = timer.borrow_mut().take() {
+                id.remove();
+            }
+        });
+        CACHED_WINDOW_STATE.with(|cell| {
+            *cell.borrow_mut() = Some(self.clone());
+        });
+        self.write_to_disk();
     }
 
     pub fn brightness_for(&self, device_key: &str) -> u8 {

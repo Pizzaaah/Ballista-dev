@@ -29,11 +29,7 @@ impl Header {
         device_dropdown.add_css_class("device-dropdown");
         device_dropdown.set_tooltip_text(Some("Select Hardware Device"));
 
-        let profiles = StringList::new(&[
-            "Default Profile",
-            "Streaming Setup",
-            "Gaming Macro Setup",
-        ]);
+        let profiles = StringList::new(&["Loading..."]);
         let profile_dropdown = DropDown::new(Some(profiles), Option::<gtk::Expression>::None);
         profile_dropdown.add_css_class("profile-dropdown");
         profile_dropdown.set_tooltip_text(Some("Select Active Profile"));

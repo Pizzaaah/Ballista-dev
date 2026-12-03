@@ -28,27 +28,49 @@ use std::rc::Rc;
 type NativeCommandDispatcher =
     Rc<dyn Fn(String, String, Vec<HostCommand>, Option<HashMap<String, serde_json::Value>>)>;
 
+#[derive(Clone, Default)]
+struct VirtualStepVisual {
+    /// Per-state cached media `(media_path, icon_scale)` for multi-state plugins (e.g. 0=Unmuted, 1=Muted)
+    state_media: HashMap<usize, (Option<String>, Option<u32>)>,
+    /// Fallback single-state media when a plugin emits `SetMedia` with `state: None`
+    default_media: Option<(Option<String>, Option<u32>)>,
+    /// Live active state reported by `BridgeEvent::SetState` (defaults to 0)
+    current_state: usize,
+    bg_color: Option<String>,
+    live_frame: Option<(std::sync::Arc<Vec<u8>>, u32, u32)>,
+}
+
+impl VirtualStepVisual {
+    fn active_media(&self) -> (Option<String>, Option<u32>) {
+        if let Some(m) = self.state_media.get(&self.current_state) {
+            return m.clone();
+        }
+        if let Some(ref m) = self.default_media {
+            return m.clone();
+        }
+        if let Some(m) = self.state_media.get(&0) {
+            return m.clone();
+        }
+        (None, None)
+    }
+}
+
 thread_local! {
     /// Tracks the last rendered `(icon_path, icon_scale, file_content_stamp)` per scoped bridge slot
     /// (`"{device_key}::{slot}"`) so unchanged `SetMedia` echoes on page switches become true no-ops,
     /// while atomic in-place card rewrites (new mtime/size/inode) still trigger immediate redraws.
     static BRIDGE_MEDIA_STAMPS: RefCell<HashMap<String, (Option<String>, u32, Option<(u128, u64, u64)>)>> =
         RefCell::new(HashMap::new());
+    /// Caches the latest visual output (`SetMedia`, `SetBackgroundColor`, and live `DecodedFrame`)
+    /// per virtual Multi-Action bridge slot (`"{device_key}::ma_{parent_slot}_{step_id}"`) so toggling
+    /// "Use Action Icon" mirrors static, animated `.gif`, and live-frame plugin icons immediately.
+    static MULTI_VIRTUAL_VISUALS: RefCell<HashMap<String, VirtualStepVisual>> =
+        RefCell::new(HashMap::new());
 }
 
 // Holds graceful exit callbacks so the updater modal can cleanly shut down or restart Ballista.
 thread_local! {
-    static FULL_QUIT_CB: RefCell<Option<Rc<dyn Fn()>>> = RefCell::new(None);
     static RESTART_QUIT_CB: RefCell<Option<Rc<dyn Fn()>>> = RefCell::new(None);
-}
-
-/// Request a graceful Ballista shutdown (fades Stream Deck displays to 0%).
-pub fn request_full_quit() {
-    FULL_QUIT_CB.with(|cell| {
-        if let Some(ref f) = *cell.borrow() {
-            f();
-        }
-    });
 }
 
 /// Request a graceful Ballista shutdown for immediate restart handoff
@@ -61,6 +83,9 @@ pub fn request_restart_quit() {
     });
 }
 
+/// Owns the application window and keeps top-level controllers (tray, power monitor, UI panels)
+/// alive for the full lifetime of the GTK application.
+#[allow(dead_code)]
 pub struct MainWindow {
     pub window: ApplicationWindow,
     pub header: Header,
@@ -90,7 +115,7 @@ impl MainWindow {
         // Phase 1 — Instant Hardware Boot:
         // Initialize Native Rust Plugin Host FIRST (<1ms) so saved built-in Ballista actions
         // (Clock, System Metrics, Media, Folder, Launcher, etc.) render immediately on hardware boot!
-        let state = WindowState::load();
+        let state = WindowState::load_cached();
 
         let profile_store = ProfileStore::load_or_default();
         let native_host = NativePluginHost::new();
@@ -130,6 +155,7 @@ impl MainWindow {
                             device_key: skey,
                             display_name,
                             page_names,
+                            has_touchscreen: d.kind.has_touchscreen(),
                         }
                     })
                     .collect()
@@ -301,18 +327,18 @@ impl MainWindow {
             if p.position() < 280 {
                 p.set_position(280);
             }
-            canvas_scale_paned.update_scale(pos);
-            canvas_scale_paned.render_profile_page(&prof_scale_paned.borrow());
+            if canvas_scale_paned.update_scale(pos) {
+                canvas_scale_paned.render_profile_page(&prof_scale_paned.borrow());
+            }
             let w = win_pos1.width().max(600);
             let h = win_pos1.height().max(400);
-            let s = WindowState {
-                window_width: w,
-                window_height: h,
-                sidebar_position: paned_pos1.position(),
-                work_paned_position: pos,
-                ..WindowState::load()
-            };
-            s.save();
+            let sb_pos = paned_pos1.position();
+            WindowState::mutate_debounced(move |s| {
+                s.window_width = w;
+                s.window_height = h;
+                s.sidebar_position = sb_pos;
+                s.work_paned_position = pos;
+            });
         });
 
         let win_pos2 = window.clone();
@@ -321,14 +347,13 @@ impl MainWindow {
             let pos = p.position();
             let w = win_pos2.width().max(600);
             let h = win_pos2.height().max(400);
-            let s = WindowState {
-                window_width: w,
-                window_height: h,
-                sidebar_position: pos,
-                work_paned_position: work_paned_pos2.position(),
-                ..WindowState::load()
-            };
-            s.save();
+            let wp_pos = work_paned_pos2.position();
+            WindowState::mutate_debounced(move |s| {
+                s.window_width = w;
+                s.window_height = h;
+                s.sidebar_position = pos;
+                s.work_paned_position = wp_pos;
+            });
         });
 
         // Unified Atomic Profile Persistence Helper (syncs active profile back into `profiles` & writes profiles.json)
@@ -408,9 +433,10 @@ impl MainWindow {
                     window_height: h,
                     sidebar_position: paned_q.position(),
                     work_paned_position: work_paned_q.position(),
-                    ..WindowState::load()
+                    ..WindowState::load_cached()
                 };
                 s.save();
+                WindowState::flush_pending_save();
                 persist_q();
                 ProfileStore::flush_async_saves();
                 if !shut_done.replace(true) {
@@ -435,52 +461,91 @@ impl MainWindow {
             let exit_cb = perform_graceful_exit.clone();
             Rc::new(move || exit_cb(false))
         };
-        // Expose quit callbacks so the enclosed updater modal can cleanly restart Ballista.
-        FULL_QUIT_CB.with(|cell| {
-            cell.borrow_mut().replace(perform_full_quit.clone());
-        });
+        // Expose restart callback so the enclosed updater modal can cleanly restart Ballista.
         RESTART_QUIT_CB.with(|cell| {
             cell.borrow_mut().replace(perform_restart_quit);
         });
 
-        // Handle SIGTERM / SIGINT cleanly (async-signal-safe atomic flag polled on GLib main loop):
+        // Handle SIGTERM / SIGINT cleanly with ZERO idle polling (async-signal-safe self-pipe -> async_channel):
         // - If PrepareForShutdown already ran Option A (fade -> logo -> 0%), exit immediately.
         // - Otherwise (e.g. desktop logout to GDM or service restart), fade into Ballista branding
         //   and keep it lit for the GDM login screen before closing USB handles.
         {
             use std::sync::atomic::{AtomicI32, Ordering};
-            static PENDING_EXIT_SIGNAL: AtomicI32 = AtomicI32::new(0);
+            static SIG_PIPE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
             extern "C" fn handle_exit_signal(sig: libc::c_int) {
-                PENDING_EXIT_SIGNAL.store(sig, Ordering::SeqCst);
-            }
-
-            unsafe {
-                let mut sa: libc::sigaction = std::mem::zeroed();
-                sa.sa_sigaction = handle_exit_signal as *const () as usize;
-                sa.sa_flags = libc::SA_RESTART;
-                libc::sigemptyset(&mut sa.sa_mask);
-                libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
-                libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
-            }
-
-            let exit_sig = perform_graceful_exit.clone();
-            glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
-                let sig = PENDING_EXIT_SIGNAL.swap(0, Ordering::SeqCst);
-                if sig == libc::SIGTERM {
-                    tracing::info!("Received SIGTERM — running graceful Ballista branding exit");
-                    exit_sig(false);
-                    return glib::ControlFlow::Break;
-                } else if sig == libc::SIGINT {
-                    tracing::info!("Received SIGINT — running graceful Ballista branding exit");
-                    exit_sig(true);
-                    return glib::ControlFlow::Break;
+                let fd = SIG_PIPE_WRITE_FD.load(Ordering::Relaxed);
+                if fd >= 0 {
+                    let byte: u8 = if sig == libc::SIGINT { b'I' } else { b'T' };
+                    unsafe {
+                        let _ = libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
+                    }
                 }
-                glib::ControlFlow::Continue
-            });
+            }
+
+            let mut fds = [-1i32; 2];
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0 {
+                let read_fd = fds[0];
+                let write_fd = fds[1];
+                unsafe {
+                    let flags = libc::fcntl(write_fd, libc::F_GETFL);
+                    if flags >= 0 {
+                        libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                    }
+                    SIG_PIPE_WRITE_FD.store(write_fd, Ordering::SeqCst);
+                    let mut sa: libc::sigaction = std::mem::zeroed();
+                    sa.sa_sigaction = handle_exit_signal as *const () as usize;
+                    sa.sa_flags = libc::SA_RESTART;
+                    libc::sigemptyset(&mut sa.sa_mask);
+                    libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+                    libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+                }
+
+                let (sig_tx, sig_rx) = async_channel::bounded::<u8>(2);
+                std::thread::Builder::new()
+                    .name("ballista-signal-wait".into())
+                    .spawn(move || {
+                        let mut byte = 0u8;
+                        loop {
+                            let n = unsafe {
+                                libc::read(read_fd, &mut byte as *mut u8 as *mut libc::c_void, 1)
+                            };
+                            if n == 1 {
+                                let _ = sig_tx.send_blocking(byte);
+                                break;
+                            } else if n == 0 {
+                                break;
+                            } else {
+                                let err = std::io::Error::last_os_error();
+                                if err.kind() == std::io::ErrorKind::Interrupted {
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        unsafe {
+                            libc::close(read_fd);
+                        }
+                    })
+                    .ok();
+
+                let exit_sig = perform_graceful_exit.clone();
+                glib::spawn_future_local(async move {
+                    if let Ok(code) = sig_rx.recv().await {
+                        if code == b'I' {
+                            tracing::info!("Received SIGINT — running graceful Ballista branding exit");
+                            exit_sig(true);
+                        } else {
+                            tracing::info!("Received SIGTERM — running graceful Ballista branding exit");
+                            exit_sig(false);
+                        }
+                    }
+                });
+            }
         }
 
-        // Register Ctrl+Q application quit shortcut
+        // Register application keyboard shortcuts (Ctrl+Q Quit, Ctrl+F Search Actions, Ctrl+, Preferences)
         {
             let quit_action = gio::SimpleAction::new("quit", None);
             let quit_cb = perform_full_quit.clone();
@@ -489,6 +554,35 @@ impl MainWindow {
             });
             app.add_action(&quit_action);
             app.set_accels_for_action("app.quit", &["<Primary>q"]);
+
+            let search_action = gio::SimpleAction::new("focus-search", None);
+            let search_ent = sidebar.search_entry.clone();
+            search_action.connect_activate(move |_, _| {
+                search_ent.grab_focus();
+                search_ent.select_region(0, -1);
+            });
+            app.add_action(&search_action);
+            app.set_accels_for_action("app.focus-search", &["<Primary>f"]);
+
+            let prefs_action = gio::SimpleAction::new("preferences", None);
+            let prefs_btn = header.settings_button.clone();
+            prefs_action.connect_activate(move |_, _| {
+                prefs_btn.emit_clicked();
+            });
+            app.add_action(&prefs_action);
+            app.set_accels_for_action("app.preferences", &["<Primary>comma"]);
+
+            // Escape inside sidebar search clears the filter
+            let esc_ctrl = gtk::EventControllerKey::new();
+            let search_esc = sidebar.search_entry.clone();
+            esc_ctrl.connect_key_pressed(move |_, key, _, _| {
+                if key == gtk::gdk::Key::Escape && !search_esc.text().is_empty() {
+                    search_esc.set_text("");
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+            sidebar.search_entry.add_controller(esc_ctrl);
         }
 
         // Window Close Request: Ask / Minimize to Tray / Quit cleanly
@@ -504,7 +598,7 @@ impl MainWindow {
             }
             let w = win_close.width().max(600);
             let h = win_close.height().max(400);
-            let mut st = WindowState::load();
+            let mut st = WindowState::load_cached();
             st.window_width = w;
             st.window_height = h;
             st.sidebar_position = paned_close.position();
@@ -551,7 +645,7 @@ impl MainWindow {
                         match resp.as_str() {
                             "tray" => {
                                 if remember {
-                                    let mut s = WindowState::load();
+                                    let mut s = WindowState::load_cached();
                                     s.close_behavior = CloseBehavior::MinimizeToTray;
                                     s.save();
                                 }
@@ -559,7 +653,7 @@ impl MainWindow {
                             }
                             "quit" => {
                                 if remember {
-                                    let mut s = WindowState::load();
+                                    let mut s = WindowState::load_cached();
                                     s.close_behavior = CloseBehavior::Quit;
                                     s.save();
                                 }
@@ -576,8 +670,8 @@ impl MainWindow {
         toolbar_view.set_content(Some(&paned));
         window.set_content(Some(&toolbar_view));
 
-        // Populate Plugin Manager into Inspector & scan freedesktop desktop apps asynchronously (zero startup delay)
-        *inspector.plugin_manager.borrow_mut() = Some(plugin_manager.borrow().clone());
+        // Share live Rc<RefCell<PluginManager>> with Inspector (zero deep cloning on refresh!)
+        *inspector.plugin_manager.borrow_mut() = Some(plugin_manager.clone());
         {
             let (apps_tx, apps_rx) = async_channel::bounded(1);
             std::thread::spawn(move || {
@@ -590,7 +684,6 @@ impl MainWindow {
                 if let Ok(apps) = apps_rx.recv().await {
                     insp_apps.populate_installed_apps(&apps);
                     pm_apps.borrow_mut().installed_apps = apps;
-                    *insp_apps.plugin_manager.borrow_mut() = Some(pm_apps.borrow().clone());
                 }
             });
         }
@@ -842,27 +935,43 @@ impl MainWindow {
                                         InspectorTarget::Dial(d) => page.dial_actions.get_mut(&d),
                                         InspectorTarget::Touchscreen => page.touchscreen_action.as_mut(),
                                     } {
-                                        let apply = |app: &mut KeyAppearance| {
+                                        let apply = |app: &mut KeyAppearance| -> bool {
                                             let opt = if text.is_empty() { None } else { Some(text.clone()) };
-                                            match position {
-                                                LabelPos::Top => app.top_label = opt,
-                                                LabelPos::Center => app.center_label = opt,
-                                                LabelPos::Bottom => app.bottom_label = opt,
+                                            let mut changed = false;
+                                            let slot_ref = match position {
+                                                LabelPos::Top => &mut app.top_label,
+                                                LabelPos::Center => &mut app.center_label,
+                                                LabelPos::Bottom => &mut app.bottom_label,
+                                            };
+                                            if *slot_ref != opt {
+                                                *slot_ref = opt;
+                                                changed = true;
                                             }
                                             if let Some(fs) = font_size {
-                                                app.font_size = fs;
+                                                if app.font_size != fs {
+                                                    app.font_size = fs;
+                                                    changed = true;
+                                                }
                                             }
                                             if let Some(ref c) = color {
-                                                app.text_color = c.clone();
+                                                if app.text_color != *c {
+                                                    app.text_color = c.clone();
+                                                    changed = true;
+                                                }
                                             }
+                                            changed
                                         };
-                                        apply(&mut action.appearance);
+                                        let mut any_changed = apply(&mut action.appearance);
                                         let st_i = action.current_state;
                                         if st_i < action.states.len() {
-                                            apply(&mut action.states[st_i]);
+                                            if apply(&mut action.states[st_i]) {
+                                                any_changed = true;
+                                            }
                                         }
-                                        need_full_render = true;
-                                        need_single_redraw = true;
+                                        if any_changed {
+                                            need_full_render = true;
+                                            need_single_redraw = true;
+                                        }
                                     }
                                 }
                             });
@@ -1035,14 +1144,22 @@ impl MainWindow {
                         HostCommand::EnterFolder {
                             folder_id,
                             folder_name,
+                            slide_to_exit,
                         } => {
                             mutate_dev_profile(&mut |prof| {
+                                prof.set_folder_swipe_exit(&folder_id, slide_to_exit);
                                 prof.enter_folder(&folder_id, &folder_name);
                             });
                             need_persist = true;
                             need_sync_page = true;
                             need_full_render = true;
                             need_full_hw_sync = true;
+                        }
+                        HostCommand::SetFolderSwipeExit { folder_id, enabled } => {
+                            mutate_dev_profile(&mut |prof| {
+                                prof.set_folder_swipe_exit(&folder_id, enabled);
+                            });
+                            need_persist = true;
                         }
                         HostCommand::ExitFolder => {
                             let mut exited = false;
@@ -1143,7 +1260,7 @@ impl MainWindow {
                                                 .filter(|p| p.device_kind == dest_dev.kind)
                                                 .map(|p| p.name.clone())
                                                 .collect();
-                                            let eff_b = WindowState::load().brightness_for(&eff_dkey);
+                                            let eff_b = WindowState::load_cached().brightness_for(&eff_dkey);
                                             sync_device_runtime(
                                                 &eff_dkey,
                                                 &eff_prof,
@@ -1227,14 +1344,15 @@ impl MainWindow {
                         HostCommand::SetBrightness(op) => {
                             if let Some(ref dev) = target_dev {
                                 let skey = dev.stable_key();
-                                let mut ws = WindowState::load();
-                                let cur = ws.brightness_for(&skey);
+                                let cur = WindowState::load_cached().brightness_for(&skey);
                                 let next_b = match op {
                                     BrightnessOp::Set(v) => v.min(100),
                                     BrightnessOp::Delta(d) => (cur as i16 + d).clamp(0, 100) as u8,
                                 };
-                                ws.set_brightness_for(&skey, next_b);
-                                ws.save();
+                                let skey_save = skey.clone();
+                                WindowState::mutate_debounced(move |ws| {
+                                    ws.set_brightness_for(&skey_save, next_b);
+                                });
                                 sleep_nat.borrow_mut().insert(skey.clone(), next_b == 0);
                                 nh_nat.set_current_brightness(&skey, next_b);
                                 let _ = hw_nat.borrow().set_brightness(&dev.dev_path, next_b);
@@ -1243,7 +1361,7 @@ impl MainWindow {
                         HostCommand::ToggleSleep => {
                             if let Some(ref dev) = target_dev {
                                 let skey = dev.stable_key();
-                                let ws = WindowState::load();
+                                let ws = WindowState::load_cached();
                                 let was_sleeping =
                                     sleep_nat.borrow().get(&skey).copied().unwrap_or(false);
                                 if was_sleeping {
@@ -1259,17 +1377,32 @@ impl MainWindow {
                             }
                         }
                         HostCommand::OpenAppPicker => {
-                            // Live-rescan System, Flatpak, Snap, and AppImage .desktop entries so newly installed apps show immediately
-                            let fresh_apps = PluginManager::collect_installed_apps();
-                            if !fresh_apps.is_empty() {
-                                insp_nat.populate_installed_apps(&fresh_apps);
-                                pm_nat.borrow_mut().installed_apps = fresh_apps.clone();
-                            }
-                            let apps = if fresh_apps.is_empty() {
-                                insp_nat.installed_apps.borrow().clone()
-                            } else {
-                                fresh_apps
+                            // Open immediately from cached desktop apps (zero main-thread freeze!) and refresh cache off-thread
+                            let cached_apps = {
+                                let pm_apps = pm_nat.borrow().installed_apps.clone();
+                                if !pm_apps.is_empty() {
+                                    pm_apps
+                                } else {
+                                    insp_nat.installed_apps.borrow().clone()
+                                }
                             };
+                            {
+                                let (tx, rx) = async_channel::bounded(1);
+                                std::thread::spawn(move || {
+                                    let _ = tx.send_blocking(PluginManager::collect_installed_apps());
+                                });
+                                let pm_bg = pm_nat.clone();
+                                let insp_bg = insp_nat.clone();
+                                glib::spawn_future_local(async move {
+                                    if let Ok(fresh) = rx.recv().await {
+                                        if !fresh.is_empty() {
+                                            insp_bg.populate_installed_apps(&fresh);
+                                            pm_bg.borrow_mut().installed_apps = fresh;
+                                        }
+                                    }
+                                });
+                            }
+                            let apps = cached_apps;
                             let prof_p = prof_nat.clone();
                             let nh_p = nh_nat.clone();
                             let can_p = canvas_nat.clone();
@@ -1454,7 +1587,7 @@ impl MainWindow {
                             .filter(|p| p.device_kind == target_kind)
                             .map(|p| p.name.clone())
                             .collect();
-                        let cur_b = WindowState::load().brightness_for(&device_key);
+                        let cur_b = WindowState::load_cached().brightness_for(&device_key);
                         sync_device_runtime(
                             &device_key,
                             &dev_prof,
@@ -1711,12 +1844,21 @@ impl MainWindow {
             let disp_tick = dispatch_native.clone();
             let sys_sleep_tick = system_sleeping.clone();
             let locked_tick = screen_locked.clone();
+            let sleep_decks_tick = deck_sleeping.clone();
             glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
                 if sys_sleep_tick.get() || locked_tick.get() {
                     return glib::ControlFlow::Continue;
                 }
+                let sleeping_snap = sleep_decks_tick.borrow();
                 for (dev_key, slot, cmds) in nh_tick.tick_due() {
-                    let upd = nh_tick.get_slot_settings(&dev_key, &slot);
+                    if sleeping_snap.get(&dev_key).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let upd = if cmds.iter().any(|c| matches!(c, crate::native_sdk::HostCommand::PersistSettings)) {
+                        nh_tick.get_slot_settings(&dev_key, &slot)
+                    } else {
+                        None
+                    };
                     disp_tick(dev_key, slot, cmds, upd);
                 }
                 glib::ControlFlow::Continue
@@ -1755,6 +1897,12 @@ impl MainWindow {
                     updates.insert(state_key.clone(), steps_val.clone());
 
                     let mut prev_steps: Vec<MultiActionStep> = Vec::new();
+                    let mut cleared_icon_source = false;
+                    let icon_key = if state_key == "steps_b" {
+                        "icon_step_b"
+                    } else {
+                        "icon_step"
+                    };
                     {
                         let mut prof = prof_ms.borrow_mut();
                         if let Some(page) = prof.current_page_mut() {
@@ -1768,7 +1916,36 @@ impl MainWindow {
                                     .get(&state_key)
                                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                                     .unwrap_or_default();
-                                act.raw_settings.insert(state_key, steps_val);
+                                act.raw_settings.insert(state_key.clone(), steps_val);
+
+                                // If the step chosen as "Use Action Icon" was removed, reset cleanly to default Multi-Action icon
+                                if let Some(cur_src) = act
+                                    .raw_settings
+                                    .get(icon_key)
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| s.to_string())
+                                {
+                                    let still_exists = if let Some(app_id) = cur_src.strip_prefix("app:") {
+                                        steps.iter().any(|st| matches!(st, MultiActionStep::LaunchApp { desktop_id, .. } if desktop_id == app_id))
+                                    } else {
+                                        steps.iter().any(|st| matches!(st, MultiActionStep::PluginAction { step_id, .. } if step_id == &cur_src))
+                                    };
+                                    if !still_exists {
+                                        act.raw_settings.remove(icon_key);
+                                        if !act.active_appearance().custom_icon_override {
+                                            act.appearance.icon_path = None;
+                                            act.appearance.bg_color = None;
+                                            for st in act.states.iter_mut() {
+                                                if !st.custom_icon_override {
+                                                    st.icon_path = None;
+                                                    st.bg_color = None;
+                                                }
+                                            }
+                                        }
+                                        cleared_icon_source = true;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1794,6 +1971,9 @@ impl MainWindow {
                             let vslot = MultiActionStep::virtual_bridge_slot(&dkey, &slot, old_id);
                             pm.bridge.destroy_action(&vslot);
                             pm.clear_live_config_rows(&vslot);
+                            MULTI_VIRTUAL_VISUALS.with(|m| {
+                                m.borrow_mut().remove(&vslot);
+                            });
                         }
                         for st in &steps {
                             if let MultiActionStep::PluginAction {
@@ -1824,22 +2004,206 @@ impl MainWindow {
 
                     let _ = nh_ms.update_slot_settings(&dkey, &slot, updates);
                     persist_ms();
-                    can_ms.redraw_native_slot(&slot);
-                    insp_ms.redraw_native_preview(&slot);
                     let prof = prof_ms.borrow();
+                    if cleared_icon_source {
+                        can_ms.render_profile_page(&prof);
+                        if let Some(act) = get_target_ref(&prof, target) {
+                            insp_ms.update_preview_only(act);
+                        }
+                    } else {
+                        can_ms.redraw_native_slot(&slot);
+                        insp_ms.redraw_native_preview(&slot);
+                    }
                     if rebuild_ui {
                         if let Some(act) = get_target_ref(&prof, target) {
                             insp_ms.render_multi_action_editor(&slot, act);
                         }
                     }
-                    let devs = devs_ms.borrow();
-                    if let Some(dev) = devs.get(*act_ms.borrow()) {
-                        hw_ms
-                            .borrow()
-                            .sync_single_slot(&dev.dev_path, &dkey, dev.kind, &prof, &slot);
+                    // If this Multi-Action currently mirrors a cached live-frame plugin step, re-push it cleanly
+                    let mirrored_frame = get_target_ref(&prof, target)
+                        .filter(|a| !a.active_appearance().custom_icon_override)
+                        .and_then(|a| {
+                            let sid = active_multi_icon_step_id(a)?;
+                            let vslot = MultiActionStep::virtual_bridge_slot(&dkey, &slot, &sid);
+                            let frame = MULTI_VIRTUAL_VISUALS
+                                .with(|m| m.borrow().get(&vslot).and_then(|v| v.live_frame.clone()))?;
+                            Some((frame, a.active_appearance().clone()))
+                        });
+                    if let Some(((rgba, w, h), app)) = mirrored_frame {
+                        if let Some(tex) = can_ms.update_live_slot_frame(&slot, &rgba, w, h) {
+                            insp_ms.update_live_preview_texture(&tex);
+                        }
+                        let devs = devs_ms.borrow();
+                        if let Some(dev) = devs.get(*act_ms.borrow()) {
+                            hw_ms.borrow().push_live_frame(
+                                &dev.dev_path,
+                                dev.kind,
+                                &slot,
+                                rgba,
+                                w,
+                                h,
+                                Some(app),
+                            );
+                        }
+                    } else {
+                        let devs = devs_ms.borrow();
+                        if let Some(dev) = devs.get(*act_ms.borrow()) {
+                            hw_ms
+                                .borrow()
+                                .sync_single_slot(&dev.dev_path, &dkey, dev.kind, &prof, &slot);
+                        }
                     }
                 },
             ));
+        }
+
+        // Wire Multi-Action "Use Action Icon" Toggle (mirrors live static/GIF/animated plugin icons or App icons)
+        {
+            let prof_mi = profile.clone();
+            let can_mi = canvas.clone();
+            let insp_mi = inspector.clone();
+            let hw_mi = hardware_manager.clone();
+            let devs_mi = connected_devices.clone();
+            let act_mi = active_device_idx.clone();
+            let persist_mi = persist_profiles.clone();
+            inspector
+                .on_multi_icon_toggled
+                .borrow_mut()
+                .replace(std::boxed::Box::new(move |slot, icon_key, next_source| {
+                    if prof_mi.borrow().is_current_page_locked() {
+                        return;
+                    }
+                    let target = parse_slot_target(&slot);
+                    let dkey = active_device_key_for(&devs_mi, &act_mi, prof_mi.borrow().device_kind);
+                    let mut cached_live_frame: Option<(std::sync::Arc<Vec<u8>>, u32, u32)> = None;
+
+                    {
+                        let mut prof = prof_mi.borrow_mut();
+                        if let Some(page) = prof.current_page_mut() {
+                            if let Some(act) = match target {
+                                InspectorTarget::Key(k) => page.keys.get_mut(&k),
+                                InspectorTarget::Dial(d) => page.dial_actions.get_mut(&d),
+                                InspectorTarget::Touchscreen => page.touchscreen_action.as_mut(),
+                            } {
+                                let target_state_idx = if icon_key == "icon_step_b" { 1 } else { 0 };
+                                match next_source {
+                                    None => {
+                                        act.raw_settings.remove(&icon_key);
+                                        let reset_app = |app: &mut KeyAppearance| {
+                                            if !app.custom_icon_override {
+                                                app.icon_path = None;
+                                                app.bg_color = None;
+                                            }
+                                        };
+                                        reset_app(&mut act.appearance);
+                                        if let Some(st) = act.states.get_mut(target_state_idx) {
+                                            reset_app(st);
+                                        }
+                                    }
+                                    Some(ref src) => {
+                                        act.raw_settings
+                                            .insert(icon_key.clone(), serde_json::json!(src));
+                                        let mut resolved_icon: Option<String> = None;
+                                        let mut resolved_scale: Option<u32> = None;
+                                        let mut resolved_bg: Option<String> = None;
+
+                                        if let Some(app_desktop_id) = src.strip_prefix("app:") {
+                                            let apps = insp_mi.installed_apps.borrow();
+                                            if let Some(found) = apps.iter().find(|a| a.desktop_id == app_desktop_id) {
+                                                resolved_icon = super::canvas::resolve_icon_path(&found.icon, 128);
+                                            }
+                                        } else {
+                                            let vslot = MultiActionStep::virtual_bridge_slot(&dkey, &slot, src);
+                                            if let Some(vis) =
+                                                MULTI_VIRTUAL_VISUALS.with(|m| m.borrow().get(&vslot).cloned())
+                                            {
+                                                let (active_media, active_scale) = vis.active_media();
+                                                resolved_bg = vis.bg_color;
+                                                if active_media.is_some() {
+                                                    resolved_icon = active_media;
+                                                    resolved_scale = active_scale;
+                                                } else if let Some(frame) = vis.live_frame {
+                                                    cached_live_frame = Some(frame);
+                                                }
+                                            }
+                                            // If virtual slot hasn't emitted media/frame yet, fall back cleanly to the step's sidebar icon
+                                            if resolved_icon.is_none() && cached_live_frame.is_none() {
+                                                let seq_key = if icon_key == "icon_step_b" { "steps_b" } else { "steps" };
+                                                let steps: Vec<MultiActionStep> = act
+                                                    .raw_settings
+                                                    .get(seq_key)
+                                                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                                    .unwrap_or_default();
+                                                if let Some(icon_hint) = steps.iter().find_map(|st| match st {
+                                                    MultiActionStep::PluginAction { step_id, icon_name, .. }
+                                                        if step_id == src && !icon_name.is_empty() =>
+                                                    {
+                                                        Some(icon_name.clone())
+                                                    }
+                                                    _ => None,
+                                                }) {
+                                                    resolved_icon = super::canvas::resolve_icon_path(&icon_hint, 128);
+                                                }
+                                            }
+                                        }
+
+                                        let apply_app = |app: &mut KeyAppearance| {
+                                            app.custom_icon_override = false;
+                                            app.icon_path = resolved_icon.clone();
+                                            if let Some(sc) = resolved_scale {
+                                                app.icon_scale = sc;
+                                            }
+                                            app.bg_color = resolved_bg.clone();
+                                        };
+                                        if target_state_idx == act.current_state {
+                                            apply_app(&mut act.appearance);
+                                        }
+                                        if let Some(st) = act.states.get_mut(target_state_idx) {
+                                            apply_app(st);
+                                        } else if target_state_idx == 0 {
+                                            apply_app(&mut act.appearance);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    persist_mi();
+                    let prof = prof_mi.borrow();
+                    can_mi.render_profile_page(&prof);
+                    if let Some(act) = get_target_ref(&prof, target) {
+                        insp_mi.render_multi_action_editor(&slot, act);
+                        insp_mi.update_preview_only(act);
+                    }
+                    if let Some((rgba, w, h)) = cached_live_frame {
+                        if let Some(tex) = can_mi.update_live_slot_frame(&slot, &rgba, w, h) {
+                            insp_mi.update_live_preview_texture(&tex);
+                        }
+                        if let Some(act) = get_target_ref(&prof, target) {
+                            let app = act.active_appearance().clone();
+                            let devs = devs_mi.borrow();
+                            if let Some(dev) = devs.get(*act_mi.borrow()) {
+                                hw_mi.borrow().push_live_frame(
+                                    &dev.dev_path,
+                                    dev.kind,
+                                    &slot,
+                                    rgba,
+                                    w,
+                                    h,
+                                    Some(app),
+                                );
+                            }
+                        }
+                    } else {
+                        let devs = devs_mi.borrow();
+                        if let Some(dev) = devs.get(*act_mi.borrow()) {
+                            hw_mi
+                                .borrow()
+                                .sync_single_slot(&dev.dev_path, &dkey, dev.kind, &prof, &slot);
+                        }
+                    }
+                }));
         }
 
         // Wire Multi-Action Plugin Step Settings Configure Modal
@@ -2136,7 +2500,7 @@ impl MainWindow {
             })
         };
 
-        // Unified Sidebar Refresh Helper (keeps Inspector PluginManager & Store update badge in sync)
+        // Unified Sidebar Refresh Helper (keeps Store update badge in sync — zero PluginManager clone!)
         let refresh_sidebar: Rc<dyn Fn()> = {
             let sb_ref = sidebar.clone();
             let pm_ref = plugin_manager.clone();
@@ -2146,7 +2510,6 @@ impl MainWindow {
             let hdr_ref = header.clone();
             Rc::new(move || {
                 let pm = pm_ref.borrow();
-                *insp_ref.plugin_manager.borrow_mut() = Some(pm.clone());
                 let insp_click = insp_ref.clone();
                 let assign_click = assign_ref.clone();
                 sb_ref.populate_from_plugins(&pm, &nh_ref, move |sel| {
@@ -2504,8 +2867,38 @@ impl MainWindow {
                             height,
                             rgba,
                         } => {
-                            let (_, base_slot) = split_bridge_slot(&slot);
-                            if !MultiActionStep::is_virtual_multi_slot(base_slot) {
+                            let active_gui_key = active_device_key_for(
+                                &devs_bridge,
+                                &act_bridge,
+                                prof_bridge.borrow().device_kind,
+                            );
+                            let (opt_dkey, base_slot) = split_bridge_slot(&slot);
+                            let dkey = opt_dkey.unwrap_or(&active_gui_key);
+                            if let Some((parent_base_slot, step_id)) =
+                                MultiActionStep::parse_virtual_multi_slot(base_slot)
+                            {
+                                let vslot = scoped_bridge_slot(dkey, base_slot);
+                                MULTI_VIRTUAL_VISUALS.with(|m| {
+                                    let mut map = m.borrow_mut();
+                                    let entry = map.entry(vslot).or_default();
+                                    entry.live_frame = Some((rgba.clone(), width, height));
+                                });
+                                // Mirror live animation frames onto the parent Multi-Action key when "Use Action Icon" is active!
+                                let is_mirrored = is_multi_action_mirroring_step(
+                                    dkey,
+                                    &active_gui_key,
+                                    parent_base_slot,
+                                    step_id,
+                                    &prof_bridge.borrow(),
+                                    &profs_bridge.borrow(),
+                                    &act_by_dev_bridge.borrow(),
+                                    &devs_bridge.borrow(),
+                                );
+                                if is_mirrored {
+                                    let parent_scoped = scoped_bridge_slot(dkey, parent_base_slot);
+                                    latest_live_frames.insert(parent_scoped, (rgba, width, height));
+                                }
+                            } else {
                                 latest_live_frames.insert(slot, (rgba, width, height));
                             }
                         }
@@ -2525,18 +2918,57 @@ impl MainWindow {
                                 prof_bridge.borrow().device_kind,
                             );
                             let (opt_dkey, base_slot) = split_bridge_slot(&slot);
-                            let base_stamp_key = scoped_bridge_slot(
-                                opt_dkey.unwrap_or(&active_gui_key),
-                                base_slot,
-                            );
+                            let dkey = opt_dkey.unwrap_or(&active_gui_key).to_string();
+
+                            // Handle virtual Multi-Action step media (cache per-state + mirror active state onto parent key)
+                            let (effective_slot, effective_state) = if let Some((parent_base_slot, step_id)) =
+                                MultiActionStep::parse_virtual_multi_slot(base_slot)
+                            {
+                                let vslot = scoped_bridge_slot(&dkey, base_slot);
+                                let matches_active_state = MULTI_VIRTUAL_VISUALS.with(|m| {
+                                    let mut map = m.borrow_mut();
+                                    let entry = map.entry(vslot).or_default();
+                                    match state {
+                                        Some(st) => {
+                                            entry.state_media.insert(st, (new_icon.clone(), new_pct));
+                                        }
+                                        None => {
+                                            entry.default_media = Some((new_icon.clone(), new_pct));
+                                        }
+                                    }
+                                    let active_match = state.is_none() || state == Some(entry.current_state);
+                                    if active_match && new_icon.is_some() {
+                                        entry.live_frame = None;
+                                    }
+                                    active_match
+                                });
+                                let is_mirrored = is_multi_action_mirroring_step(
+                                    &dkey,
+                                    &active_gui_key,
+                                    parent_base_slot,
+                                    step_id,
+                                    &prof_bridge.borrow(),
+                                    &profs_bridge.borrow(),
+                                    &act_by_dev_bridge.borrow(),
+                                    &devs_bridge.borrow(),
+                                );
+                                if !is_mirrored || !matches_active_state {
+                                    continue;
+                                }
+                                (scoped_bridge_slot(&dkey, parent_base_slot), None)
+                            } else {
+                                (slot.clone(), state)
+                            };
+                            let (_, eff_base) = split_bridge_slot(&effective_slot);
+                            let base_stamp_key = scoped_bridge_slot(&dkey, eff_base);
                             apply_bridge_slot_update(
-                                &slot,
+                                &effective_slot,
                                 &mut |action| {
                                     if action.states.is_empty() {
                                         action.states.push(action.appearance.clone());
                                     }
                                     let cur_st = action.current_state.min(action.states.len().saturating_sub(1));
-                                    let target_st = match state {
+                                    let target_st = match effective_state {
                                         Some(s) if s < action.states.len() => s,
                                         Some(_) => return false,
                                         None => cur_st,
@@ -2654,18 +3086,88 @@ impl MainWindow {
                             );
                         }
                         crate::core::plugin_bridge::BridgeEvent::SetState { slot, state } => {
-                            apply_bridge_slot_update(
-                                &slot,
-                                &mut |action| {
-                                    if state < action.states.len() && state != action.current_state {
-                                        action.set_active_state(state);
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                },
-                                true,
+                            let active_gui_key = active_device_key_for(
+                                &devs_bridge,
+                                &act_bridge,
+                                prof_bridge.borrow().device_kind,
                             );
+                            let (opt_dkey, base_slot) = split_bridge_slot(&slot);
+                            let dkey = opt_dkey.unwrap_or(&active_gui_key).to_string();
+                            if let Some((parent_base_slot, step_id)) =
+                                MultiActionStep::parse_virtual_multi_slot(base_slot)
+                            {
+                                let vslot = scoped_bridge_slot(&dkey, base_slot);
+                                let (next_icon, next_pct) = MULTI_VIRTUAL_VISUALS.with(|m| {
+                                    let mut map = m.borrow_mut();
+                                    let entry = map.entry(vslot).or_default();
+                                    entry.current_state = state;
+                                    entry.live_frame = None;
+                                    entry.active_media()
+                                });
+                                let is_mirrored = is_multi_action_mirroring_step(
+                                    &dkey,
+                                    &active_gui_key,
+                                    parent_base_slot,
+                                    step_id,
+                                    &prof_bridge.borrow(),
+                                    &profs_bridge.borrow(),
+                                    &act_by_dev_bridge.borrow(),
+                                    &devs_bridge.borrow(),
+                                );
+                                if is_mirrored && next_icon.is_some() {
+                                    let parent_scoped = scoped_bridge_slot(&dkey, parent_base_slot);
+                                    let new_stamp = next_icon
+                                        .as_deref()
+                                        .and_then(super::canvas::file_content_stamp);
+                                    apply_bridge_slot_update(
+                                        &parent_scoped,
+                                        &mut |action| {
+                                            if action.states.is_empty() {
+                                                action.states.push(action.appearance.clone());
+                                            }
+                                            let cur_st = action
+                                                .current_state
+                                                .min(action.states.len().saturating_sub(1));
+                                            if action.states[cur_st].custom_icon_override {
+                                                return false;
+                                            }
+                                            let target_scale =
+                                                next_pct.unwrap_or(action.states[cur_st].icon_scale);
+                                            let stamp_key = format!("{parent_scoped}#s{cur_st}");
+                                            if action.appearance.icon_path == next_icon
+                                                && action.appearance.icon_scale == target_scale
+                                            {
+                                                return false;
+                                            }
+                                            action.states[cur_st].icon_path = next_icon.clone();
+                                            action.states[cur_st].icon_scale = target_scale;
+                                            action.appearance.icon_path = next_icon.clone();
+                                            action.appearance.icon_scale = target_scale;
+                                            BRIDGE_MEDIA_STAMPS.with(|m| {
+                                                m.borrow_mut().insert(
+                                                    stamp_key,
+                                                    (next_icon.clone(), target_scale, new_stamp),
+                                                );
+                                            });
+                                            true
+                                        },
+                                        true,
+                                    );
+                                }
+                            } else {
+                                apply_bridge_slot_update(
+                                    &slot,
+                                    &mut |action| {
+                                        if state < action.states.len() && state != action.current_state {
+                                            action.set_active_state(state);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    },
+                                    true,
+                                );
+                            }
                         }
                         crate::core::plugin_bridge::BridgeEvent::SetSettings { slot, settings } => {
                             let active_gui_key = active_device_key_for(
@@ -2767,8 +3269,39 @@ impl MainWindow {
                         }
                         crate::core::plugin_bridge::BridgeEvent::SetBackgroundColor { slot, color } => {
                             let hex_color = parse_bridge_color(&color);
+                            let active_gui_key = active_device_key_for(
+                                &devs_bridge,
+                                &act_bridge,
+                                prof_bridge.borrow().device_kind,
+                            );
+                            let (opt_dkey, base_slot) = split_bridge_slot(&slot);
+                            let dkey = opt_dkey.unwrap_or(&active_gui_key).to_string();
+                            let effective_slot = if let Some((parent_base_slot, step_id)) =
+                                MultiActionStep::parse_virtual_multi_slot(base_slot)
+                            {
+                                let vslot = scoped_bridge_slot(&dkey, base_slot);
+                                MULTI_VIRTUAL_VISUALS.with(|m| {
+                                    m.borrow_mut().entry(vslot).or_default().bg_color = hex_color.clone();
+                                });
+                                let is_mirrored = is_multi_action_mirroring_step(
+                                    &dkey,
+                                    &active_gui_key,
+                                    parent_base_slot,
+                                    step_id,
+                                    &prof_bridge.borrow(),
+                                    &profs_bridge.borrow(),
+                                    &act_by_dev_bridge.borrow(),
+                                    &devs_bridge.borrow(),
+                                );
+                                if !is_mirrored {
+                                    continue;
+                                }
+                                scoped_bridge_slot(&dkey, parent_base_slot)
+                            } else {
+                                slot.clone()
+                            };
                             apply_bridge_slot_update(
-                                &slot,
+                                &effective_slot,
                                 &mut |action| {
                                     if action.active_appearance().custom_icon_override {
                                         return false;
@@ -3016,7 +3549,6 @@ impl MainWindow {
         canvas.update_scale(state.work_paned_position);
         canvas.render_profile_page(&profile.borrow());
         canvas.select_key(0);
-        *inspector.current_key_idx.borrow_mut() = Some(0);
         let prof_init = profile.borrow();
         inspector.set_key_action(prof_init.current_page().and_then(|p| p.keys.get(&0)));
         inspector.sync_page_header(&prof_init);
@@ -3270,9 +3802,6 @@ impl MainWindow {
                             dial_index,
                             delta
                         );
-                        if is_active_deck {
-                            canvas_hw.rotate_dial(dial_index, delta);
-                        }
                         let slot_str = format!("dial_{dial_index}");
                         if nh_hw.has_slot(&dev_key, &slot_str) {
                             let (cmds, updated) = nh_hw.handle_dial_rotate(&dev_key, &slot_str, delta);
@@ -3362,10 +3891,11 @@ impl MainWindow {
                         );
                         let is_swipe_active = if is_active_deck {
                             let p = profile_hw.borrow();
-                            p.current_page()
-                                .and_then(|pg| pg.touchscreen_action.as_ref())
-                                .map(|a| a.action_id != "disabled")
-                                .unwrap_or(true)
+                            p.is_current_folder_swipe_exit()
+                                || p.current_page()
+                                    .and_then(|pg| pg.touchscreen_action.as_ref())
+                                    .map(|a| a.action_id != "disabled")
+                                    .unwrap_or(true)
                         } else {
                             let list = profiles_hw.borrow();
                             find_profile_idx_for_device(
@@ -3374,9 +3904,14 @@ impl MainWindow {
                                 &dev_key,
                                 dev.kind,
                             )
-                            .and_then(|i| list[i].current_page())
-                            .and_then(|pg| pg.touchscreen_action.as_ref())
-                            .map(|a| a.action_id != "disabled")
+                            .map(|i| {
+                                list[i].is_current_folder_swipe_exit()
+                                    || list[i]
+                                        .current_page()
+                                        .and_then(|pg| pg.touchscreen_action.as_ref())
+                                        .map(|a| a.action_id != "disabled")
+                                        .unwrap_or(true)
+                            })
                             .unwrap_or(true)
                         };
                         if is_swipe_active {
@@ -3386,14 +3921,10 @@ impl MainWindow {
                                 .filter(|p| p.device_kind == dev.kind)
                                 .map(|p| p.name.clone())
                                 .collect();
-                            let cur_b = WindowState::load().brightness_for(&dev_key);
+                            let cur_b = WindowState::load_cached().brightness_for(&dev_key);
                             if is_active_deck {
                                 let mut p = profile_hw.borrow_mut();
-                                let changed = if is_right {
-                                    p.prev_page()
-                                } else {
-                                    p.next_page()
-                                };
+                                let changed = p.handle_touch_swipe(is_right);
                                 if !changed {
                                     continue;
                                 }
@@ -3423,12 +3954,7 @@ impl MainWindow {
                                         &dev_key,
                                         dev.kind,
                                     ) {
-                                        let changed = if is_right {
-                                            list[p_idx].prev_page()
-                                        } else {
-                                            list[p_idx].next_page()
-                                        };
-                                        if changed {
+                                        if list[p_idx].handle_touch_swipe(is_right) {
                                             updated_prof = Some(list[p_idx].clone());
                                         }
                                     }
@@ -3558,7 +4084,7 @@ impl MainWindow {
                     &prof,
                     &nh_cur,
                 );
-                let cur_b = WindowState::load().brightness_for(&dev_key);
+                let cur_b = WindowState::load_cached().brightness_for(&dev_key);
                 sync_device_runtime(
                     &dev_key,
                     &prof,
@@ -3594,7 +4120,7 @@ impl MainWindow {
                 profiles: prof_list.clone(),
                 active_by_device: act_map.clone(),
             };
-            let ws = WindowState::load();
+            let ws = WindowState::load_cached();
             let pm = plugin_manager.borrow();
             for (idx, d) in devs.iter().enumerate() {
                 if idx == cur_idx {
@@ -3799,7 +4325,7 @@ impl MainWindow {
                     );
                 }
 
-                let st = WindowState::load();
+                let st = WindowState::load_cached();
                 let profs_snap = profs_r.borrow().clone();
                 let store_snap = ProfileStore {
                     profiles: profs_snap.clone(),
@@ -3944,14 +4470,14 @@ impl MainWindow {
             let expected_before_sleep = Rc::new(Cell::new(connected_devices.borrow().len()));
             let resume_gen = Rc::new(Cell::new(0u64));
 
-            let monitor = Rc::new(PowerMonitor::start(move |ev| match ev {
+            let monitor = Rc::new(PowerMonitor::start(initially_locked, move |ev| match ev {
                 PowerEvent::ScreenLocked => {
                     locked_pwr.set(true);
                     if sys_sleep_pwr.get() {
                         return;
                     }
                     let devs = devs_pwr.borrow().clone();
-                    let st = WindowState::load();
+                    let st = WindowState::load_cached();
                     let brand_targets: Vec<_> = devs
                         .iter()
                         .map(|d| {
@@ -3985,12 +4511,16 @@ impl MainWindow {
                     // Immediately advance due native plugin ticks (Clock, System Metrics, Media)
                     // BEFORE fading in so unlocked decks display the exact current time on frame 1!
                     for (dev_key, slot, cmds) in nh_pwr.tick_due() {
-                        let upd = nh_pwr.get_slot_settings(&dev_key, &slot);
+                        let upd = if cmds.iter().any(|c| matches!(c, crate::native_sdk::HostCommand::PersistSettings)) {
+                            nh_pwr.get_slot_settings(&dev_key, &slot)
+                        } else {
+                            None
+                        };
                         disp_pwr(dev_key, slot, cmds, upd);
                     }
 
                     let devs = devs_pwr.borrow().clone();
-                    let st = WindowState::load();
+                    let st = WindowState::load_cached();
                     let active_gui_prof = prof_pwr.borrow().clone();
                     let mut profs_snap = profs_pwr.borrow().clone();
                     if let Some(slot) = profs_snap.iter_mut().find(|p| p.id == active_gui_prof.id) {
@@ -4163,6 +4693,7 @@ impl MainWindow {
         let active_idx_settings = active_device_idx.clone();
         let profiles_settings = profiles.clone();
         let active_prof_id_settings = active_profile_id.clone();
+        let active_by_dev_settings = active_by_device.clone();
         let sync_settings = sync_all.clone();
         let rescan_settings = rescan_and_sync_hardware.clone();
         let settings_hook_open = settings_refresh_hook.clone();
@@ -4182,6 +4713,7 @@ impl MainWindow {
                 cur_idx,
                 profiles_settings.clone(),
                 active_prof_id_settings.clone(),
+                active_by_dev_settings.clone(),
                 sync_settings.clone(),
                 Some(rescan_cb),
                 Some(settings_hook_open.clone()),
@@ -4250,7 +4782,7 @@ impl MainWindow {
                 .filter(|pr| pr.device_kind == p.device_kind)
                 .map(|pr| pr.name.clone())
                 .collect();
-            let cur_b = WindowState::load().brightness_for(&dkey);
+            let cur_b = WindowState::load_cached().brightness_for(&dkey);
             sync_available_decks_snapshot(
                 &devs_page_add.borrow(),
                 &profs_page_add.borrow(),
@@ -4302,7 +4834,7 @@ impl MainWindow {
                     .filter(|pr| pr.device_kind == p.device_kind)
                     .map(|pr| pr.name.clone())
                     .collect();
-                let cur_b = WindowState::load().brightness_for(&dkey);
+                let cur_b = WindowState::load_cached().brightness_for(&dkey);
                 sync_available_decks_snapshot(
                     &devs_page_del.borrow(),
                     &profs_page_del.borrow(),
@@ -4351,7 +4883,7 @@ impl MainWindow {
         canvas.set_page_callback(move |page_idx| {
             let changed = {
                 let mut p = prof_page_sel.borrow_mut();
-                p.set_page(page_idx)
+                p.set_active_page(page_idx)
             };
             if !changed {
                 return;
@@ -4364,7 +4896,7 @@ impl MainWindow {
                 .filter(|pr| pr.device_kind == p.device_kind)
                 .map(|pr| pr.name.clone())
                 .collect();
-            let cur_b = WindowState::load().brightness_for(&dkey);
+            let cur_b = WindowState::load_cached().brightness_for(&dkey);
             sync_device_runtime(&dkey, &p, p_names, cur_b, &pm_page_sel.borrow(), &nh_page_sel);
             canvas_page_sel.render_profile_page(&p);
             let cur_target = *insp_page_sel.current_target.borrow();
@@ -4388,6 +4920,7 @@ impl MainWindow {
             let disp_ren = dispatch_native.clone();
             let persist_ren = persist_profiles.clone();
 
+            let rename_sync_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
             inspector.set_page_renamed_callback(move |new_name| {
                 let renamed = {
                     let mut p = prof_ren.borrow_mut();
@@ -4396,54 +4929,77 @@ impl MainWindow {
                 if !renamed {
                     return;
                 }
-                persist_ren();
-                let dkey = {
+                {
                     let p = prof_ren.borrow();
-                    let dkey = active_device_key_for(&devs_ren, &act_ren, p.device_kind);
-                    sync_available_decks_snapshot(
-                        &devs_ren.borrow(),
-                        &profs_ren.borrow(),
-                        &active_by_dev_ren.borrow(),
-                        &dkey,
-                        &p,
-                        &nh_ren,
-                    );
                     canvas_ren.refresh_page_metadata(&p);
-                    dkey
-                };
-
-                // 1. Live-refresh all active Deck Control keys & Page Switcher dials across ALL connected Stream Decks
-                for (dk, sl, cmds) in nh_ren.refresh_action_across_decks("ballista.deck_control") {
-                    disp_ren(dk, sl, cmds, None);
                 }
 
-                // 2. Keep Go to Page auto-labels synchronized on non-active pages & folders too
-                let decks_snap = nh_ren.available_decks_snapshot();
-                let bg_changed = sync_go_to_page_labels_across_profiles(
-                    &devs_ren.borrow(),
-                    &dkey,
-                    &mut prof_ren.borrow_mut(),
-                    &mut profs_ren.borrow_mut(),
-                    &active_by_dev_ren.borrow(),
-                    &decks_snap,
-                );
-                if bg_changed {
-                    persist_ren();
+                // Debounce cross-profile Deck Control / Multi-Action propagation & persistence
+                // so fast typing in the page name pill stays silky-smooth.
+                if let Some(old) = rename_sync_timer.borrow_mut().take() {
+                    old.remove();
                 }
+                let timer_slot = rename_sync_timer.clone();
+                let prof_d = prof_ren.clone();
+                let profs_d = profs_ren.clone();
+                let active_by_dev_d = active_by_dev_ren.clone();
+                let insp_d = insp_ren.clone();
+                let nh_d = nh_ren.clone();
+                let devs_d = devs_ren.clone();
+                let act_d = act_ren.clone();
+                let disp_d = disp_ren.clone();
+                let persist_d = persist_ren.clone();
+                let src = glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || {
+                    *timer_slot.borrow_mut() = None;
+                    persist_d();
+                    let dkey = {
+                        let p = prof_d.borrow();
+                        let dkey = active_device_key_for(&devs_d, &act_d, p.device_kind);
+                        sync_available_decks_snapshot(
+                            &devs_d.borrow(),
+                            &profs_d.borrow(),
+                            &active_by_dev_d.borrow(),
+                            &dkey,
+                            &p,
+                            &nh_d,
+                        );
+                        dkey
+                    };
 
-                // 3. Patch open Property Inspector Target Page dropdowns in-place (focus-safe!)
-                let cur_target = *insp_ren.current_target.borrow();
-                let cur_slot = format_target_slot(cur_target);
-                let p = prof_ren.borrow();
-                if let Some(act) = get_target_ref(&p, cur_target) {
-                    if act.action_id == "ballista.deck_control" {
-                        if let Some(rows) = nh_ren.config_rows(&dkey, &cur_slot) {
-                            insp_ren.render_live_config_rows(&cur_slot, &rows);
-                        }
-                    } else if act.action_id == "ballista.multi_action" {
-                        insp_ren.render_multi_action_editor(&cur_slot, act);
+                    // 1. Live-refresh all active Deck Control keys & Page Switcher dials across ALL connected Stream Decks
+                    for (dk, sl, cmds) in nh_d.refresh_action_across_decks("ballista.deck_control") {
+                        disp_d(dk, sl, cmds, None);
                     }
-                }
+
+                    // 2. Keep Go to Page auto-labels synchronized on non-active pages & folders too
+                    let decks_snap = nh_d.available_decks_snapshot();
+                    let bg_changed = sync_go_to_page_labels_across_profiles(
+                        &devs_d.borrow(),
+                        &dkey,
+                        &mut prof_d.borrow_mut(),
+                        &mut profs_d.borrow_mut(),
+                        &active_by_dev_d.borrow(),
+                        &decks_snap,
+                    );
+                    if bg_changed {
+                        persist_d();
+                    }
+
+                    // 3. Patch open Property Inspector Target Page dropdowns in-place (focus-safe!)
+                    let cur_target = *insp_d.current_target.borrow();
+                    let cur_slot = format_target_slot(cur_target);
+                    let p = prof_d.borrow();
+                    if let Some(act) = get_target_ref(&p, cur_target) {
+                        if act.action_id == "ballista.deck_control" {
+                            if let Some(rows) = nh_d.config_rows(&dkey, &cur_slot) {
+                                insp_d.render_live_config_rows(&cur_slot, &rows);
+                            }
+                        } else if act.action_id == "ballista.multi_action" {
+                            insp_d.render_multi_action_editor(&cur_slot, act);
+                        }
+                    }
+                });
+                *rename_sync_timer.borrow_mut() = Some(src);
             });
         }
 
@@ -4483,6 +5039,7 @@ impl MainWindow {
 
         let insp_ui_title = inspector.clone();
         let nh_title = native_host.clone();
+        let title_hw_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
         inspector.title_entry.connect_changed(move |entry| {
             if insp_updating_title.get() {
                 return;
@@ -4568,7 +5125,20 @@ impl MainWindow {
             let prof = prof_title.borrow();
             canvas_title.render_profile_page(&prof);
             drop(prof);
-            Self::sync_hardware(&devs_title, *act_title.borrow(), &hw_title, &prof_title.borrow());
+            // Debounce hardware single-slot push while typing so rapid keystrokes never saturate USB HID
+            if let Some(old) = title_hw_timer.borrow_mut().take() {
+                old.remove();
+            }
+            let t_slot = title_hw_timer.clone();
+            let devs_t = devs_title.clone();
+            let act_t = act_title.clone();
+            let hw_t = hw_title.clone();
+            let prof_t = prof_title.clone();
+            let src = glib::timeout_add_local_once(std::time::Duration::from_millis(90), move || {
+                *t_slot.borrow_mut() = None;
+                Self::sync_hardware_target(&devs_t, *act_t.borrow(), &hw_t, &prof_t.borrow(), target);
+            });
+            *title_hw_timer.borrow_mut() = Some(src);
         });
 
         // 1b. Title Visibility Toggle (Hide / Show Title on Key)
@@ -4604,9 +5174,11 @@ impl MainWindow {
                 InspectorTarget::Dial(d) => prof.current_page().and_then(|p| p.dial_actions.get(&d)),
                 InspectorTarget::Touchscreen => prof.current_page().and_then(|p| p.touchscreen_action.as_ref()),
             };
-            insp_title_toggle.set_key_action(act_opt);
+            if let Some(act) = act_opt {
+                insp_title_toggle.update_preview_only(act);
+            }
             drop(prof);
-            Self::sync_hardware(&devs_title_toggle, *act_title_toggle.borrow(), &hw_title_toggle, &prof_title_toggle.borrow());
+            Self::sync_hardware_target(&devs_title_toggle, *act_title_toggle.borrow(), &hw_title_toggle, &prof_title_toggle.borrow(), target);
         });
 
         // 2. Font Dialog Button (Typography)
@@ -4644,7 +5216,7 @@ impl MainWindow {
                 let prof = prof_font.borrow();
                 canvas_font.render_profile_page(&prof);
                 drop(prof);
-                Self::sync_hardware(&devs_font, *act_font.borrow(), &hw_font, &prof_font.borrow());
+                Self::sync_hardware_target(&devs_font, *act_font.borrow(), &hw_font, &prof_font.borrow(), target);
             }
         });
 
@@ -4674,7 +5246,7 @@ impl MainWindow {
             let prof = prof_spin.borrow();
             canvas_spin.render_profile_page(&prof);
             drop(prof);
-            Self::sync_hardware(&devs_spin, *act_spin.borrow(), &hw_spin, &prof_spin.borrow());
+            Self::sync_hardware_target(&devs_spin, *act_spin.borrow(), &hw_spin, &prof_spin.borrow(), target);
         });
 
         // 4. Button Color Picker
@@ -4706,7 +5278,7 @@ impl MainWindow {
             let prof = prof_bg.borrow();
             canvas_bg.render_profile_page(&prof);
             drop(prof);
-            Self::sync_hardware(&devs_bg, *act_bg.borrow(), &hw_bg, &prof_bg.borrow());
+            Self::sync_hardware_target(&devs_bg, *act_bg.borrow(), &hw_bg, &prof_bg.borrow(), target);
         });
 
         // 5. Button Color Reset
@@ -4736,7 +5308,7 @@ impl MainWindow {
             let prof = prof_bg_rst.borrow();
             canvas_bg_rst.render_profile_page(&prof);
             drop(prof);
-            Self::sync_hardware(&devs_bg_rst, *act_bg_rst.borrow(), &hw_bg_rst, &prof_bg_rst.borrow());
+            Self::sync_hardware_target(&devs_bg_rst, *act_bg_rst.borrow(), &hw_bg_rst, &prof_bg_rst.borrow(), target);
         });
 
         // 6. Text Color Picker
@@ -4767,7 +5339,7 @@ impl MainWindow {
             let prof = prof_fg.borrow();
             canvas_fg.render_profile_page(&prof);
             drop(prof);
-            Self::sync_hardware(&devs_fg, *act_fg.borrow(), &hw_fg, &prof_fg.borrow());
+            Self::sync_hardware_target(&devs_fg, *act_fg.borrow(), &hw_fg, &prof_fg.borrow(), target);
         });
 
         // 7. Browse Icon File Dialog (Supporting PNG, SVG, JPG, GIF, WebP)
@@ -4854,6 +5426,12 @@ impl MainWindow {
                                         }
                                     }
                                 });
+                                // Picking a manual custom image cleanly disables any active Multi-Action "Use Action Icon" toggle
+                                let act_mut = get_target_mut(page, target);
+                                if act_mut.action_id == "ballista.multi_action" {
+                                    act_mut.raw_settings.remove("icon_step");
+                                    act_mut.raw_settings.remove("icon_step_b");
+                                }
                             }
                         }
                         persist_c();
@@ -4867,7 +5445,7 @@ impl MainWindow {
                         insp_c.set_key_action(act_opt);
                         can_c.render_profile_page(&p);
                         drop(p);
-                        Self::sync_hardware(&devs_c, *act_c.borrow(), &hw_c, &prof_c.borrow());
+                        Self::sync_hardware_target(&devs_c, *act_c.borrow(), &hw_c, &prof_c.borrow(), target);
                     }
                 }
             });
@@ -4911,6 +5489,15 @@ impl MainWindow {
                         app.icon_path = None;
                         app.custom_icon_override = false;
                     });
+                    let act_mut = get_target_mut(page, target);
+                    if act_mut.action_id == "ballista.multi_action" {
+                        act_mut.raw_settings.remove("icon_step");
+                        act_mut.raw_settings.remove("icon_step_b");
+                        act_mut.appearance.bg_color = None;
+                        for s in act_mut.states.iter_mut() {
+                            s.bg_color = None;
+                        }
+                    }
                 }
             }
             persist_rst_icon();
@@ -4933,7 +5520,7 @@ impl MainWindow {
                 });
                 pm_rst_icon.borrow().bridge.refresh_slot(&scoped_slot);
             }
-            Self::sync_hardware(&devs_rst_icon, *act_rst_icon.borrow(), &hw_rst_icon, &prof_rst_icon.borrow());
+            Self::sync_hardware_target(&devs_rst_icon, *act_rst_icon.borrow(), &hw_rst_icon, &prof_rst_icon.borrow(), target);
         });
 
         // 9. Icon Scale Stepper (20% to 100%)
@@ -4966,10 +5553,12 @@ impl MainWindow {
                 InspectorTarget::Dial(d) => pg.dial_actions.get(&d),
                 InspectorTarget::Touchscreen => pg.touchscreen_action.as_ref(),
             });
-            insp_scale.set_key_action(act_opt);
+            if let Some(act) = act_opt {
+                insp_scale.update_preview_only(act);
+            }
             canvas_scale.render_profile_page(&prof);
             drop(prof);
-            Self::sync_hardware(&devs_scale, *act_scale.borrow(), &hw_scale, &prof_scale.borrow());
+            Self::sync_hardware_target(&devs_scale, *act_scale.borrow(), &hw_scale, &prof_scale.borrow(), target);
         });
 
         // 9. Position Buttons (Top, Center, Bottom)
@@ -5025,7 +5614,7 @@ impl MainWindow {
                     }
                 }
                 drop(p);
-                Self::sync_hardware(&devs, *act.borrow(), &hw, &prof.borrow());
+                Self::sync_hardware_target(&devs, *act.borrow(), &hw, &prof.borrow(), target);
             });
         };
 
@@ -5522,10 +6111,10 @@ impl MainWindow {
             let force_test_check = std::env::var("BALLISTA_FAKE_VERSION")
                 .map(|v| !v.trim().is_empty())
                 .unwrap_or(false);
-            if force_test_check || WindowState::load().auto_update_check {
+            if force_test_check || WindowState::load_cached().auto_update_check {
                 let win_upd = self.window.clone();
                 glib::timeout_add_local_once(std::time::Duration::from_millis(800), move || {
-                    if !force_test_check && !WindowState::load().auto_update_check {
+                    if !force_test_check && !WindowState::load_cached().auto_update_check {
                         return;
                     }
                     crate::ui::updater::check_for_update_on_startup(&win_upd);
@@ -5566,6 +6155,53 @@ impl MainWindow {
         }
     }
 
+    /// Syncs a single edited Key or Dial slot directly to hardware (falling back to full page sync
+    /// only for Touchscreen wallpaper edits or animated `.gif` key icons).
+    pub fn sync_hardware_target(
+        devices: &Rc<RefCell<Vec<ConnectedDevice>>>,
+        active_idx: usize,
+        hw: &Rc<RefCell<HardwareManager>>,
+        profile: &Profile,
+        target: InspectorTarget,
+    ) {
+        let devs = devices.borrow();
+        if let Some(dev) = devs.get(active_idx) {
+            match target {
+                InspectorTarget::Touchscreen => {
+                    hw.borrow().sync_hardware_page(&dev.dev_path, &dev.stable_key(), dev.kind, profile);
+                }
+                InspectorTarget::Key(k) => {
+                    let is_gif = profile
+                        .current_page()
+                        .and_then(|p| p.keys.get(&k))
+                        .and_then(|a| a.active_appearance().icon_path.as_deref())
+                        .map(|p| p.to_lowercase().ends_with(".gif"))
+                        .unwrap_or(false);
+                    if is_gif {
+                        hw.borrow().sync_hardware_page(&dev.dev_path, &dev.stable_key(), dev.kind, profile);
+                    } else {
+                        hw.borrow().sync_single_slot(
+                            &dev.dev_path,
+                            &dev.stable_key(),
+                            dev.kind,
+                            profile,
+                            &format!("key_{k}"),
+                        );
+                    }
+                }
+                InspectorTarget::Dial(d) => {
+                    hw.borrow().sync_single_slot(
+                        &dev.dev_path,
+                        &dev.stable_key(),
+                        dev.kind,
+                        profile,
+                        &format!("dial_{d}"),
+                    );
+                }
+            }
+        }
+    }
+
     /// Binds click events for key buttons, touchscreen segments, and dials
     pub fn bind_canvas_events(
         canvas: &Rc<Canvas>,
@@ -5599,6 +6235,9 @@ impl MainWindow {
             key_click.connect_pressed(move |_gesture, n_press, _x, _y| {
                 let prev_target = *insp_ref.current_target.borrow();
                 let new_target = InspectorTarget::Key(idx);
+                if prev_target == new_target && n_press == 1 {
+                    return;
+                }
                 can_ref.container.grab_focus();
                 can_ref.select_key(idx);
                 insp_ref.set_target(new_target);
@@ -5664,6 +6303,29 @@ impl MainWindow {
                     if let Some(page) = prof.current_page() {
                         let act = page.keys.get(&idx);
                         insp_ref.set_key_action(act);
+                        if let Some(a) = act.filter(|a| !a.active_appearance().custom_icon_override) {
+                            if let Some(sid) = active_multi_icon_step_id(a) {
+                                let dkey = active_device_key_for(&devs_ref, &act_dev_ref, prof.device_kind);
+                                let vslot = MultiActionStep::virtual_bridge_slot(&dkey, &format!("key_{idx}"), &sid);
+                                let cached = MULTI_VIRTUAL_VISUALS
+                                    .with(|m| m.borrow().get(&vslot).and_then(|v| v.live_frame.clone()));
+                                if let Some((rgba, w, h)) = cached {
+                                    if w > 0 && h > 0 && rgba.len() == (w as usize) * (h as usize) * 4 {
+                                        use gtk::prelude::Cast;
+                                        let bytes = glib::Bytes::from(&rgba[..]);
+                                        let tex: gtk::gdk::Texture = gtk::gdk::MemoryTexture::new(
+                                            w as i32,
+                                            h as i32,
+                                            gtk::gdk::MemoryFormat::R8g8b8a8,
+                                            &bytes,
+                                            (w * 4) as usize,
+                                        )
+                                        .upcast();
+                                        insp_ref.update_live_preview_texture(&tex);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -5745,32 +6407,31 @@ impl MainWindow {
             swipe_gesture.connect_swipe(move |_g, vx, _vy| {
                 let is_swipe_active = {
                     let p = prof_swipe.borrow();
-                    p.current_page()
-                        .and_then(|pg| pg.touchscreen_action.as_ref())
-                        .map(|a| a.action_id != "disabled")
-                        .unwrap_or(true)
+                    p.is_current_folder_swipe_exit()
+                        || p.current_page()
+                            .and_then(|pg| pg.touchscreen_action.as_ref())
+                            .map(|a| a.action_id != "disabled")
+                            .unwrap_or(true)
                 };
                 if !is_swipe_active {
                     return;
                 }
 
-                let mut p = prof_swipe.borrow_mut();
-                let changed = if vx < -50.0 {
-                    // Swipe left -> Next Page
-                    p.next_page()
-                } else if vx > 50.0 {
-                    // Swipe right -> Previous Page
-                    p.prev_page()
+                let is_right = if vx > 50.0 {
+                    true
+                } else if vx < -50.0 {
+                    false
                 } else {
                     return;
                 };
-                if !changed {
+                let mut p = prof_swipe.borrow_mut();
+                if !p.handle_touch_swipe(is_right) {
                     return;
                 }
                 let p_imm = p.clone();
                 drop(p);
                 let dkey = active_device_key_for(&devs_swipe, &act_swipe, p_imm.device_kind);
-                let cur_b = WindowState::load().brightness_for(&dkey);
+                let cur_b = WindowState::load_cached().brightness_for(&dkey);
                 sync_device_runtime(
                     &dkey,
                     &p_imm,
@@ -5808,10 +6469,6 @@ impl MainWindow {
                     .send_dial_event(&scoped_bridge_slot(&dkey, &slot_str), "turn", delta);
             }
         });
-    }
-
-    pub fn present(&self) {
-        self.window.present();
     }
 }
 
@@ -5881,6 +6538,58 @@ fn split_bridge_slot(raw: &str) -> (Option<&str>, &str) {
     }
 }
 
+fn active_multi_icon_step_id(act: &KeyAction) -> Option<String> {
+    if act.action_id != "ballista.multi_action" {
+        return None;
+    }
+    let is_two_state = act
+        .raw_settings
+        .get("mode")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .unwrap_or(0)
+        == 1;
+    let icon_key = if is_two_state && act.current_state == 1 {
+        "icon_step_b"
+    } else {
+        "icon_step"
+    };
+    act.raw_settings
+        .get(icon_key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty() && !s.starts_with("app:"))
+        .map(|s| s.to_string())
+}
+
+fn is_multi_action_mirroring_step(
+    device_key: &str,
+    active_gui_key: &str,
+    parent_base_slot: &str,
+    step_id: &str,
+    gui_profile: &Profile,
+    profiles: &[Profile],
+    active_by_device: &HashMap<String, String>,
+    devices: &[ConnectedDevice],
+) -> bool {
+    let target = parse_slot_target(parent_base_slot);
+    let act_opt = if device_key == active_gui_key {
+        get_target_ref(gui_profile, target)
+    } else {
+        let dev_kind = devices
+            .iter()
+            .find(|d| d.stable_key() == device_key)
+            .map(|d| d.kind)
+            .unwrap_or(gui_profile.device_kind);
+        find_profile_idx_for_device(profiles, active_by_device, device_key, dev_kind)
+            .and_then(|idx| profiles.get(idx))
+            .and_then(|p| get_target_ref(p, target))
+    };
+    act_opt
+        .filter(|a| !a.active_appearance().custom_icon_override)
+        .and_then(active_multi_icon_step_id)
+        .as_deref()
+        == Some(step_id)
+}
+
 fn sync_multi_action_virtual_slots(
     device_key: &str,
     parent_slot: &str,
@@ -5929,6 +6638,9 @@ fn destroy_multi_action_virtual_slots(
                     let vslot = MultiActionStep::virtual_bridge_slot(device_key, parent_slot, &step_id);
                     pm.bridge.destroy_action(&vslot);
                     pm.clear_live_config_rows(&vslot);
+                    MULTI_VIRTUAL_VISUALS.with(|m| {
+                        m.borrow_mut().remove(&vslot);
+                    });
                 }
             }
         }
@@ -5975,6 +6687,7 @@ fn sync_available_decks_snapshot(
             device_key: skey,
             display_name,
             page_names,
+            has_touchscreen: d.kind.has_touchscreen(),
         });
     }
     native_host.set_available_decks(infos);
@@ -6068,6 +6781,11 @@ fn sync_go_to_page_labels_in_profile(
     for folder in profile.folders.values_mut() {
         changed |= sync_go_to_page_labels_in_page(folder, owner_device_key, decks);
     }
+    for extra_pages in profile.folder_extra_pages.values_mut() {
+        for pg in extra_pages {
+            changed |= sync_go_to_page_labels_in_page(pg, owner_device_key, decks);
+        }
+    }
     changed
 }
 
@@ -6108,14 +6826,17 @@ fn sync_device_runtime(
         device_key,
         available_profiles,
         profile.name.clone(),
-        profile.current_page_idx,
-        profile.pages.len(),
+        profile.active_page_idx(),
+        profile.active_pages_len(),
         brightness,
     );
     pm.bridge.clear_device_actions(device_key);
     pm.clear_device_live_config_rows(device_key);
     let stamp_prefix = format!("{device_key}::");
     BRIDGE_MEDIA_STAMPS.with(|m| {
+        m.borrow_mut().retain(|k, _| !k.starts_with(&stamp_prefix));
+    });
+    MULTI_VIRTUAL_VISUALS.with(|m| {
         m.borrow_mut().retain(|k, _| !k.starts_with(&stamp_prefix));
     });
     if let Some(page) = profile.current_page() {
@@ -6345,5 +7066,26 @@ mod keyboard_delete_tests {
         assert!(!can_keyboard_delete_target(InspectorTarget::Touchscreen, Some(&scene)));
         assert!(!can_keyboard_delete_target(InspectorTarget::Key(0), None));
         assert!(!can_keyboard_delete_target(InspectorTarget::Key(0), Some(&folder_back)));
+    }
+
+    #[test]
+    fn virtual_step_visual_tracks_per_state_media_and_live_state_switches() {
+        let mut vis = VirtualStepVisual::default();
+        // Multi-state plugin (e.g. Discord Mute) registers State 0 (unmuted) then State 1 (muted) on boot
+        vis.state_media
+            .insert(0, (Some("/tmp/unmuted.png".into()), Some(100)));
+        vis.state_media
+            .insert(1, (Some("/tmp/muted.png".into()), Some(100)));
+
+        // Current state defaults to 0 -> must resolve Unmuted (NEVER overwritten by State 1!)
+        assert_eq!(vis.active_media(), (Some("/tmp/unmuted.png".into()), Some(100)));
+
+        // Live SetState(1) flips cleanly to Muted
+        vis.current_state = 1;
+        assert_eq!(vis.active_media(), (Some("/tmp/muted.png".into()), Some(100)));
+
+        // Live SetState(0) flips back to Unmuted
+        vis.current_state = 0;
+        assert_eq!(vis.active_media(), (Some("/tmp/unmuted.png".into()), Some(100)));
     }
 }

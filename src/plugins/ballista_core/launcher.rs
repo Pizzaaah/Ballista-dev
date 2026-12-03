@@ -226,11 +226,14 @@ pub fn launch_desktop_app_full(
                 cleaned.push_str(&args_owned);
             }
             if !cleaned.is_empty() {
-                let _ = Command::new("sh")
+                if let Ok(mut child) = Command::new("sh")
                     .arg("-c")
                     .arg(&cleaned)
                     .env("XDG_DATA_DIRS", &xdg_dirs)
-                    .spawn();
+                    .spawn()
+                {
+                    let _ = child.wait();
+                }
             }
         }
     });
@@ -257,7 +260,7 @@ pub fn open_url_or_path(target: &str) {
         format!("https://{raw}")
     };
     std::thread::spawn(move || {
-        let _ = Command::new("xdg-open").arg(&normalized).spawn();
+        let _ = Command::new("xdg-open").arg(&normalized).status();
     });
 }
 

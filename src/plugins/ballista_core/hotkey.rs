@@ -494,15 +494,32 @@ pub fn fire_type_text(text: &str, press_enter: bool) {
     if w.status().map(|s| s.success()).unwrap_or(false) {
         return;
     }
-    // Fallback 2: ydotool
+    // Fallback 2: ydotool (return immediately on success so xdotool doesn't double-type!)
+    let mut ydo_ok = false;
     if !text.is_empty() {
-        let _ = Command::new("ydotool").args(["type", "--", text]).status();
+        ydo_ok = Command::new("ydotool")
+            .args(["type", "--", text])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
     }
-    if press_enter {
-        let _ = Command::new("ydotool").args(["key", "28:1", "28:0"]).status();
+    if press_enter && (text.is_empty() || ydo_ok) {
+        let enter_ok = Command::new("ydotool")
+            .args(["key", "28:1", "28:0"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if text.is_empty() {
+            ydo_ok = enter_ok;
+        }
+    }
+    if ydo_ok {
+        return;
     }
     // Fallback 3: xdotool
-    let _ = Command::new("xdotool").args(["type", "--clearmodifiers", "--", text]).status();
+    if !text.is_empty() {
+        let _ = Command::new("xdotool").args(["type", "--clearmodifiers", "--", text]).status();
+    }
     if press_enter {
         let _ = Command::new("xdotool").args(["key", "Return"]).status();
     }
@@ -542,7 +559,7 @@ struct UinputUserDev {
     absflat: [i32; 64],
 }
 
-fn emit_ev(file: &mut std::fs::File, type_: u16, code: u16, value: i32) {
+fn emit_ev(file: &mut std::fs::File, type_: u16, code: u16, value: i32) -> std::io::Result<()> {
     let ev = InputEvent {
         tv_sec: 0,
         tv_usec: 0,
@@ -556,10 +573,27 @@ fn emit_ev(file: &mut std::fs::File, type_: u16, code: u16, value: i32) {
             std::mem::size_of::<InputEvent>(),
         )
     };
-    let _ = file.write_all(bytes);
+    file.write_all(bytes)
 }
 
-fn open_uinput_keyboard(keys: &[u16]) -> Option<std::fs::File> {
+/// Persistent `/dev/uinput` virtual keyboard handle initialized once on first hotkey/jog event,
+/// eliminating 126ms+ per-press `UI_DEV_CREATE`/`DESTROY` settle delays and overlapping kernel nodes.
+struct PersistentUinput {
+    file: std::fs::File,
+}
+
+impl Drop for PersistentUinput {
+    fn drop(&mut self) {
+        unsafe {
+            libc::ioctl(self.file.as_raw_fd(), UI_DEV_DESTROY);
+        }
+    }
+}
+
+static PERSISTENT_UINPUT: std::sync::OnceLock<std::sync::Mutex<Option<PersistentUinput>>> =
+    std::sync::OnceLock::new();
+
+fn create_persistent_uinput_keyboard() -> Option<PersistentUinput> {
     let mut file = OpenOptions::new().write(true).open("/dev/uinput").ok()?;
     let fd = file.as_raw_fd();
     unsafe {
@@ -569,7 +603,8 @@ fn open_uinput_keyboard(keys: &[u16]) -> Option<std::fs::File> {
         if libc::ioctl(fd, UI_SET_EVBIT, EV_SYN as libc::c_int) < 0 {
             return None;
         }
-        for &k in keys {
+        // Register full standard Linux keyboard keycode range (ESC..MEDIA/F24) once
+        for k in 1u16..=248u16 {
             libc::ioctl(fd, UI_SET_KEYBIT, k as libc::c_int);
         }
         let mut dev: UinputUserDev = std::mem::zeroed();
@@ -588,76 +623,86 @@ fn open_uinput_keyboard(keys: &[u16]) -> Option<std::fs::File> {
             return None;
         }
     }
-    // Give udev/compositor a brief window to attach the virtual input node
+    // One-time settle window for udev/compositor to attach the persistent virtual keyboard
     std::thread::sleep(Duration::from_millis(60));
-    Some(file)
+    Some(PersistentUinput { file })
+}
+
+fn with_persistent_uinput<F>(mut f: F) -> bool
+where
+    F: FnMut(&mut std::fs::File) -> std::io::Result<()>,
+{
+    let lock = PERSISTENT_UINPUT.get_or_init(|| std::sync::Mutex::new(None));
+    let Ok(mut guard) = lock.lock() else {
+        return false;
+    };
+    if guard.is_none() {
+        *guard = create_persistent_uinput_keyboard();
+    }
+    if let Some(ref mut kb) = *guard {
+        if f(&mut kb.file).is_ok() {
+            return true;
+        }
+        // Retry once after recreating if kernel/udev invalidated the fd
+        *guard = create_persistent_uinput_keyboard();
+        if let Some(ref mut kb2) = *guard {
+            return f(&mut kb2.file).is_ok();
+        }
+    }
+    false
 }
 
 fn send_uinput_chord(keys: &[u16]) -> bool {
-    let Some(mut file) = open_uinput_keyboard(keys) else {
-        return false;
-    };
-    for &k in keys {
-        emit_ev(&mut file, EV_KEY, k, 1);
-        emit_ev(&mut file, EV_SYN, SYN_REPORT, 0);
-        std::thread::sleep(Duration::from_millis(8));
-    }
-    std::thread::sleep(Duration::from_millis(25));
-    for &k in keys.iter().rev() {
-        emit_ev(&mut file, EV_KEY, k, 0);
-        emit_ev(&mut file, EV_SYN, SYN_REPORT, 0);
-        std::thread::sleep(Duration::from_millis(8));
-    }
-    std::thread::sleep(Duration::from_millis(25));
-    unsafe {
-        libc::ioctl(file.as_raw_fd(), UI_DEV_DESTROY);
-    }
-    true
+    with_persistent_uinput(|file| {
+        for &k in keys {
+            emit_ev(file, EV_KEY, k, 1)?;
+            emit_ev(file, EV_SYN, SYN_REPORT, 0)?;
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        std::thread::sleep(Duration::from_millis(14));
+        for &k in keys.iter().rev() {
+            emit_ev(file, EV_KEY, k, 0)?;
+            emit_ev(file, EV_SYN, SYN_REPORT, 0)?;
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        Ok(())
+    })
 }
 
 fn send_uinput_text(text: &str, press_enter: bool) -> bool {
     let mut seq: Vec<(bool, u16)> = Vec::new();
-    let mut all_keys: Vec<u16> = vec![42, 28]; // KEY_LEFTSHIFT, KEY_ENTER
     for ch in text.chars() {
         let Some((shift, kc)) = ascii_to_keycode(ch) else {
             return false; // Non-ASCII -> let wtype/xdotool handle it
         };
         seq.push((shift, kc));
-        if !all_keys.contains(&kc) {
-            all_keys.push(kc);
+    }
+    with_persistent_uinput(|file| {
+        for &(shift, kc) in &seq {
+            if shift {
+                emit_ev(file, EV_KEY, 42, 1)?;
+                emit_ev(file, EV_SYN, SYN_REPORT, 0)?;
+            }
+            emit_ev(file, EV_KEY, kc, 1)?;
+            emit_ev(file, EV_SYN, SYN_REPORT, 0)?;
+            std::thread::sleep(Duration::from_millis(5));
+            emit_ev(file, EV_KEY, kc, 0)?;
+            emit_ev(file, EV_SYN, SYN_REPORT, 0)?;
+            if shift {
+                emit_ev(file, EV_KEY, 42, 0)?;
+                emit_ev(file, EV_SYN, SYN_REPORT, 0)?;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
-    }
-    let Some(mut file) = open_uinput_keyboard(&all_keys) else {
-        return false;
-    };
-    for (shift, kc) in seq {
-        if shift {
-            emit_ev(&mut file, EV_KEY, 42, 1);
-            emit_ev(&mut file, EV_SYN, SYN_REPORT, 0);
+        if press_enter {
+            emit_ev(file, EV_KEY, 28, 1)?;
+            emit_ev(file, EV_SYN, SYN_REPORT, 0)?;
+            std::thread::sleep(Duration::from_millis(10));
+            emit_ev(file, EV_KEY, 28, 0)?;
+            emit_ev(file, EV_SYN, SYN_REPORT, 0)?;
         }
-        emit_ev(&mut file, EV_KEY, kc, 1);
-        emit_ev(&mut file, EV_SYN, SYN_REPORT, 0);
-        std::thread::sleep(Duration::from_millis(6));
-        emit_ev(&mut file, EV_KEY, kc, 0);
-        emit_ev(&mut file, EV_SYN, SYN_REPORT, 0);
-        if shift {
-            emit_ev(&mut file, EV_KEY, 42, 0);
-            emit_ev(&mut file, EV_SYN, SYN_REPORT, 0);
-        }
-        std::thread::sleep(Duration::from_millis(6));
-    }
-    if press_enter {
-        emit_ev(&mut file, EV_KEY, 28, 1);
-        emit_ev(&mut file, EV_SYN, SYN_REPORT, 0);
-        std::thread::sleep(Duration::from_millis(12));
-        emit_ev(&mut file, EV_KEY, 28, 0);
-        emit_ev(&mut file, EV_SYN, SYN_REPORT, 0);
-    }
-    std::thread::sleep(Duration::from_millis(25));
-    unsafe {
-        libc::ioctl(file.as_raw_fd(), UI_DEV_DESTROY);
-    }
-    true
+        Ok(())
+    })
 }
 
 fn parse_linux_keycode(token: &str) -> Option<u16> {

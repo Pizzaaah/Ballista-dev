@@ -235,11 +235,27 @@ impl BallistaAction for TimerDialAction {
     fn on_tick(&mut self, ctx: &mut ActionContext) {
         match self.state {
             TimerState::Running => {
-                if self.remaining_secs > 1 {
-                    self.remaining_secs -= 1;
+                // Compute true wall-clock elapsed seconds so timers never drift or freeze across lock screens
+                let elapsed = match self.last_tick_at {
+                    Some(prev) => {
+                        let secs = prev.elapsed().as_secs() as u32;
+                        if secs == 0 {
+                            return;
+                        }
+                        self.last_tick_at = Some(prev + Duration::from_secs(secs as u64));
+                        secs
+                    }
+                    None => {
+                        self.last_tick_at = Some(Instant::now());
+                        1
+                    }
+                };
+                if self.remaining_secs > elapsed {
+                    self.remaining_secs -= elapsed;
                 } else {
                     self.remaining_secs = 0;
                     self.state = TimerState::Finished;
+                    self.last_tick_at = None;
                     self.blink_on = true;
                     if self.notify_on_done {
                         let msg = if self.mode_idx == 1 {

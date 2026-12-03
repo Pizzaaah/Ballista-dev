@@ -51,9 +51,6 @@
 @define-color ballista_fg_strong #ffffff;
 @define-color ballista_fg_muted rgba(228, 228, 231, 0.65);
 @define-color ballista_fg_subtle #7c7c90;
-@define-color ballista_dial_center #242430;
-@define-color ballista_dial_edge #15151c;
-@define-color ballista_dial_rim #2d2d3a;
 
 /* Midnight styling for Modals, Preferences & Store */
 window.ballista-modal,

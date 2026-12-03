@@ -158,18 +158,6 @@ impl KeyAction {
         }
     }
 
-    pub fn active_appearance_mut(&mut self) -> &mut KeyAppearance {
-        if self.states.is_empty() {
-            self.states.push(self.appearance.clone());
-        }
-        let idx = self.current_state.min(self.states.len() - 1);
-        &mut self.states[idx]
-    }
-
-    pub fn state_appearance(&self, state_idx: usize) -> Option<&KeyAppearance> {
-        self.states.get(state_idx).or(Some(&self.appearance))
-    }
-
     pub fn state_appearance_mut(&mut self, state_idx: usize) -> &mut KeyAppearance {
         if self.states.is_empty() {
             self.states.push(self.appearance.clone());

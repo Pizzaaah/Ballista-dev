@@ -20,7 +20,6 @@ pub enum InspectorTarget {
 #[derive(Debug, Clone)]
 pub struct MultiStepConfigureReq {
     pub parent_slot: String,
-    pub state_key: String,
     pub step_id: String,
     pub plugin_id: String,
     pub plugin_name: String,
@@ -132,6 +131,8 @@ pub struct PropertyInspector {
     >,
     pub on_configure_multi_step:
         Rc<RefCell<Option<std::boxed::Box<dyn Fn(MultiStepConfigureReq)>>>>,
+    pub on_multi_icon_toggled:
+        Rc<RefCell<Option<std::boxed::Box<dyn Fn(String, String, Option<String>)>>>>,
     pub swipe_row: Box,
     pub swipe_dropdown: DropDown,
     pub app_dropdown: DropDown,
@@ -149,13 +150,13 @@ pub struct PropertyInspector {
     pub selected_state_idx: Rc<Cell<usize>>,
     pub is_updating: Rc<Cell<bool>>,
     pub current_target: Rc<RefCell<InspectorTarget>>,
-    pub current_key_idx: Rc<RefCell<Option<usize>>>,
     pub installed_apps: Rc<RefCell<Vec<InstalledApp>>>,
     pub active_preview_anim: Rc<RefCell<Option<glib::SourceId>>>,
+    pub preview_anim_gen: Rc<Cell<u64>>,
     pub current_plugin_id: Rc<RefCell<Option<String>>>,
     pub current_plugin_name: Rc<RefCell<Option<String>>>,
     pub on_open_plugin_settings: Rc<RefCell<Option<std::boxed::Box<dyn Fn(String, String)>>>>,
-    pub plugin_manager: Rc<RefCell<Option<PluginManager>>>,
+    pub plugin_manager: Rc<RefCell<Option<Rc<RefCell<PluginManager>>>>>,
     pub native_host: Rc<RefCell<Option<crate::native_sdk::NativePluginHost>>>,
     pub active_device_key: Rc<RefCell<String>>,
     pub on_parameter_changed: Rc<RefCell<Option<std::boxed::Box<dyn Fn(String, String)>>>>,
@@ -792,6 +793,9 @@ impl PropertyInspector {
         let on_configure_multi_step: Rc<
             RefCell<Option<std::boxed::Box<dyn Fn(MultiStepConfigureReq)>>>,
         > = Rc::new(RefCell::new(None));
+        let on_multi_icon_toggled: Rc<
+            RefCell<Option<std::boxed::Box<dyn Fn(String, String, Option<String>)>>>,
+        > = Rc::new(RefCell::new(None));
 
         let on_parameter_changed: Rc<RefCell<Option<std::boxed::Box<dyn Fn(String, String)>>>> = Rc::new(RefCell::new(None));
         let on_config_row_changed: Rc<RefCell<Option<std::boxed::Box<dyn Fn(String, usize, Option<usize>, Option<bool>, Option<String>, Option<String>, Option<f64>)>>>> = Rc::new(RefCell::new(None));
@@ -916,6 +920,7 @@ impl PropertyInspector {
             multi_active_seq,
             on_multi_steps_changed,
             on_configure_multi_step,
+            on_multi_icon_toggled,
             swipe_row,
             swipe_dropdown,
             app_dropdown,
@@ -933,9 +938,9 @@ impl PropertyInspector {
             selected_state_idx: Rc::new(Cell::new(0)),
             is_updating: Rc::new(Cell::new(false)),
             current_target: current_target_rc,
-            current_key_idx: Rc::new(RefCell::new(Some(0))),
             installed_apps: Rc::new(RefCell::new(Vec::new())),
             active_preview_anim: Rc::new(RefCell::new(None)),
+            preview_anim_gen: Rc::new(Cell::new(0)),
             current_plugin_id,
             current_plugin_name,
             on_open_plugin_settings,
@@ -977,11 +982,11 @@ impl PropertyInspector {
 
     /// Synchronizes the centered Page Name & Lock pill plus edit/delete lock state from `profile`.
     pub fn sync_page_header(&self, profile: &crate::models::Profile) {
-        let cur_idx = profile.current_page_idx;
+        let cur_idx = profile.active_page_idx();
         let is_locked = profile.is_current_page_locked();
         let cur_default = format!("Page {}", cur_idx + 1);
         *self.current_page_default_name.borrow_mut() = cur_default;
-        let cur_display_name = profile.page_display_name(cur_idx);
+        let cur_display_name = profile.active_page_display_name(cur_idx);
 
         if !self.page_name_entry.has_focus()
             && self.page_name_entry.text().as_str() != cur_display_name
@@ -1036,7 +1041,6 @@ impl PropertyInspector {
         self.preview_tile.remove_css_class("inspector-touch-tile");
         match target {
             InspectorTarget::Key(k) => {
-                *self.current_key_idx.borrow_mut() = Some(k);
                 self.title_label.set_text(&format!("Stream Deck Key {}", k + 1));
                 self.tab_appearance_btn.set_label("Appearance");
                 self.tab_action_btn.set_label("Action Settings");
@@ -1061,7 +1065,6 @@ impl PropertyInspector {
                 self.preview_sizer.set_size_request(78, 78);
             }
             InspectorTarget::Dial(d) => {
-                *self.current_key_idx.borrow_mut() = None;
                 self.title_label.set_text(&format!("Stream Deck + Dial {} & Card {}", d + 1, d + 1));
                 self.tab_appearance_btn.set_label("Appearance");
                 self.tab_action_btn.set_label("Action Settings");
@@ -1086,7 +1089,6 @@ impl PropertyInspector {
                 self.preview_sizer.set_size_request(158, 78);
             }
             InspectorTarget::Touchscreen => {
-                *self.current_key_idx.borrow_mut() = None;
                 self.title_label.set_text("Stream Deck + Touch Strip");
                 self.tab_appearance_btn.set_label("Wallpaper");
                 self.tab_action_btn.set_label("Swipe Action");
@@ -1152,7 +1154,30 @@ impl PropertyInspector {
             self.has_assigned_action.set(true);
             self.delete_button.set_sensitive(!self.page_locked.get());
 
-            if !act.plugin_id.is_empty() && act.plugin_id != "system" {
+            let is_native_for_settings = self
+                .native_host
+                .borrow()
+                .as_ref()
+                .map(|h| h.is_native_plugin(&act.plugin_id))
+                .unwrap_or(false);
+            let external_has_settings = self
+                .plugin_manager
+                .borrow()
+                .as_ref()
+                .and_then(|pm_rc| pm_rc.try_borrow().ok())
+                .and_then(|pm| {
+                    pm.plugin_has_settings
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&act.plugin_id).copied())
+                })
+                .unwrap_or(true);
+
+            if !act.plugin_id.is_empty()
+                && act.plugin_id != "system"
+                && !is_native_for_settings
+                && external_has_settings
+            {
                 *self.current_plugin_id.borrow_mut() = Some(act.plugin_id.clone());
                 *self.current_plugin_name.borrow_mut() = Some(act.plugin_name.clone());
                 self.plugin_settings_button.set_tooltip_text(Some(&format!("{} Settings", act.plugin_name)));
@@ -1207,12 +1232,13 @@ impl PropertyInspector {
 
                 let active_dkey = self.active_device_key.borrow().clone();
                 let mut used_uuid_cache = false;
+                let pm_rc_opt = self.plugin_manager.borrow().clone();
                 let live_rows = if is_native {
                     self.native_host
                         .borrow()
                         .as_ref()
                         .and_then(|h| h.config_rows(&active_dkey, &slot))
-                } else if let Some(ref pm) = *self.plugin_manager.borrow() {
+                } else if let Some(pm) = pm_rc_opt.as_ref().and_then(|r| r.try_borrow().ok()) {
                     pm.get_live_config_rows(&format!("{active_dkey}::{slot}"))
                         .or_else(|| pm.get_live_config_rows(&slot))
                         .or_else(|| {
@@ -1244,7 +1270,7 @@ impl PropertyInspector {
                     self.render_live_config_rows(&slot, rows);
                     if used_uuid_cache {
                         // Refresh in background so any server-side updates patch in-place cleanly
-                        if let Some(ref pm) = *self.plugin_manager.borrow() {
+                        if let Some(pm) = pm_rc_opt.as_ref().and_then(|r| r.try_borrow().ok()) {
                             let scoped_slot = if active_dkey.is_empty() {
                                 slot.clone()
                             } else {
@@ -1258,7 +1284,7 @@ impl PropertyInspector {
                     self.rendered_live_rows.borrow_mut().clear();
                     self.rendered_live_widgets.borrow_mut().clear();
                     // Trigger live config row fetch from compatibility bridge / native plugin host
-                    if let Some(ref pm) = *self.plugin_manager.borrow() {
+                    if let Some(pm) = pm_rc_opt.as_ref().and_then(|r| r.try_borrow().ok()) {
                         let scoped_slot = if active_dkey.is_empty() {
                             slot.clone()
                         } else {
@@ -1268,7 +1294,7 @@ impl PropertyInspector {
                     }
 
                     // Seamless check: does this action have real interactive settings?
-                    let config_rows = if let Some(ref pm) = *self.plugin_manager.borrow() {
+                    let config_rows = if let Some(pm) = pm_rc_opt.as_ref().and_then(|r| r.try_borrow().ok()) {
                         pm.get_action_config_rows(&act.plugin_id, &act.action_id)
                     } else {
                         Vec::new()
@@ -1410,6 +1436,7 @@ impl PropertyInspector {
                             .plugin_manager
                             .borrow()
                             .as_ref()
+                            .and_then(|pm_rc| pm_rc.try_borrow().ok())
                             .and_then(|pm| pm.get_plugin_init_error(&act.plugin_id))
                         {
                             format!("Plugin failed to load: {err}")
@@ -1456,6 +1483,7 @@ impl PropertyInspector {
                     .plugin_manager
                     .borrow()
                     .as_ref()
+                    .and_then(|pm_rc| pm_rc.try_borrow().ok())
                     .map(|pm| pm.get_action_states_meta(&act.plugin_id, &act.action_id))
                     .unwrap_or_default();
                 let tip0 = state_labels
@@ -1533,6 +1561,8 @@ impl PropertyInspector {
                 }
             }
 
+            let preview_gen_now = self.preview_anim_gen.get().wrapping_add(1);
+            self.preview_anim_gen.set(preview_gen_now);
             if let Some(src) = self.active_preview_anim.borrow_mut().take() {
                 src.remove();
             }
@@ -1616,17 +1646,21 @@ impl PropertyInspector {
                             self.preview_icon.set_paintable(Some(&texture));
                         }
 
-                        let (sender, receiver) = async_channel::unbounded::<Vec<crate::core::animation::RawGifFrame>>();
+                        let (sender, receiver) = async_channel::bounded::<Vec<crate::core::animation::RawGifFrame>>(1);
                         let pic_clone = self.preview_icon.clone();
                         let active_anim = self.active_preview_anim.clone();
+                        let gen_cell = self.preview_anim_gen.clone();
 
                         glib::spawn_future_local(async move {
                             if let Ok(raw_frames) = receiver.recv().await {
+                                if gen_cell.get() != preview_gen_now {
+                                    return;
+                                }
                                 if raw_frames.len() > 1 {
                                     use gtk::prelude::Cast;
-                                    let mut textures: Vec<(gtk::gdk::Texture, u32)> = Vec::new();
+                                    let mut textures: Vec<(gtk::gdk::Texture, u32)> = Vec::with_capacity(raw_frames.len());
                                     for f in raw_frames {
-                                        let bytes = glib::Bytes::from(&f.rgba[..]);
+                                        let bytes = glib::Bytes::from_owned(f.rgba);
                                         let texture = gtk::gdk::MemoryTexture::new(
                                             f.width as i32,
                                             f.height as i32,
@@ -1644,10 +1678,17 @@ impl PropertyInspector {
                                     let pic_anim = pic_clone.clone();
                                     let frames_anim = frames_rc.clone();
                                     let idx_anim = frame_idx.clone();
+                                    let gen_tick = gen_cell.clone();
 
                                     let source_id = glib::timeout_add_local(
                                         std::time::Duration::from_millis(delay as u64),
                                         move || {
+                                            if gen_tick.get() != preview_gen_now {
+                                                return glib::ControlFlow::Break;
+                                            }
+                                            if !pic_anim.is_mapped() {
+                                                return glib::ControlFlow::Continue;
+                                            }
                                             let next_i = (idx_anim.get() + 1) % frames_anim.len();
                                             idx_anim.set(next_i);
                                             pic_anim.set_paintable(Some(&frames_anim[next_i].0));
@@ -1734,6 +1775,7 @@ impl PropertyInspector {
                 self.title_toggle_btn.set_tooltip_text(Some("Show Title on Key"));
             }
         } else {
+            self.preview_anim_gen.set(self.preview_anim_gen.get().wrapping_add(1));
             if let Some(src) = self.active_preview_anim.borrow_mut().take() {
                 src.remove();
             }
@@ -2392,6 +2434,16 @@ impl PropertyInspector {
         } else {
             "steps".to_string()
         };
+        let icon_key = if active_seq == 1 {
+            "icon_step_b".to_string()
+        } else {
+            "icon_step".to_string()
+        };
+        let active_icon_source: Option<String> = merged
+            .get(&icon_key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
 
         // Optional Sequence 1 / Sequence 2 switcher when in Two-State Toggle mode
         if is_two_state {
@@ -2528,10 +2580,20 @@ impl PropertyInspector {
             })
         };
 
-        // Render ordered step cards (each supports drag-to-reorder + drop-to-insert)
+        // Helper creating an invisible fixed-size rail slot so all 5 right-side columns stay pixel-aligned
+        let make_rail_spacer = || -> Box {
+            let sp = Box::new(Orientation::Horizontal, 0);
+            sp.set_size_request(28, 28);
+            sp.set_can_target(false);
+            sp
+        };
+
+        // Render ordered step cards (each supports drag-to-reorder, drop-to-insert, & fixed 5-column rail)
         for (idx, step) in steps.iter().enumerate() {
             let card = Box::new(Orientation::Horizontal, 6);
             card.add_css_class("multi-step-card");
+            card.set_halign(gtk::Align::Fill);
+            card.set_hexpand(true);
 
             // Drag handle for drag-to-reorder
             let drag_handle = gtk::Image::from_icon_name("list-drag-handle-symbolic");
@@ -2556,9 +2618,14 @@ impl PropertyInspector {
             );
             {
                 let c_enter = card.clone();
-                card_drop.connect_enter(move |_t, _x, _y| {
+                card_drop.connect_enter(move |t, _x, _y| {
                     c_enter.add_css_class("drop-hover");
-                    gtk::gdk::DragAction::COPY
+                    let offered = t.current_drop().map(|d| d.actions()).unwrap_or(gtk::gdk::DragAction::COPY);
+                    if offered.contains(gtk::gdk::DragAction::MOVE) && !offered.contains(gtk::gdk::DragAction::COPY) {
+                        gtk::gdk::DragAction::MOVE
+                    } else {
+                        gtk::gdk::DragAction::COPY
+                    }
                 });
                 let c_leave = card.clone();
                 card_drop.connect_leave(move |_t| {
@@ -2584,6 +2651,15 @@ impl PropertyInspector {
             card.append(&drag_handle);
             card.append(&badge);
 
+            // Uniform expanding middle content box so every row's right action rail aligns identically
+            let content_box = Box::new(Orientation::Horizontal, 6);
+            content_box.set_hexpand(true);
+            content_box.set_halign(gtk::Align::Fill);
+            content_box.set_valign(gtk::Align::Center);
+
+            let mut use_icon_widget: Option<Button> = None;
+            let mut cfg_btn_widget: Option<Button> = None;
+
             // Inline editor tailored to the step kind
             match step {
                 MultiActionStep::Delay { ms } => {
@@ -2591,7 +2667,7 @@ impl PropertyInspector {
                     lbl.set_valign(gtk::Align::Center);
                     let spin = SpinButton::with_range(50.0, 60000.0, 50.0);
                     spin.set_value(*ms as f64);
-                    spin.set_size_request(110, -1);
+                    spin.set_size_request(104, -1);
                     let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
                     let s_str = slot.to_string();
@@ -2608,14 +2684,16 @@ impl PropertyInspector {
                             f(s_str.clone(), k_str.clone(), next, false);
                         }
                     });
-                    card.append(&lbl);
-                    card.append(&spin);
+                    content_box.append(&lbl);
+                    content_box.append(&spin);
                 }
                 MultiActionStep::RunCommand { command } => {
                     let entry = Entry::new();
                     entry.set_placeholder_text(Some("Shell command..."));
                     entry.set_text(command);
-                    entry.set_size_request(210, -1);
+                    entry.set_size_request(120, -1);
+                    entry.set_hexpand(true);
+                    entry.set_halign(gtk::Align::Fill);
                     let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
                     let s_str = slot.to_string();
@@ -2632,7 +2710,7 @@ impl PropertyInspector {
                             f(s_str.clone(), k_str.clone(), next, false);
                         }
                     });
-                    card.append(&entry);
+                    content_box.append(&entry);
                 }
                 MultiActionStep::Hotkey { keys } => {
                     let mode_btn = Button::with_label("Key");
@@ -2662,7 +2740,7 @@ impl PropertyInspector {
                     let entry = Entry::new();
                     entry.set_placeholder_text(Some("Ctrl+Shift+M"));
                     entry.set_text(keys);
-                    entry.set_size_request(156, -1);
+                    entry.set_size_request(100, -1);
                     entry.set_hexpand(true);
                     let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
@@ -2680,8 +2758,8 @@ impl PropertyInspector {
                             f(s_str.clone(), k_str.clone(), next, false);
                         }
                     });
-                    card.append(&mode_btn);
-                    card.append(&entry);
+                    content_box.append(&mode_btn);
+                    content_box.append(&entry);
                 }
                 MultiActionStep::TypeText { text, .. } => {
                     let mode_btn = Button::with_label("Text");
@@ -2710,7 +2788,7 @@ impl PropertyInspector {
                     let entry = Entry::new();
                     entry.set_placeholder_text(Some("Text snippet to type..."));
                     entry.set_text(text);
-                    entry.set_size_request(156, -1);
+                    entry.set_size_request(100, -1);
                     entry.set_hexpand(true);
                     let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
@@ -2728,8 +2806,8 @@ impl PropertyInspector {
                             f(s_str.clone(), k_str.clone(), next, false);
                         }
                     });
-                    card.append(&mode_btn);
-                    card.append(&entry);
+                    content_box.append(&mode_btn);
+                    content_box.append(&entry);
                 }
                 MultiActionStep::LaunchApp { app_name, desktop_id } => {
                     let mode_btn = Button::with_label("App");
@@ -2763,7 +2841,7 @@ impl PropertyInspector {
                         "Choose Application...".to_string()
                     };
                     let pick_btn = Button::with_label(&btn_label);
-                    pick_btn.set_size_request(156, -1);
+                    pick_btn.set_size_request(100, -1);
                     pick_btn.set_hexpand(true);
                     let apps_ref = self.installed_apps.clone();
                     let live_c = live_steps.clone();
@@ -2793,8 +2871,49 @@ impl PropertyInspector {
                             }
                         });
                     });
-                    card.append(&mode_btn);
-                    card.append(&pick_btn);
+                    content_box.append(&mode_btn);
+                    content_box.append(&pick_btn);
+
+                    // "Use Action Icon" toggle for Launch App steps
+                    let source_id = if desktop_id.is_empty() {
+                        None
+                    } else {
+                        Some(format!("app:{desktop_id}"))
+                    };
+                    let is_active_icon =
+                        source_id.is_some() && active_icon_source.as_deref() == source_id.as_deref();
+                    let icon_btn = Button::from_icon_name("image-x-generic-symbolic");
+                    icon_btn.add_css_class("flat");
+                    icon_btn.add_css_class("multi-rail-btn");
+                    icon_btn.set_valign(gtk::Align::Center);
+                    icon_btn.set_sensitive(source_id.is_some());
+                    if is_active_icon {
+                        icon_btn.add_css_class("multi-icon-active");
+                        card.add_css_class("icon-source-active");
+                        icon_btn.set_tooltip_text(Some(
+                            "Using this app's icon — click to restore default Multi-Action icon",
+                        ));
+                    } else if source_id.is_some() {
+                        icon_btn.set_tooltip_text(Some("Use this app's icon on the Multi-Action key"));
+                    } else {
+                        icon_btn.set_tooltip_text(Some("Choose an application first to use its icon"));
+                    }
+                    if let Some(src_id) = source_id {
+                        let cb_ico = self.on_multi_icon_toggled.clone();
+                        let s_str = slot.to_string();
+                        let ik_str = icon_key.clone();
+                        icon_btn.connect_clicked(move |_| {
+                            let next_src = if is_active_icon {
+                                None
+                            } else {
+                                Some(src_id.clone())
+                            };
+                            if let Some(ref f) = *cb_ico.borrow() {
+                                f(s_str.clone(), ik_str.clone(), next_src);
+                            }
+                        });
+                    }
+                    use_icon_widget = Some(icon_btn);
                 }
                 MultiActionStep::OpenUrl { url } => {
                     let mode_btn = Button::with_label("URL");
@@ -2824,7 +2943,7 @@ impl PropertyInspector {
                     let entry = Entry::new();
                     entry.set_placeholder_text(Some("https://..."));
                     entry.set_text(url);
-                    entry.set_size_request(156, -1);
+                    entry.set_size_request(100, -1);
                     entry.set_hexpand(true);
                     let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
@@ -2842,14 +2961,16 @@ impl PropertyInspector {
                             f(s_str.clone(), k_str.clone(), next, false);
                         }
                     });
-                    card.append(&mode_btn);
-                    card.append(&entry);
+                    content_box.append(&mode_btn);
+                    content_box.append(&entry);
                 }
                 MultiActionStep::Media { action } => {
                     let opts = ["play_pause", "play", "pause", "next", "previous", "stop"];
                     let labels = ["Play / Pause", "Play", "Pause", "Next Track", "Previous Track", "Stop"];
                     let dd = DropDown::new(Some(StringList::new(&labels)), Option::<gtk::Expression>::None);
-                    dd.set_size_request(210, -1);
+                    dd.set_size_request(120, -1);
+                    dd.set_hexpand(true);
+                    dd.set_halign(gtk::Align::Fill);
                     if let Some(pos) = opts.iter().position(|o| *o == action.as_str()) {
                         dd.set_selected(pos as u32);
                     }
@@ -2872,7 +2993,7 @@ impl PropertyInspector {
                             }
                         }
                     });
-                    card.append(&dd);
+                    content_box.append(&dd);
                 }
                 MultiActionStep::SwitchPage { target } => {
                     let mode_btn = Button::with_label("Page");
@@ -2915,7 +3036,7 @@ impl PropertyInspector {
                         Some(StringList::new(&label_refs)),
                         Option::<gtk::Expression>::None,
                     );
-                    dd.set_size_request(150, -1);
+                    dd.set_size_request(100, -1);
                     dd.set_hexpand(true);
                     if let Some(pos) = opts.iter().position(|o| o == target) {
                         dd.set_selected(pos as u32);
@@ -2941,8 +3062,8 @@ impl PropertyInspector {
                             }
                         }
                     });
-                    card.append(&mode_btn);
-                    card.append(&dd);
+                    content_box.append(&mode_btn);
+                    content_box.append(&dd);
                 }
                 MultiActionStep::Brightness { percent } => {
                     let mode_btn = Button::with_label("Bright");
@@ -2989,16 +3110,16 @@ impl PropertyInspector {
                             f(s_str.clone(), k_str.clone(), next, false);
                         }
                     });
-                    card.append(&mode_btn);
-                    card.append(&spin);
-                    card.append(&pct_lbl);
+                    content_box.append(&mode_btn);
+                    content_box.append(&spin);
+                    content_box.append(&pct_lbl);
                 }
                 MultiActionStep::TriggerKey { key_index } => {
                     let lbl = Label::new(Some("Trigger Key #:"));
                     lbl.set_valign(gtk::Align::Center);
                     let spin = SpinButton::with_range(1.0, 36.0, 1.0);
                     spin.set_value((*key_index + 1) as f64);
-                    spin.set_size_request(100, -1);
+                    spin.set_size_request(96, -1);
                     let live_c = live_steps.clone();
                     let cb = self.on_multi_steps_changed.clone();
                     let s_str = slot.to_string();
@@ -3015,8 +3136,8 @@ impl PropertyInspector {
                             f(s_str.clone(), k_str.clone(), next, false);
                         }
                     });
-                    card.append(&lbl);
-                    card.append(&spin);
+                    content_box.append(&lbl);
+                    content_box.append(&spin);
                 }
                 MultiActionStep::PluginAction {
                     step_id,
@@ -3027,6 +3148,9 @@ impl PropertyInspector {
                     icon_name,
                     settings,
                 } => {
+                    let is_active_icon = !step_id.is_empty()
+                        && active_icon_source.as_deref() == Some(step_id.as_str());
+
                     let ico = if !icon_name.is_empty() && std::path::Path::new(icon_name).is_file() {
                         gtk::Image::from_file(icon_name)
                     } else if !icon_name.is_empty() {
@@ -3036,11 +3160,11 @@ impl PropertyInspector {
                     };
                     ico.set_pixel_size(18);
                     ico.set_valign(gtk::Align::Center);
-                    card.append(&ico);
+                    content_box.append(&ico);
 
                     let info_col = Box::new(Orientation::Vertical, 1);
                     info_col.set_valign(gtk::Align::Center);
-                    info_col.set_size_request(156, -1);
+                    info_col.set_size_request(100, -1);
                     info_col.set_hexpand(true);
 
                     let display_act = if !action_name.is_empty() {
@@ -3053,31 +3177,73 @@ impl PropertyInspector {
                     title_lbl.set_xalign(0.0);
                     title_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
 
-                    let sub_text = if plugin_name.is_empty() {
-                        plugin_id.clone()
-                    } else if settings.is_empty() {
-                        plugin_name.clone()
+                    let base_plugin_lbl = if plugin_name.is_empty() {
+                        plugin_id.as_str()
                     } else {
-                        format!("{plugin_name} · Configured")
+                        plugin_name.as_str()
+                    };
+                    let sub_text = if is_active_icon {
+                        format!("{base_plugin_lbl} · Using live key icon")
+                    } else if settings.is_empty() {
+                        base_plugin_lbl.to_string()
+                    } else {
+                        format!("{base_plugin_lbl} · Configured")
                     };
                     let sub_lbl = Label::new(Some(&sub_text));
                     sub_lbl.add_css_class("multi-step-plugin-sub");
+                    if is_active_icon {
+                        sub_lbl.add_css_class("multi-step-icon-sub");
+                    }
                     sub_lbl.set_xalign(0.0);
                     sub_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
 
                     info_col.append(&title_lbl);
                     info_col.append(&sub_lbl);
-                    card.append(&info_col);
+                    content_box.append(&info_col);
+
+                    // "Use Action Icon" toggle button (mirrors live static/animated/GIF plugin icon!)
+                    let icon_btn = Button::from_icon_name("image-x-generic-symbolic");
+                    icon_btn.add_css_class("flat");
+                    icon_btn.add_css_class("multi-rail-btn");
+                    icon_btn.set_valign(gtk::Align::Center);
+                    if is_active_icon {
+                        icon_btn.add_css_class("multi-icon-active");
+                        card.add_css_class("icon-source-active");
+                        icon_btn.set_tooltip_text(Some(
+                            "Using this action's live icon — click to restore default Multi-Action icon",
+                        ));
+                    } else {
+                        icon_btn.set_tooltip_text(Some(
+                            "Use this action's live icon (including animations) on the Multi-Action key",
+                        ));
+                    }
+                    {
+                        let cb_ico = self.on_multi_icon_toggled.clone();
+                        let s_str = slot.to_string();
+                        let ik_str = icon_key.clone();
+                        let sid = step_id.clone();
+                        icon_btn.connect_clicked(move |_| {
+                            let next_src = if is_active_icon {
+                                None
+                            } else {
+                                Some(sid.clone())
+                            };
+                            if let Some(ref f) = *cb_ico.borrow() {
+                                f(s_str.clone(), ik_str.clone(), next_src);
+                            }
+                        });
+                    }
+                    use_icon_widget = Some(icon_btn);
 
                     let cfg_btn = Button::from_icon_name("preferences-system-symbolic");
                     cfg_btn.add_css_class("flat");
+                    cfg_btn.add_css_class("multi-rail-btn");
                     cfg_btn.set_valign(gtk::Align::Center);
                     cfg_btn.set_tooltip_text(Some("Configure this action's settings"));
                     {
                         let cfg_cb = self.on_configure_multi_step.clone();
                         let live_c = live_steps.clone();
                         let s_str = slot.to_string();
-                        let k_str = state_key.clone();
                         let sid = step_id.clone();
                         let pid = plugin_id.clone();
                         let pname = plugin_name.clone();
@@ -3095,7 +3261,6 @@ impl PropertyInspector {
                             if let Some(ref f) = *cfg_cb.borrow() {
                                 f(MultiStepConfigureReq {
                                     parent_slot: s_str.clone(),
-                                    state_key: k_str.clone(),
                                     step_id: sid.clone(),
                                     plugin_id: pid.clone(),
                                     plugin_name: pname.clone(),
@@ -3106,13 +3271,31 @@ impl PropertyInspector {
                             }
                         });
                     }
-                    card.append(&cfg_btn);
+                    cfg_btn_widget = Some(cfg_btn);
                 }
+            }
+
+            // Fixed 5-column right-aligned action rail: [ Use Icon ] [ Settings ⚙ ] [ ↑ ] [ ↓ ] [ 🗑 ]
+            let actions_rail = Box::new(Orientation::Horizontal, 2);
+            actions_rail.set_halign(gtk::Align::End);
+            actions_rail.set_valign(gtk::Align::Center);
+
+            if let Some(ib) = use_icon_widget {
+                actions_rail.append(&ib);
+            } else {
+                actions_rail.append(&make_rail_spacer());
+            }
+            if let Some(cb_btn) = cfg_btn_widget {
+                actions_rail.append(&cb_btn);
+            } else {
+                actions_rail.append(&make_rail_spacer());
             }
 
             // Reorder Up / Down & Remove buttons
             let up_btn = Button::from_icon_name("go-up-symbolic");
             up_btn.add_css_class("flat");
+            up_btn.add_css_class("multi-rail-btn");
+            up_btn.set_valign(gtk::Align::Center);
             up_btn.set_sensitive(idx > 0);
             up_btn.set_tooltip_text(Some("Move step up"));
             {
@@ -3140,6 +3323,8 @@ impl PropertyInspector {
 
             let down_btn = Button::from_icon_name("go-down-symbolic");
             down_btn.add_css_class("flat");
+            down_btn.add_css_class("multi-rail-btn");
+            down_btn.set_valign(gtk::Align::Center);
             down_btn.set_sensitive(idx + 1 < steps.len());
             down_btn.set_tooltip_text(Some("Move step down"));
             {
@@ -3167,7 +3352,9 @@ impl PropertyInspector {
 
             let del_btn = Button::from_icon_name("user-trash-symbolic");
             del_btn.add_css_class("flat");
+            del_btn.add_css_class("multi-rail-btn");
             del_btn.add_css_class("destructive-action");
+            del_btn.set_valign(gtk::Align::Center);
             del_btn.set_tooltip_text(Some("Remove step"));
             {
                 let live_c = live_steps.clone();
@@ -3188,9 +3375,12 @@ impl PropertyInspector {
                 });
             }
 
-            card.append(&up_btn);
-            card.append(&down_btn);
-            card.append(&del_btn);
+            actions_rail.append(&up_btn);
+            actions_rail.append(&down_btn);
+            actions_rail.append(&del_btn);
+
+            card.append(&content_box);
+            card.append(&actions_rail);
             self.multi_action_box.append(&card);
         }
 
@@ -3232,9 +3422,14 @@ impl PropertyInspector {
         );
         {
             let dz_enter = drop_zone.clone();
-            dz_drop.connect_enter(move |_t, _x, _y| {
+            dz_drop.connect_enter(move |t, _x, _y| {
                 dz_enter.add_css_class("drop-hover");
-                gtk::gdk::DragAction::COPY
+                let offered = t.current_drop().map(|d| d.actions()).unwrap_or(gtk::gdk::DragAction::COPY);
+                if offered.contains(gtk::gdk::DragAction::MOVE) && !offered.contains(gtk::gdk::DragAction::COPY) {
+                    gtk::gdk::DragAction::MOVE
+                } else {
+                    gtk::gdk::DragAction::COPY
+                }
             });
             let dz_leave = drop_zone.clone();
             dz_drop.connect_leave(move |_t| {
@@ -3342,6 +3537,7 @@ pub fn show_app_picker_dialog<F: Fn(InstalledApp) + 'static>(
     let list_box = Box::new(Orientation::Vertical, 4);
     let on_picked_rc = Rc::new(on_picked);
     let mut row_entries: Vec<(Button, String)> = Vec::new();
+    let mut deferred_icons: Vec<(gtk::Image, String)> = Vec::new();
 
     for app in apps {
         let row_btn = Button::new();
@@ -3351,16 +3547,9 @@ pub fn show_app_picker_dialog<F: Fn(InstalledApp) + 'static>(
         let inner = Box::new(Orientation::Horizontal, 12);
         inner.set_halign(gtk::Align::Fill);
 
-        let resolved_picker_icon = super::canvas::resolve_icon_path(&app.icon, 48);
-        let icon_img = if let Some(ref ip) = resolved_picker_icon {
-            let img = gtk::Image::from_file(ip);
-            img.set_pixel_size(32);
-            img
-        } else if !app.icon.is_empty() && std::path::Path::new(&app.icon).exists() {
-            let img = gtk::Image::from_file(&app.icon);
-            img.set_pixel_size(32);
-            img
-        } else if !app.icon.is_empty() {
+        // Render icon immediately via theme name (zero blocking disk scan/decode on open);
+        // queue non-trivial icon paths for progressive idle resolution below.
+        let icon_img = if !app.icon.is_empty() && !app.icon.contains('/') {
             let img = gtk::Image::from_icon_name(&app.icon);
             img.set_pixel_size(32);
             img
@@ -3369,6 +3558,9 @@ pub fn show_app_picker_dialog<F: Fn(InstalledApp) + 'static>(
             img.set_pixel_size(32);
             img
         };
+        if !app.icon.is_empty() {
+            deferred_icons.push((icon_img.clone(), app.icon.clone()));
+        }
 
         let text_col = Box::new(Orientation::Vertical, 2);
         text_col.set_valign(gtk::Align::Center);
@@ -3426,6 +3618,28 @@ pub fn show_app_picker_dialog<F: Fn(InstalledApp) + 'static>(
         empty.add_css_class("dim-label");
         empty.set_margin_top(24);
         list_box.append(&empty);
+    } else if !deferred_icons.is_empty() {
+        // Progressively resolve custom/Flatpak/Snap/AppImage file icons across idle ticks
+        // (keeps dialog presentation instantaneous even with 300+ apps installed)
+        let queue = Rc::new(RefCell::new(deferred_icons.into_iter()));
+        let dlg_weak = dialog.downgrade();
+        glib::idle_add_local(move || {
+            if dlg_weak.upgrade().is_none() {
+                return glib::ControlFlow::Break;
+            }
+            let mut it = queue.borrow_mut();
+            for _ in 0..12 {
+                let Some((img, icon_name)) = it.next() else {
+                    return glib::ControlFlow::Break;
+                };
+                if let Some(ip) = super::canvas::resolve_icon_path(&icon_name, 48) {
+                    img.set_from_file(Some(&ip));
+                } else if std::path::Path::new(&icon_name).exists() {
+                    img.set_from_file(Some(&icon_name));
+                }
+            }
+            glib::ControlFlow::Continue
+        });
     }
 
     let entries_rc = Rc::new(row_entries);

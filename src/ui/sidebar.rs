@@ -20,11 +20,20 @@ pub struct SelectedAction {
     pub caps: TargetCaps,
 }
 
+struct SidebarCategoryEntry {
+    group_box: Box,
+    revealer: Revealer,
+    arrow: Image,
+    plugin_id: String,
+    rows: Vec<(Box, String)>,
+}
+
 pub struct Sidebar {
     pub container: Box,
     pub search_entry: SearchEntry,
     pub list_box: ListBox,
-    pub filter_items: Rc<RefCell<Vec<(Box, Revealer, Image, String, String)>>>,
+    categories: Rc<RefCell<Vec<SidebarCategoryEntry>>>,
+    empty_search_label: Label,
     pub active_drag_caps: Rc<Cell<Option<TargetCaps>>>,
 }
 
@@ -57,48 +66,82 @@ impl Sidebar {
         let list_box = ListBox::new();
         list_box.set_selection_mode(gtk::SelectionMode::None);
 
-        scrolled.set_child(Some(&list_box));
+        let empty_search_label = Label::new(Some("No matching actions"));
+        empty_search_label.add_css_class("dim-label");
+        empty_search_label.set_margin_top(24);
+        empty_search_label.set_halign(gtk::Align::Center);
+        empty_search_label.set_visible(false);
+
+        let list_wrap = Box::new(Orientation::Vertical, 0);
+        list_wrap.append(&list_box);
+        list_wrap.append(&empty_search_label);
+
+        scrolled.set_child(Some(&list_wrap));
         container.append(&scrolled);
 
-        let filter_items: Rc<RefCell<Vec<(Box, Revealer, Image, String, String)>>> =
-            Rc::new(RefCell::new(Vec::new()));
+        let categories: Rc<RefCell<Vec<SidebarCategoryEntry>>> = Rc::new(RefCell::new(Vec::new()));
 
-        // Wire search filtering (restores persisted collapsed state when search is cleared)
-        let items_search = filter_items.clone();
+        // Wire search filtering: hides empty category headers, shows empty state,
+        // and restores persisted collapsed state when cleared
+        let cats_search = categories.clone();
+        let empty_lbl_search = empty_search_label.clone();
         search_entry.connect_search_changed(move |entry| {
-            let q = entry.text().trim().to_lowercase();
-            let items = items_search.borrow();
-            if q.is_empty() {
-                let saved = WindowState::load();
-                for (row, revealer, arrow, plugin_id, _) in items.iter() {
-                    row.set_visible(true);
-                    let expanded = !saved.is_sidebar_plugin_collapsed(plugin_id);
-                    revealer.set_reveal_child(expanded);
-                    arrow.set_icon_name(Some(if expanded {
-                        "pan-down-symbolic"
-                    } else {
-                        "pan-end-symbolic"
-                    }));
-                }
-            } else {
-                for (row, revealer, arrow, _, search_text) in items.iter() {
-                    if search_text.contains(&q) {
-                        row.set_visible(true);
-                        revealer.set_reveal_child(true);
-                        arrow.set_icon_name(Some("pan-down-symbolic"));
-                    } else {
-                        row.set_visible(false);
-                    }
-                }
-            }
+            Self::apply_search_filter(&cats_search.borrow(), &empty_lbl_search, entry.text().as_str());
         });
 
         Self {
             container,
             search_entry,
             list_box,
-            filter_items,
+            categories,
+            empty_search_label,
             active_drag_caps: Rc::new(Cell::new(None)),
+        }
+    }
+
+    fn apply_search_filter(
+        categories: &[SidebarCategoryEntry],
+        empty_label: &Label,
+        raw_query: &str,
+    ) {
+        let q = raw_query.trim().to_lowercase();
+        if q.is_empty() {
+            let saved = WindowState::load_cached();
+            for cat in categories {
+                cat.group_box.set_visible(true);
+                for (row, _) in &cat.rows {
+                    row.set_visible(true);
+                }
+                let expanded = !saved.is_sidebar_plugin_collapsed(&cat.plugin_id);
+                cat.revealer.set_reveal_child(expanded);
+                cat.arrow.set_icon_name(Some(if expanded {
+                    "pan-down-symbolic"
+                } else {
+                    "pan-end-symbolic"
+                }));
+            }
+            empty_label.set_visible(false);
+        } else {
+            let mut total_matches = 0usize;
+            for cat in categories {
+                let mut cat_matches = 0usize;
+                for (row, search_text) in &cat.rows {
+                    let matched = search_text.contains(&q);
+                    row.set_visible(matched);
+                    if matched {
+                        cat_matches += 1;
+                    }
+                }
+                if cat_matches > 0 {
+                    cat.group_box.set_visible(true);
+                    cat.revealer.set_reveal_child(true);
+                    cat.arrow.set_icon_name(Some("pan-down-symbolic"));
+                    total_matches += cat_matches;
+                } else {
+                    cat.group_box.set_visible(false);
+                }
+            }
+            empty_label.set_visible(total_matches == 0);
         }
     }
 
@@ -118,7 +161,10 @@ impl Sidebar {
         while let Some(child) = self.list_box.first_child() {
             self.list_box.remove(&child);
         }
-        self.filter_items.borrow_mut().clear();
+        self.categories.borrow_mut().clear();
+
+        // Load saved collapse states once for the entire sidebar build
+        let saved_state = WindowState::load_cached();
 
         // 1. Native Rust Ballista Built-In Plugins ("Ballista" core suite + any future native plugins)
         for (plugin_id, plugin_name, descriptors) in native_host.list_plugins() {
@@ -133,6 +179,7 @@ impl Sidebar {
                     &plugin_name,
                     &plugin_id,
                     &visible_actions,
+                    &saved_state,
                     on_action_selected.clone(),
                 );
             }
@@ -169,9 +216,18 @@ impl Sidebar {
                     &plugin.name,
                     plugin_id,
                     &actions_tuples,
+                    &saved_state,
                     on_action_selected.clone(),
                 );
             }
+        }
+
+        // Re-apply active search query seamlessly if sidebar was refreshed mid-search
+        let active_q = self.search_entry.text();
+        if !active_q.trim().is_empty() {
+            Self::apply_search_filter(&self.categories.borrow(), &self.empty_search_label, active_q.as_str());
+        } else {
+            self.empty_search_label.set_visible(false);
         }
     }
 
@@ -180,6 +236,7 @@ impl Sidebar {
         category_name: &str,
         plugin_id: &str,
         actions: &[(&str, &str, &str, Option<TargetCaps>)],
+        saved_state: &WindowState,
         on_action_selected: F,
     ) where
         F: Fn(SelectedAction) + 'static + Clone,
@@ -198,7 +255,7 @@ impl Sidebar {
         header_content.set_margin_top(7);
         header_content.set_margin_bottom(7);
 
-        let initial_expanded = !WindowState::load().is_sidebar_plugin_collapsed(plugin_id);
+        let initial_expanded = !saved_state.is_sidebar_plugin_collapsed(plugin_id);
 
         let arrow_icon = Image::from_icon_name(if initial_expanded {
             "pan-down-symbolic"
@@ -231,6 +288,7 @@ impl Sidebar {
         actions_box.set_margin_end(4);
         actions_box.set_margin_bottom(4);
 
+        let mut cat_rows: Vec<(Box, String)> = Vec::with_capacity(actions.len());
         for (action_id, action_name, icon_name, explicit_caps) in actions {
             let caps = explicit_caps.unwrap_or(TargetCaps::KEYS_AND_DIALS);
             let row = Box::new(Orientation::Horizontal, 10);
@@ -308,21 +366,7 @@ impl Sidebar {
                 Some(gtk::gdk::ContentProvider::for_value(&json.to_value()))
             });
 
-            // Set the dragged cursor preview to a compact, uniform 44x44 rounded Midnight chip
-            let icon_for_drag = icon_name.to_string();
-            let get_drag_paintable = move || -> Option<gtk::gdk::Paintable> {
-                let tex = if std::path::Path::new(&icon_for_drag).exists() {
-                    crate::ui::canvas::create_drag_chip_texture(Some(&icon_for_drag), None)
-                } else {
-                    crate::ui::canvas::create_drag_chip_texture(None, Some(&icon_for_drag))
-                };
-                tex.map(|t| t.upcast())
-            };
-
-            if let Some(paintable) = get_drag_paintable() {
-                drag_source.set_icon(Some(&paintable), 22, 22);
-            }
-
+            // Render the compact 44x44 Midnight drag chip lazily on drag start (avoids wasted startup Cairo renders)
             let icon_drag_begin = icon_name.to_string();
             let drag_caps_begin = self.active_drag_caps.clone();
             drag_source.connect_drag_begin(move |src, _drag| {
@@ -386,6 +430,13 @@ impl Sidebar {
             pop_box.append(&add_item_btn);
             popover.set_child(Some(&pop_box));
             popover.set_parent(&row);
+            // Cleanly unparent popover before row disposal so GTK4 doesn't log child-widget warnings
+            let pop_cleanup = popover.downgrade();
+            row.connect_destroy(move |_| {
+                if let Some(p) = pop_cleanup.upgrade() {
+                    p.unparent();
+                }
+            });
 
             let pop_show = popover.clone();
             right_click.connect_pressed(move |_g, _n, x, y| {
@@ -397,18 +448,15 @@ impl Sidebar {
 
             actions_box.append(&row);
 
-            self.filter_items.borrow_mut().push((
+            cat_rows.push((
                 row,
-                revealer.clone(),
-                arrow_icon.clone(),
-                plugin_id.to_string(),
                 format!("{} {}", category_name.to_lowercase(), action_name.to_lowercase()),
             ));
         }
 
         revealer.set_child(Some(&actions_box));
 
-        // Connect Header Click to toggle Revealer, Arrow, and persist collapsed state immediately
+        // Connect Header Click to toggle Revealer, Arrow, and persist collapsed state (debounced)
         let rev_toggle = revealer.clone();
         let arrow_toggle = arrow_icon.clone();
         let pid_toggle = plugin_id.to_string();
@@ -420,13 +468,21 @@ impl Sidebar {
             } else {
                 "pan-end-symbolic"
             }));
-            let mut ws = WindowState::load();
-            ws.set_sidebar_plugin_collapsed(&pid_toggle, !will_reveal);
-            ws.save();
+            let pid = pid_toggle.clone();
+            WindowState::mutate_debounced(move |ws| {
+                ws.set_sidebar_plugin_collapsed(&pid, !will_reveal);
+            });
         });
 
         group_box.append(&header_btn);
         group_box.append(&revealer);
         self.list_box.append(&group_box);
+        self.categories.borrow_mut().push(SidebarCategoryEntry {
+            group_box,
+            revealer,
+            arrow: arrow_icon,
+            plugin_id: plugin_id.to_string(),
+            rows: cat_rows,
+        });
     }
 }

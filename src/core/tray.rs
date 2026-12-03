@@ -2,7 +2,7 @@ use gdk_pixbuf::prelude::*;
 use ksni::blocking::TrayMethods;
 use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Icon, Tray};
-use std::sync::Arc;
+use std::sync::Mutex;
 
 const BALLISTA_TRAY_ICON_SVG: &[u8] = include_bytes!(
     "../../resources/icons/hicolor/scalable/apps/ballista-tray-symbolic.svg"
@@ -61,7 +61,7 @@ fn render_tray_icon_pixmap() -> Vec<Icon> {
 pub struct BallistaTray {
     tx: async_channel::Sender<TrayCommand>,
     device_names: Vec<String>,
-    icon_pixmap: Arc<Vec<Icon>>,
+    icon_pixmap: Vec<Icon>,
 }
 
 impl Tray for BallistaTray {
@@ -78,7 +78,7 @@ impl Tray for BallistaTray {
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
-        (*self.icon_pixmap).clone()
+        self.icon_pixmap.clone()
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
@@ -151,15 +151,16 @@ impl Tray for BallistaTray {
 
 pub struct TrayController {
     handle: Option<ksni::blocking::Handle<BallistaTray>>,
+    last_device_names: Mutex<Vec<String>>,
 }
 
 impl TrayController {
     pub fn start(tx: async_channel::Sender<TrayCommand>, device_names: Vec<String>) -> Self {
-        let pixmap = Arc::new(render_tray_icon_pixmap());
+        let initial_names = device_names.clone();
         let tray = BallistaTray {
             tx,
             device_names,
-            icon_pixmap: pixmap,
+            icon_pixmap: render_tray_icon_pixmap(),
         };
 
         match tray.spawn() {
@@ -167,16 +168,26 @@ impl TrayController {
                 tracing::info!("Started native StatusNotifierItem system tray icon");
                 Self {
                     handle: Some(handle),
+                    last_device_names: Mutex::new(initial_names),
                 }
             }
             Err(e) => {
                 tracing::warn!("System tray unavailable on this desktop session: {e}");
-                Self { handle: None }
+                Self {
+                    handle: None,
+                    last_device_names: Mutex::new(initial_names),
+                }
             }
         }
     }
 
     pub fn update_devices(&self, device_names: Vec<String>) {
+        if let Ok(mut prev) = self.last_device_names.lock() {
+            if *prev == device_names {
+                return;
+            }
+            *prev = device_names.clone();
+        }
         if let Some(ref handle) = self.handle {
             let _ = handle.update(move |t| {
                 t.device_names = device_names;

@@ -113,6 +113,7 @@ pub struct BridgeCommand {
     pub norm_y: Option<f64>,
 }
 
+#[allow(dead_code)] // JSON wire protocol fields retained for serde compatibility
 #[derive(Debug, Deserialize, Clone)]
 #[serde(tag = "event")]
 pub enum BridgeEvent {
@@ -340,6 +341,11 @@ struct NativeProcessHandle {
     binary_stamp: Option<(u64, u64, u128)>,
 }
 
+struct HoldTimerQueue {
+    state: Mutex<Vec<(std::time::Instant, String, u64)>>,
+    cv: std::sync::Condvar,
+}
+
 #[derive(Clone)]
 pub struct PluginBridge {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
@@ -348,6 +354,8 @@ pub struct PluginBridge {
     restarted_plugins: Arc<Mutex<HashSet<String>>>,
     slot_owners: Arc<Mutex<HashMap<String, String>>>,
     key_hold_states: Arc<Mutex<HashMap<String, KeyHoldState>>>,
+    hold_timer_queue: Arc<HoldTimerQueue>,
+    hold_worker_started: Arc<std::sync::atomic::AtomicBool>,
     event_callback: Arc<Mutex<Option<BridgeEventCallback>>>,
     pending_events: Arc<Mutex<Vec<BridgeEvent>>>,
 }
@@ -361,9 +369,56 @@ impl PluginBridge {
             restarted_plugins: Arc::new(Mutex::new(HashSet::new())),
             slot_owners: Arc::new(Mutex::new(HashMap::new())),
             key_hold_states: Arc::new(Mutex::new(HashMap::new())),
+            hold_timer_queue: Arc::new(HoldTimerQueue {
+                state: Mutex::new(Vec::new()),
+                cv: std::sync::Condvar::new(),
+            }),
+            hold_worker_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             event_callback: Arc::new(Mutex::new(None)),
             pending_events: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Lazily starts the Python compatibility bridge only when a non-native StreamController plugin is present.
+    pub fn ensure_started(&self) {
+        let already_running = self
+            .child
+            .lock()
+            .ok()
+            .map(|mut c| {
+                if let Some(ref mut ch) = *c {
+                    ch.try_wait().ok().flatten().is_none()
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if already_running {
+            return;
+        }
+        if let Err(e) = self.start() {
+            tracing::warn!("Failed to start Python plugin bridge: {e}");
+        }
+    }
+
+    /// Gives a child process up to `grace_ms` to exit cleanly after receiving `"shutdown"` + EOF,
+    /// then force-kills and reaps it to prevent zombie or orphaned background processes.
+    fn finish_child_gracefully(mut child: Child, grace_ms: u64) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(grace_ms);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     /// Consumes and returns `true` if `plugin_id` was hot-restarted (e.g. after an in-app Store
@@ -426,11 +481,14 @@ impl PluginBridge {
         let pending_lock = self.pending_events.clone();
 
         std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                match line {
-                    Ok(l) => {
-                        let l_trimmed = l.trim();
+            let mut reader = BufReader::new(stdout);
+            let mut line_buf = String::with_capacity(4096);
+            loop {
+                line_buf.clear();
+                match reader.read_line(&mut line_buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let l_trimmed = line_buf.trim();
                         if l_trimmed.is_empty() {
                             continue;
                         }
@@ -572,19 +630,20 @@ impl PluginBridge {
                     plugin_id,
                     binary_path.display()
                 );
-                if alive {
-                    Self::write_cmd_to_stdin(
-                        &mut existing.stdin,
-                        &BridgeCommand {
-                            cmd: "shutdown".into(),
-                            plugin_id: Some(plugin_id.into()),
-                            ..Default::default()
-                        },
-                    );
+                if let Some(mut old_handle) = natives.remove(plugin_id) {
+                    if alive {
+                        Self::write_cmd_to_stdin(
+                            &mut old_handle.stdin,
+                            &BridgeCommand {
+                                cmd: "shutdown".into(),
+                                plugin_id: Some(plugin_id.into()),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    drop(old_handle.stdin);
+                    Self::finish_child_gracefully(old_handle.child, 150);
                 }
-                let _ = existing.child.kill();
-                let _ = existing.child.wait();
-                natives.remove(plugin_id);
                 was_restarted = true;
             }
         }
@@ -675,11 +734,15 @@ impl PluginBridge {
         let pid_log = plugin_id.to_string();
 
         std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                match line {
-                    Ok(l) => {
-                        let l_trimmed = l.trim();
+            let mut reader = BufReader::new(stdout);
+            // Reuse line buffer across 30 FPS SetFrame events instead of allocating ~77 KB per frame
+            let mut line_buf = String::with_capacity(8192);
+            loop {
+                line_buf.clear();
+                match reader.read_line(&mut line_buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let l_trimmed = line_buf.trim();
                         if l_trimmed.is_empty() {
                             continue;
                         }
@@ -707,6 +770,7 @@ impl PluginBridge {
     }
 
     pub fn init_plugin(&self, plugin_id: &str, plugin_path: &Path) {
+        self.ensure_started();
         self.send_command(BridgeCommand {
             cmd: "init_plugin".into(),
             plugin_id: Some(plugin_id.into()),
@@ -729,8 +793,8 @@ impl PluginBridge {
                         ..Default::default()
                     },
                 );
-                let _ = handle.child.kill();
-                let _ = handle.child.wait();
+                drop(handle.stdin);
+                Self::finish_child_gracefully(handle.child, 150);
                 return;
             }
         }
@@ -773,21 +837,6 @@ impl PluginBridge {
         } else {
             self.send_command(cmd);
         }
-    }
-
-    pub fn clear_all_actions(&self) {
-        if let Ok(mut owners) = self.slot_owners.lock() {
-            owners.clear();
-        }
-        if let Ok(mut holds) = self.key_hold_states.lock() {
-            holds.clear();
-        }
-        let cmd = BridgeCommand {
-            cmd: "clear_all_actions".into(),
-            ..Default::default()
-        };
-        self.broadcast_to_all_natives(&cmd);
-        self.send_command(cmd);
     }
 
     pub fn clear_device_actions(&self, device_key: &str) {
@@ -946,25 +995,7 @@ impl PluginBridge {
                 st.generation
             };
             self.send_key_event_kind(slot, "down");
-
-            let bridge_clone = self.clone();
-            let slot_owned = slot.to_string();
-            std::thread::spawn(move || {
-                std::thread::sleep(KEY_HOLD_THRESHOLD);
-                let should_fire = {
-                    let mut map = bridge_clone.key_hold_states.lock().unwrap();
-                    match map.get_mut(&slot_owned) {
-                        Some(st) if st.generation == press_gen && st.pressed && !st.hold_fired => {
-                            st.hold_fired = true;
-                            true
-                        }
-                        _ => false,
-                    }
-                };
-                if should_fire {
-                    bridge_clone.send_key_event_kind(&slot_owned, "hold_start");
-                }
-            });
+            self.schedule_hold_check(slot.to_string(), press_gen);
         } else {
             let was_held = {
                 let mut map = self.key_hold_states.lock().unwrap();
@@ -1023,19 +1054,116 @@ impl PluginBridge {
         );
     }
 
+    fn schedule_hold_check(&self, slot: String, press_gen: u64) {
+        if !self
+            .hold_worker_started
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let bridge_worker = self.clone();
+            std::thread::Builder::new()
+                .name("ballista-hold-timer".into())
+                .spawn(move || {
+                    let q = &bridge_worker.hold_timer_queue;
+                    loop {
+                        let mut due_items: Vec<(String, u64)> = Vec::new();
+                        {
+                            let mut list = q.state.lock().unwrap();
+                            loop {
+                                let now = std::time::Instant::now();
+                                let mut next_deadline: Option<std::time::Instant> = None;
+                                list.retain(|(dl, slot_s, press_gen)| {
+                                    if *dl <= now {
+                                        due_items.push((slot_s.clone(), *press_gen));
+                                        false
+                                    } else {
+                                        next_deadline = Some(match next_deadline {
+                                            Some(cur) => cur.min(*dl),
+                                            None => *dl,
+                                        });
+                                        true
+                                    }
+                                });
+                                if !due_items.is_empty() {
+                                    break;
+                                }
+                                if let Some(dl) = next_deadline {
+                                    let wait = dl.saturating_duration_since(now);
+                                    let (guard, _) = q.cv.wait_timeout(list, wait).unwrap();
+                                    list = guard;
+                                } else {
+                                    list = q.cv.wait(list).unwrap();
+                                }
+                            }
+                        }
+                        for (slot_owned, press_gen) in due_items {
+                            let should_fire = {
+                                let mut map = bridge_worker.key_hold_states.lock().unwrap();
+                                match map.get_mut(&slot_owned) {
+                                    Some(st) if st.generation == press_gen && st.pressed && !st.hold_fired => {
+                                        st.hold_fired = true;
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            };
+                            if should_fire {
+                                bridge_worker.send_key_event_kind(&slot_owned, "hold_start");
+                            }
+                        }
+                    }
+                })
+                .ok();
+        }
+        let deadline = std::time::Instant::now() + KEY_HOLD_THRESHOLD;
+        let mut list = self.hold_timer_queue.state.lock().unwrap();
+        list.push((deadline, slot, press_gen));
+        self.hold_timer_queue.cv.notify_one();
+    }
+
     pub fn shutdown(&self) {
         let cmd = BridgeCommand {
             cmd: "shutdown".into(),
             ..Default::default()
         };
+        let mut children_to_reap: Vec<Child> = Vec::new();
+
+        // 1. Signal all native plugins to flush state and drop their stdin (EOF)
         if let Ok(mut natives) = self.native_plugins.lock() {
             for (_, mut handle) in natives.drain() {
                 Self::write_cmd_to_stdin(&mut handle.stdin, &cmd);
-                let _ = handle.child.kill();
-                let _ = handle.child.wait();
+                drop(handle.stdin);
+                children_to_reap.push(handle.child);
             }
         }
-        self.send_command(cmd);
+
+        // 2. Signal Python compatibility bridge (if running) and drop its stdin (EOF)
+        if let Ok(mut lock) = self.stdin.lock() {
+            if let Some(mut stdin) = lock.take() {
+                Self::write_cmd_to_stdin(&mut stdin, &cmd);
+                drop(stdin);
+            }
+        }
+        if let Ok(mut lock) = self.child.lock() {
+            if let Some(ch) = lock.take() {
+                children_to_reap.push(ch);
+            }
+        }
+
+        // 3. Give all plugin child processes a shared 200ms graceful window in parallel, then kill+reap stragglers
+        if !children_to_reap.is_empty() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+            loop {
+                children_to_reap.retain_mut(|ch| !matches!(ch.try_wait(), Ok(Some(_))));
+                if children_to_reap.is_empty() || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            for mut ch in children_to_reap {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+        }
     }
 
     pub fn locate_bridge_dir() -> Option<PathBuf> {

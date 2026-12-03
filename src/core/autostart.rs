@@ -12,12 +12,20 @@ fn systemd_service_path() -> PathBuf {
         .join(SERVICE_NAME)
 }
 
+fn systemd_wants_link_path() -> PathBuf {
+    glib::user_config_dir()
+        .join("systemd")
+        .join("user")
+        .join("graphical-session.target.wants")
+        .join(SERVICE_NAME)
+}
+
 fn xdg_autostart_path() -> PathBuf {
     glib::user_config_dir().join("autostart").join(DESKTOP_ID)
 }
 
 /// Resolves the best Ballista executable path for login startup
-pub fn resolve_ballista_exec() -> String {
+fn resolve_ballista_exec() -> String {
     if let Ok(exe) = std::env::current_exe() {
         let s = exe.to_string_lossy().to_string();
         // Prefer installed binary if it exists rather than a temporary target/debug path
@@ -37,7 +45,7 @@ pub fn resolve_ballista_exec() -> String {
 }
 
 /// Checks if `systemd --user` with `graphical-session.target` is active on this desktop
-pub fn has_systemd_graphical_session() -> bool {
+fn has_systemd_graphical_session() -> bool {
     Command::new("systemctl")
         .args(["--user", "is-active", "--quiet", "graphical-session.target"])
         .status()
@@ -45,17 +53,11 @@ pub fn has_systemd_graphical_session() -> bool {
         .unwrap_or(false)
 }
 
-/// Returns true if Ballista login startup is currently enabled (via systemd user service or XDG autostart)
+/// Returns true if Ballista login startup is currently enabled (instant symlink/file check — zero `systemctl` spawn!)
 pub fn is_autostart_enabled() -> bool {
-    if systemd_service_path().exists() {
-        if let Ok(out) = Command::new("systemctl")
-            .args(["--user", "is-enabled", SERVICE_NAME])
-            .output()
-        {
-            if out.status.success() {
-                return true;
-            }
-        }
+    let wants_link = systemd_wants_link_path();
+    if (wants_link.exists() || wants_link.symlink_metadata().is_ok()) && systemd_service_path().exists() {
+        return true;
     }
     xdg_autostart_path().exists()
 }

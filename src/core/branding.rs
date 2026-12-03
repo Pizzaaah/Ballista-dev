@@ -2,14 +2,12 @@ use crate::core::animation::{apply_hardware_transform, encode_hardware_image};
 use crate::models::{DeviceKind, KeyImageFormat};
 use image::{imageops::FilterType, ImageBuffer, Rgb, RgbImage, RgbaImage};
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const LOGO_2X2_PNG: &[u8] = include_bytes!("../../resources/branding/logo-2x2.png");
 const TOUCHSTRIP_PNG: &[u8] = include_bytes!("../../resources/branding/touchstrip.png");
 
-static DECODED_LOGO_RGB: OnceLock<RgbImage> = OnceLock::new();
-static DECODED_TOUCHSTRIP_RGB: OnceLock<RgbImage> = OnceLock::new();
-static RENDER_CACHE: OnceLock<Mutex<HashMap<DeviceKind, BrandingFrames>>> = OnceLock::new();
+static RENDER_CACHE: OnceLock<Mutex<HashMap<DeviceKind, Arc<BrandingFrames>>>> = OnceLock::new();
 
 /// Pre-encoded native hardware frames for displaying the Ballista branding
 /// (center 2x2 logo + black surround keys + touch strip / info bar) on a Stream Deck model.
@@ -36,26 +34,22 @@ fn composite_over_black(rgba: &RgbaImage) -> RgbImage {
     out
 }
 
-fn load_logo_rgb() -> &'static RgbImage {
-    DECODED_LOGO_RGB.get_or_init(|| {
-        let img = image::load_from_memory(LOGO_2X2_PNG)
-            .expect("Embedded resources/branding/logo-2x2.png must be a valid PNG")
-            .to_rgba8();
-        composite_over_black(&img)
-    })
+fn load_logo_rgb() -> RgbImage {
+    let img = image::load_from_memory(LOGO_2X2_PNG)
+        .expect("Embedded resources/branding/logo-2x2.png must be a valid PNG")
+        .to_rgba8();
+    composite_over_black(&img)
 }
 
-fn load_touchstrip_rgb() -> &'static RgbImage {
-    DECODED_TOUCHSTRIP_RGB.get_or_init(|| {
-        let img = image::load_from_memory(TOUCHSTRIP_PNG)
-            .expect("Embedded resources/branding/touchstrip.png must be a valid PNG")
-            .to_rgba8();
-        composite_over_black(&img)
-    })
+fn load_touchstrip_rgb() -> RgbImage {
+    let img = image::load_from_memory(TOUCHSTRIP_PNG)
+        .expect("Embedded resources/branding/touchstrip.png must be a valid PNG")
+        .to_rgba8();
+    composite_over_black(&img)
 }
 
 /// Computes the top-left `(row, col)` of the centered 2x2 key block for any visual Stream Deck.
-pub fn center_2x2_origin(kind: DeviceKind) -> Option<(usize, usize)> {
+fn center_2x2_origin(kind: DeviceKind) -> Option<(usize, usize)> {
     let (rows, cols) = kind.grid_dimensions();
     if rows < 2 || cols < 2 {
         return None;
@@ -64,13 +58,13 @@ pub fn center_2x2_origin(kind: DeviceKind) -> Option<(usize, usize)> {
 }
 
 /// Renders and caches the native hardware-encoded Ballista branding frames for `kind`.
-pub fn branding_frames_for(kind: DeviceKind) -> BrandingFrames {
+pub fn branding_frames_for(kind: DeviceKind) -> Arc<BrandingFrames> {
     let cache = RENDER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(existing) = cache.lock().unwrap().get(&kind).cloned() {
         return existing;
     }
 
-    let built = build_branding_frames(kind);
+    let built = Arc::new(build_branding_frames(kind));
     cache.lock().unwrap().insert(kind, built.clone());
     built
 }
@@ -88,7 +82,7 @@ fn build_branding_frames(kind: DeviceKind) -> BrandingFrames {
             let (_, cols) = kind.grid_dimensions();
             let logo = load_logo_rgb();
             // Render edge-to-edge across the 2x2 key matrix with no added outer margin
-            let scaled = image::imageops::resize(logo, kw * 2, kh * 2, FilterType::Lanczos3);
+            let scaled = image::imageops::resize(&logo, kw * 2, kh * 2, FilterType::Lanczos3);
 
             let quadrants = [
                 (0u32, 0u32, start_row * cols + start_col),
@@ -115,7 +109,7 @@ fn build_branding_frames(kind: DeviceKind) -> BrandingFrames {
         // Normalize source (2000x166, ~12:1) to full 1200x100 scale so typography stays identical
         // physical size on both Stream Deck + (800x100) and Stream Deck + XL (1200x100).
         let full_w = (th * 12).max(tw);
-        let scaled = image::imageops::resize(strip_src, full_w, th, FilterType::Lanczos3);
+        let scaled = image::imageops::resize(&strip_src, full_w, th, FilterType::Lanczos3);
         let cropped = if full_w > tw {
             let x_off = (full_w - tw) / 2;
             image::imageops::crop_imm(&scaled, x_off, 0, tw, th).to_image()
@@ -134,7 +128,7 @@ fn build_branding_frames(kind: DeviceKind) -> BrandingFrames {
         let scaled_w = ((strip_src.width() as f64 / strip_src.height().max(1) as f64) * nh as f64)
             .round()
             .max(nw as f64) as u32;
-        let scaled = image::imageops::resize(strip_src, scaled_w, nh, FilterType::Lanczos3);
+        let scaled = image::imageops::resize(&strip_src, scaled_w, nh, FilterType::Lanczos3);
         let x_off = (scaled_w.saturating_sub(nw)) / 2;
         let cropped = image::imageops::crop_imm(&scaled, x_off, 0, nw, nh).to_image();
         let transformed = apply_hardware_transform(cropped, 0, true, true);

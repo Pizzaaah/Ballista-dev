@@ -780,6 +780,7 @@ class BridgeRunner:
         self.plugin_settings_bound_ids = {}
         self._pending_emit_rows = set()
         self._pending_emit_plugin_rows = set()
+        self._pending_lock = threading.Lock()
         self._last_action_rows_hash = {}
         self._last_plugin_rows_hash = {}
         self._emit_lock = threading.Lock()
@@ -854,11 +855,14 @@ class BridgeRunner:
         self.emit("set_background_color", {"slot": slot, "color": color})
 
     def emit_action_config_rows(self, slot: str, force: bool = False):
-        if slot in self._pending_emit_rows and not force:
-            return
+        with self._pending_lock:
+            if slot in self._pending_emit_rows and not force:
+                return
+            self._pending_emit_rows.add(slot)
 
         def _do_emit():
-            self._pending_emit_rows.discard(slot)
+            with self._pending_lock:
+                self._pending_emit_rows.discard(slot)
             if slot not in self.actions:
                 return False
             roots = self.action_root_widgets.get(slot)
@@ -884,15 +888,17 @@ class BridgeRunner:
             self.emit("action_config_rows", {"slot": slot, "rows": rows_data})
             return False
 
-        self._pending_emit_rows.add(slot)
         GLib.idle_add(_do_emit)
 
     def emit_plugin_settings_rows(self, plugin_id: str, force: bool = False):
-        if plugin_id in self._pending_emit_plugin_rows and not force:
-            return
+        with self._pending_lock:
+            if plugin_id in self._pending_emit_plugin_rows and not force:
+                return
+            self._pending_emit_plugin_rows.add(plugin_id)
 
         def _do_emit():
-            self._pending_emit_plugin_rows.discard(plugin_id)
+            with self._pending_lock:
+                self._pending_emit_plugin_rows.discard(plugin_id)
             roots = self.plugin_settings_root_widgets.get(plugin_id)
             if roots is not None:
                 rows = flatten_config_widgets(roots)
@@ -910,7 +916,6 @@ class BridgeRunner:
             self.emit("plugin_settings_rows", {"plugin_id": plugin_id, "rows": rows_data})
             return False
 
-        self._pending_emit_plugin_rows.add(plugin_id)
         GLib.idle_add(_do_emit)
 
     def _collect_plugin_metadata(self, plugin_id: str, plugin) -> dict:
@@ -1077,11 +1082,23 @@ class BridgeRunner:
             self.handle_destroy_action(slot)
 
         plugin = self.plugins.pop(plugin_id, None)
+        # Clean up any alias key pointing to the same plugin instance and all cached metadata/widgets
+        if plugin is not None:
+            for alias in [k for k, v in list(self.plugins.items()) if v is plugin]:
+                self.plugins.pop(alias, None)
+                PluginBase.plugins.pop(alias, None)
+        self.plugin_settings_root_widgets.pop(plugin_id, None)
         self.plugin_settings_rows.pop(plugin_id, None)
+        self.plugin_settings_bound_ids.pop(plugin_id, None)
+        self.plugin_init_errors.pop(plugin_id, None)
         self._last_plugin_rows_hash.pop(plugin_id, None)
         if plugin is not None:
             try:
                 plugin.on_close()
+            except Exception:
+                pass
+            try:
+                plugin.on_disconnect()
             except Exception:
                 pass
             try:
@@ -1441,6 +1458,8 @@ class BridgeRunner:
     def tick_actions(self) -> bool:
         if not gl.threads_running:
             return False
+        if not self.actions:
+            return True
         for slot, action in list(self.actions.items()):
             if not getattr(action, "on_ready_called", False):
                 continue
@@ -1495,14 +1514,27 @@ class BridgeRunner:
                 res = self.handle_key_event(req.get("slot", ""), req.get("event", "down"))
             elif cmd == "dial_event":
                 res = self.handle_dial_event(req.get("slot", ""), req.get("event", "turn"), int(req.get("delta", 0)))
+            elif cmd == "refresh_slot":
+                slot = req.get("slot", "")
+                act = self.actions.get(slot)
+                if act is not None:
+                    try:
+                        act.on_ready()
+                    except Exception:
+                        pass
+                res = {"status": "ok"}
             elif cmd == "shutdown":
                 res = self.handle_shutdown()
             else:
                 res = {"status": "unknown_cmd", "cmd": cmd}
 
+            # Only emit cmd_result when caller requested an ACK or an error occurred
+            # (eliminates pointless stdout JSON + GTK wakeup on every single command)
             if "req_id" in req:
                 res["req_id"] = req["req_id"]
-            self.emit("cmd_result", res)
+                self.emit("cmd_result", res)
+            elif res.get("status") not in (None, "ok"):
+                self.emit("cmd_result", res)
 
         except Exception as e:
             logger.error(f"Error processing command '{cmd_line}': {e}\n{traceback.format_exc()}")

@@ -239,19 +239,18 @@ pub fn discover_network_docks() -> Vec<DiscoveredNetworkDock> {
     results
 }
 
+const MAX_CORA_PAYLOAD_LEN: usize = 65_536;
+
 pub struct NetworkDeckClient {
-    pub endpoint: String,
-    pub kind: DeviceKind,
-    pub child_port: u16,
     child_write_stream: Arc<Mutex<TcpStream>>,
-    parent_stream: Arc<Mutex<TcpStream>>,
+    parent_write_stream: Arc<Mutex<TcpStream>>,
     input_rx: Mutex<Receiver<Vec<u8>>>,
     msg_id: AtomicU32,
     stop_flag: Arc<AtomicBool>,
 }
 
 impl NetworkDeckClient {
-    pub fn connect(endpoint: &str, kind: DeviceKind) -> Result<Self, String> {
+    pub fn connect(endpoint: &str, _kind: DeviceKind) -> Result<Self, String> {
         let (host, parent_port) = if let Some(idx) = endpoint.find(':') {
             let (h, p) = endpoint.split_at(idx);
             let p_num = p[1..].parse::<u16>().unwrap_or(5343);
@@ -261,8 +260,10 @@ impl NetworkDeckClient {
         };
 
         let parent_addr: SocketAddr = format!("{host}:{parent_port}")
-            .parse()
-            .map_err(|e| format!("Invalid parent endpoint address '{host}:{parent_port}': {e}"))?;
+            .to_socket_addrs()
+            .map_err(|e| format!("Failed to resolve parent endpoint '{host}:{parent_port}': {e}"))?
+            .next()
+            .ok_or_else(|| format!("No socket address resolved for '{host}:{parent_port}'"))?;
 
         // 1. Connect to Parent Dock port (5343)
         let mut p_stream = TcpStream::connect_timeout(&parent_addr, Duration::from_secs(3))
@@ -333,9 +334,7 @@ impl NetworkDeckClient {
         );
 
         // 2. Connect to Child Device port (e.g. 20001)
-        let child_addr: SocketAddr = format!("{host}:{child_port}")
-            .parse()
-            .map_err(|e| format!("Invalid child endpoint address '{host}:{child_port}': {e}"))?;
+        let child_addr: SocketAddr = SocketAddr::new(parent_addr.ip(), child_port);
 
         let mut c_stream = TcpStream::connect_timeout(&child_addr, Duration::from_secs(3))
             .map_err(|e| format!("Failed to connect to docked Stream Deck at {child_addr}: {e}"))?;
@@ -367,7 +366,11 @@ impl NetworkDeckClient {
         let _ = c_stream.set_read_timeout(Some(Duration::from_millis(500)));
 
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let parent_stream = Arc::new(Mutex::new(p_stream));
+        let parent_write_stream = Arc::new(Mutex::new(
+            p_stream
+                .try_clone()
+                .map_err(|e| format!("Failed to clone parent TCP write stream: {e}"))?,
+        ));
         let child_write_stream = Arc::new(Mutex::new(
             c_stream
                 .try_clone()
@@ -376,18 +379,20 @@ impl NetworkDeckClient {
 
         let (input_tx, input_rx) = channel::<Vec<u8>>();
 
-        // 3. Parent Keepalive Background Loop
+        // 3. Parent Keepalive Background Loop (dedicated read handle so stop() never blocks on read_timeout)
         {
-            let p_sock = parent_stream.clone();
+            let mut p_read = p_stream;
+            let p_write = parent_write_stream.clone();
             let stop = stop_flag.clone();
             thread::spawn(move || {
                 let mut buf = [0u8; 1024];
                 while !stop.load(Ordering::SeqCst) {
-                    let res = {
-                        let mut guard = p_sock.lock().unwrap();
-                        guard.read(&mut buf)
-                    };
-                    match res {
+                    match p_read.read(&mut buf) {
+                        Ok(0) => {
+                            // Remote dock closed parent socket cleanly
+                            stop.store(true, Ordering::SeqCst);
+                            break;
+                        }
                         Ok(n) if n >= 16 && &buf[0..4] == CORA_MAGIC => {
                             let p_len = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]) as usize;
                             if n >= 16 + p_len && p_len >= 6 && buf[16] == 1 && buf[17] == 10 {
@@ -401,20 +406,27 @@ impl NetworkDeckClient {
                                 ack[16] = 3;
                                 ack[17] = 26;
                                 ack[18] = buf[21];
-                                let mut guard = p_sock.lock().unwrap();
-                                let _ = guard.write_all(&ack);
-                                let _ = guard.flush();
+                                if let Ok(mut guard) = p_write.lock() {
+                                    if guard.write_all(&ack).is_err() {
+                                        stop.store(true, Ordering::SeqCst);
+                                        break;
+                                    }
+                                    let _ = guard.flush();
+                                }
                             }
                         }
                         Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::TimedOut
+                                || e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::Interrupted =>
+                        {
                             // Normal read timeout, continue keepalive monitoring
                         }
                         Err(_) => {
-                            if stop.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            thread::sleep(Duration::from_millis(200));
+                            // Fatal socket error (ConnectionReset / BrokenPipe / EBADF) — exit cleanly
+                            stop.store(true, Ordering::SeqCst);
+                            break;
                         }
                     }
                 }
@@ -462,6 +474,12 @@ impl NetworkDeckClient {
                                     recv_buf[15],
                                 ]) as usize;
 
+                                if payload_len > MAX_CORA_PAYLOAD_LEN {
+                                    // Corrupt header — skip magic bytes and resync
+                                    recv_buf.drain(..4);
+                                    continue;
+                                }
+
                                 if recv_buf.len() < 16 + payload_len {
                                     break;
                                 }
@@ -492,14 +510,17 @@ impl NetworkDeckClient {
                                 }
                             }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::TimedOut
+                                || e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::Interrupted =>
+                        {
                             // Normal read timeout, check stop flag and continue
                         }
                         Err(_) => {
-                            if stop.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            thread::sleep(Duration::from_millis(50));
+                            // Fatal socket error — mark disconnected and exit cleanly
+                            stop.store(true, Ordering::SeqCst);
+                            break;
                         }
                     }
                 }
@@ -507,11 +528,8 @@ impl NetworkDeckClient {
         }
 
         let client = Self {
-            endpoint: endpoint.to_string(),
-            kind,
-            child_port,
             child_write_stream,
-            parent_stream,
+            parent_write_stream,
             input_rx: Mutex::new(input_rx),
             msg_id: AtomicU32::new(1),
             stop_flag,
@@ -523,25 +541,6 @@ impl NetworkDeckClient {
         let _ = client.send_feature_report(&[0x03, 0x08, 100]);
 
         Ok(client)
-    }
-
-    pub fn write_packet(&self, data: &[u8]) -> Result<(), String> {
-        let mut stream = self.child_write_stream.lock().map_err(|e| e.to_string())?;
-        let mut pkt = Vec::with_capacity(16 + data.len());
-        pkt.extend_from_slice(CORA_MAGIC);
-        pkt.extend_from_slice(&FLAG_VERBATIM.to_le_bytes());
-        pkt.push(HID_OP_WRITE);
-        pkt.push(0x00);
-        let mid = self.msg_id.fetch_add(1, Ordering::SeqCst);
-        pkt.extend_from_slice(&mid.to_le_bytes());
-        pkt.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        pkt.extend_from_slice(data);
-
-        stream
-            .write_all(&pkt)
-            .map_err(|e| format!("NetworkDeck write_packet failed: {e}"))?;
-        let _ = stream.flush();
-        Ok(())
     }
 
     pub fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), String> {
@@ -607,7 +606,7 @@ impl NetworkDeckClient {
         if let Ok(guard) = self.child_write_stream.lock() {
             let _ = guard.shutdown(Shutdown::Both);
         }
-        if let Ok(guard) = self.parent_stream.lock() {
+        if let Ok(guard) = self.parent_write_stream.lock() {
             let _ = guard.shutdown(Shutdown::Both);
         }
     }
@@ -620,10 +619,6 @@ impl Drop for NetworkDeckClient {
 }
 
 impl DeckDevice for NetworkDeckClient {
-    fn write_packet(&self, data: &[u8]) -> Result<(), String> {
-        self.write_packet(data)
-    }
-
     fn write_packets(&self, packets: &[Vec<u8>]) -> Result<(), String> {
         self.write_packets(packets)
     }
@@ -634,6 +629,10 @@ impl DeckDevice for NetworkDeckClient {
 
     fn read_input_report(&self, buf: &mut [u8]) -> Result<usize, String> {
         self.read_input_report(buf)
+    }
+
+    fn is_blocking_read(&self) -> bool {
+        true
     }
 
     fn is_alive(&self) -> bool {

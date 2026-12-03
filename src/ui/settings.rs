@@ -4,7 +4,7 @@ use crate::core::network_deck::{
     discover_network_docks, normalize_endpoint, probe_endpoint, DiscoveredNetworkDock,
 };
 use crate::core::{autostart, ConnectedDevice, HardwareManager};
-use crate::models::{AppTheme, CloseBehavior, DeviceKind, Profile, WindowState};
+use crate::models::{AppTheme, CloseBehavior, DeviceKind, Profile, ProfileStore, WindowState};
 use adw::prelude::*;
 use adw::{ActionRow, ComboRow, EntryRow, PreferencesGroup, PreferencesPage, PreferencesWindow, SwitchRow};
 use gdk_pixbuf::prelude::PixbufLoaderExt;
@@ -104,6 +104,7 @@ pub fn create_settings_window(
     active_device_idx: usize,
     profiles: Rc<RefCell<Vec<Profile>>>,
     active_profile_id: Rc<RefCell<String>>,
+    active_by_device: Rc<RefCell<std::collections::HashMap<String, String>>>,
     on_profile_updated: Rc<dyn Fn()>,
     on_devices_refreshed: Option<Rc<dyn Fn()>>,
     external_refresh_slot: Option<Rc<RefCell<Option<Rc<dyn Fn()>>>>>,
@@ -157,11 +158,15 @@ pub fn create_settings_window(
     let settings_device_key = Rc::new(RefCell::new(initial_dev.as_ref().map(|d| d.stable_key())));
 
     // 2. Custom Device Name Entry (Matching Mockup)
-    let initial_name = initial_dev.as_ref().map(|d| d.name.as_str()).unwrap_or("Stream Deck");
+    let initial_name = initial_dev
+        .as_ref()
+        .map(|d| d.name.as_str())
+        .unwrap_or("No Device Connected");
     let name_row = EntryRow::builder()
         .title("Device Name")
         .text(initial_name)
         .show_apply_button(true)
+        .sensitive(initial_dev.is_some())
         .build();
     hardware_group.add(&name_row);
 
@@ -171,7 +176,7 @@ pub fn create_settings_window(
     name_row.connect_apply(move |row| {
         let new_name = row.text().trim().to_string();
         if let Some(ref skey) = *dev_key_name.borrow() {
-            let mut s = WindowState::load();
+            let mut s = WindowState::load_cached();
             s.set_name_for(skey, &new_name);
             s.save();
 
@@ -184,35 +189,10 @@ pub fn create_settings_window(
     // 3. Brightness Adjustment Slider (persisted per device in WindowState::device_brightness)
     let initial_bright = initial_dev
         .as_ref()
-        .map(|d| WindowState::load().brightness_for(&d.stable_key()) as f64)
+        .map(|d| WindowState::load_cached().brightness_for(&d.stable_key()) as f64)
         .unwrap_or(80.0);
     let brightness_adj = Adjustment::new(initial_bright, 0.0, 100.0, 5.0, 10.0, 0.0);
     let syncing_bright = Rc::new(std::cell::Cell::new(false));
-
-    // Handle device dropdown changes in Settings:
-    // Only updates settings_device_path/key for brightness & name adjustment.
-    // DOES NOT touch the main application GUI device or canvas.
-    let act_path_for_dev = settings_device_path.clone();
-    let act_key_for_dev = settings_device_key.clone();
-    let conn_devs_for_dd = connected_devices.clone();
-    let name_row_clone = name_row.clone();
-    let bright_adj_dd = brightness_adj.clone();
-    let sync_bright_dd = syncing_bright.clone();
-
-    dev_dropdown.connect_selected_notify(move |dd| {
-        let new_idx = dd.selected() as usize;
-        let devs = conn_devs_for_dd.borrow();
-        if let Some(dev) = devs.get(new_idx) {
-            *act_path_for_dev.borrow_mut() = Some(dev.dev_path.clone());
-            let skey = dev.stable_key();
-            *act_key_for_dev.borrow_mut() = Some(skey.clone());
-            name_row_clone.set_text(&dev.name);
-            let saved_b = WindowState::load().brightness_for(&skey) as f64;
-            sync_bright_dd.set(true);
-            bright_adj_dd.set_value(saved_b);
-            sync_bright_dd.set(false);
-        }
-    });
 
     let brightness_row = ActionRow::builder()
         .title("Brightness")
@@ -232,12 +212,53 @@ pub fn create_settings_window(
         .adjustment(&brightness_adj)
         .hexpand(true)
         .draw_value(false)
+        .sensitive(initial_dev.is_some())
         .build();
     scale.set_size_request(220, -1);
 
     let icon_bright = Image::from_icon_name("display-brightness-high-symbolic");
     icon_bright.set_pixel_size(18);
     icon_bright.add_css_class("dim-label");
+
+    // Shared helper to sync Settings-local device fields for a given dropdown index.
+    // DOES NOT touch the main application GUI device or canvas.
+    let sync_selected_device_fields: Rc<dyn Fn(usize)> = {
+        let act_path_for_dev = settings_device_path.clone();
+        let act_key_for_dev = settings_device_key.clone();
+        let conn_devs_for_dd = connected_devices.clone();
+        let name_row_clone = name_row.clone();
+        let scale_clone = scale.clone();
+        let bright_adj_dd = brightness_adj.clone();
+        let sync_bright_dd = syncing_bright.clone();
+        Rc::new(move |new_idx: usize| {
+            let devs = conn_devs_for_dd.borrow();
+            if let Some(dev) = devs.get(new_idx) {
+                *act_path_for_dev.borrow_mut() = Some(dev.dev_path.clone());
+                let skey = dev.stable_key();
+                *act_key_for_dev.borrow_mut() = Some(skey.clone());
+                name_row_clone.set_sensitive(true);
+                name_row_clone.set_text(&dev.name);
+                scale_clone.set_sensitive(true);
+                let saved_b = WindowState::load_cached().brightness_for(&skey) as f64;
+                sync_bright_dd.set(true);
+                bright_adj_dd.set_value(saved_b);
+                sync_bright_dd.set(false);
+            } else {
+                *act_path_for_dev.borrow_mut() = None;
+                *act_key_for_dev.borrow_mut() = None;
+                name_row_clone.set_sensitive(false);
+                name_row_clone.set_text("No Device Connected");
+                scale_clone.set_sensitive(false);
+            }
+        })
+    };
+
+    {
+        let sync_fields = sync_selected_device_fields.clone();
+        dev_dropdown.connect_selected_notify(move |dd| {
+            sync_fields(dd.selected() as usize);
+        });
+    }
 
     let hw_bright = hardware_manager.clone();
     let dev_bright = settings_device_path.clone();
@@ -252,9 +273,10 @@ pub fn create_settings_window(
             let _ = hw_bright.borrow().set_brightness(path, val);
         }
         if let Some(ref skey) = *dev_key_bright.borrow() {
-            let mut st = WindowState::load();
-            st.set_brightness_for(skey, val);
-            st.save();
+            let skey_owned = skey.clone();
+            WindowState::mutate_debounced(move |st| {
+                st.set_brightness_for(&skey_owned, val);
+            });
         }
     });
 
@@ -263,16 +285,6 @@ pub fn create_settings_window(
     bright_box.append(&icon_bright);
     brightness_row.add_suffix(&bright_box);
     hardware_group.add(&brightness_row);
-
-    // 4. Sleep Timeout Dropdown
-    let sleep_row = ActionRow::builder()
-        .title("Sleep Timeout")
-        .subtitle("Turn off screen when system is idle")
-        .build();
-    let sleep_dropdown = gtk::DropDown::from_strings(&["Never", "5 Minutes", "15 Minutes", "30 Minutes"]);
-    sleep_dropdown.set_valign(gtk::Align::Center);
-    sleep_row.add_suffix(&sleep_dropdown);
-    hardware_group.add(&sleep_row);
 
     decks_page.add(&hardware_group);
 
@@ -315,10 +327,14 @@ pub fn create_settings_window(
         .width_chars(20)
         .build();
 
+    let manual_spinner = gtk::Spinner::new();
+    manual_spinner.set_visible(false);
+
     let add_button = Button::with_label("Connect");
     add_button.add_css_class("flat");
 
     manual_box.append(&manual_entry);
+    manual_box.append(&manual_spinner);
     manual_box.append(&add_button);
     manual_row.add_suffix(&manual_box);
     network_group.add(&manual_row);
@@ -337,20 +353,25 @@ pub fn create_settings_window(
         let conn_devs = connected_devices.clone();
         let dev_dd = dev_dropdown.clone();
         let sel_key = settings_device_key.clone();
+        let sync_fields = sync_selected_device_fields.clone();
         Rc::new(move || {
             let devs = conn_devs.borrow();
             let prev_key = sel_key.borrow().clone();
             let labels = build_device_display_labels(&devs);
-            let str_refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
-            let str_list = gtk::StringList::new(&str_refs);
-            dev_dd.set_model(Some(&str_list));
             let next_idx = prev_key
                 .as_deref()
                 .and_then(|pk| devs.iter().position(|d| d.stable_key() == pk))
                 .unwrap_or(0);
+            drop(devs);
+
+            let str_refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+            let str_list = gtk::StringList::new(&str_refs);
+            dev_dd.set_model(Some(&str_list));
             if next_idx < labels.len() {
                 dev_dd.set_selected(next_idx as u32);
             }
+            // Always refresh path/key/name/brightness even if selected index stayed 0
+            sync_fields(next_idx);
         })
     };
 
@@ -372,7 +393,7 @@ pub fn create_settings_window(
                 list_box.remove(&child);
             }
 
-            let st = WindowState::load();
+            let st = WindowState::load_cached();
             let paired_endpoints: Vec<String> = st
                 .paired_network_decks
                 .iter()
@@ -456,7 +477,7 @@ pub fn create_settings_window(
                 let sync_dd_rem = sync_dd.clone();
                 let sc_rem = self_cell.clone();
                 remove_btn.connect_clicked(move |_| {
-                    let mut s = WindowState::load();
+                    let mut s = WindowState::load_cached();
                     s.paired_network_decks
                         .retain(|x| normalize_endpoint(x).as_deref() != Some(ep_rem.as_str()));
                     s.save();
@@ -508,7 +529,7 @@ pub fn create_settings_window(
                 let n_pair = notice_ref.clone();
                 pair_btn.connect_clicked(move |_| {
                     *n_pair.borrow_mut() = None;
-                    let mut s = WindowState::load();
+                    let mut s = WindowState::load_cached();
                     if !s
                         .paired_network_decks
                         .iter()
@@ -613,7 +634,7 @@ pub fn create_settings_window(
                 btn_done.set_sensitive(true);
 
                 // If any paired docks exist, refresh hardware state so offline/online changes sync
-                if !WindowState::load().paired_network_decks.is_empty() {
+                if !WindowState::load_cached().paired_network_decks.is_empty() {
                     if let Some(ref cb) = cb_done {
                         cb();
                     }
@@ -630,15 +651,28 @@ pub fn create_settings_window(
     // Hook up manual Add / Connect button (probes endpoint first — never pairs dead IPs blindly)
     let man_entry_clone = manual_entry.clone();
     let add_btn_clone = add_button.clone();
-    let spin_man = scan_spinner.clone();
+    let spin_man = manual_spinner.clone();
     let cb_man = on_devices_refreshed.clone();
     let sync_dd_man = sync_settings_device_dropdown.clone();
     let disc_man = discovered_docks.clone();
     let notice_man = status_notice.clone();
     let ref_list_man = refresh_net_list.clone();
 
+    {
+        let btn_enter = add_button.clone();
+        manual_entry.connect_activate(move |_| {
+            if btn_enter.is_sensitive() {
+                btn_enter.emit_clicked();
+            }
+        });
+    }
+
     add_button.connect_clicked(move |_| {
         let Some(target_ep) = normalize_endpoint(&man_entry_clone.text()) else {
+            *notice_man.borrow_mut() = Some(
+                "Enter a valid host or IP address (e.g., 192.168.1.50 or 192.168.1.50:5343).".into(),
+            );
+            ref_list_man();
             return;
         };
 
@@ -676,7 +710,7 @@ pub fn create_settings_window(
                     list.retain(|d| d.endpoint != dock.endpoint);
                     list.push(dock.clone());
                 }
-                let mut s = WindowState::load();
+                let mut s = WindowState::load_cached();
                 if !s
                     .paired_network_decks
                     .iter()
@@ -769,6 +803,8 @@ pub fn create_settings_window(
         let list_box_ref = profiles_list_box.clone();
         let profs_ref = profiles.clone();
         let act_id_ref = active_profile_id.clone();
+        let act_by_dev_ref = active_by_device.clone();
+        let conn_devs_prof = connected_devices.clone();
         let sel_dev_ref = selected_device_kind.clone();
         let on_update_cb = on_profile_updated.clone();
         let self_cell = render_profiles_cell.clone();
@@ -781,7 +817,6 @@ pub fn create_settings_window(
 
             let cur_dev = *sel_dev_ref.borrow();
             let profs = profs_ref.borrow();
-            let act_id = act_id_ref.borrow().clone();
 
             let matching_indices: Vec<usize> = profs
                 .iter()
@@ -791,6 +826,24 @@ pub fn create_settings_window(
                 .collect();
 
             let matching_count = matching_indices.len();
+
+            // Resolve the true active profile ID for `cur_dev` without conflating secondary devices
+            // with the main window's active device.
+            let act_id = if cur_dev == main_window_dev_kind {
+                act_id_ref.borrow().clone()
+            } else {
+                let devs = conn_devs_prof.borrow();
+                let act_map = act_by_dev_ref.borrow();
+                let mapped = devs
+                    .iter()
+                    .find(|d| d.kind == cur_dev)
+                    .and_then(|d| act_map.get(&d.stable_key()).cloned())
+                    .or_else(|| act_map.get(&format!("{cur_dev:?}")).cloned());
+                mapped
+                    .filter(|mid| matching_indices.iter().any(|&i| profs[i].id == *mid))
+                    .or_else(|| matching_indices.first().map(|&i| profs[i].id.clone()))
+                    .unwrap_or_default()
+            };
 
             for &idx in &matching_indices {
                 let p = &profs[idx];
@@ -833,6 +886,7 @@ pub fn create_settings_window(
                 rename_btn.set_popover(Some(&popover));
 
                 let profs_rename = profs_ref.clone();
+                let act_by_dev_rename = act_by_dev_ref.clone();
                 let p_id_rename = p_id.clone();
                 let on_update_rename = on_update_cb.clone();
                 let self_cell_rename = self_cell.clone();
@@ -846,8 +900,13 @@ pub fn create_settings_window(
                         if let Some(target) = pr.iter_mut().find(|p| p.id == p_id_rename) {
                             target.name = new_text.trim().to_string();
                         }
-                        drop(pr);
-                        on_update_rename();
+                        if cur_dev == main_window_dev_kind {
+                            drop(pr);
+                            on_update_rename();
+                        } else {
+                            ProfileStore::save_profiles_async(&pr, &act_by_dev_rename.borrow());
+                            drop(pr);
+                        }
                         pop_save.popdown();
                         if let Some(ref r) = *self_cell_rename.borrow() {
                             r();
@@ -877,19 +936,37 @@ pub fn create_settings_window(
                     let profs_del = profs_ref.clone();
                     let p_id_del = p_id.clone();
                     let act_id_del = act_id_ref.clone();
+                    let act_by_dev_del = act_by_dev_ref.clone();
                     let on_update_del = on_update_cb.clone();
                     let self_cell_del = self_cell.clone();
 
                     del_btn.connect_clicked(move |_| {
                         let mut pr = profs_del.borrow_mut();
                         pr.retain(|p| p.id != p_id_del);
-                        if *act_id_del.borrow() == p_id_del {
-                            if let Some(next_p) = pr.iter().find(|p| p.device_kind == cur_dev) {
-                                *act_id_del.borrow_mut() = next_p.id.clone();
+                        let fallback_id = pr
+                            .iter()
+                            .find(|p| p.device_kind == cur_dev)
+                            .map(|p| p.id.clone());
+                        if cur_dev == main_window_dev_kind {
+                            if *act_id_del.borrow() == p_id_del {
+                                if let Some(ref next_id) = fallback_id {
+                                    *act_id_del.borrow_mut() = next_id.clone();
+                                }
                             }
+                            drop(pr);
+                            on_update_del();
+                        } else {
+                            if let Some(ref next_id) = fallback_id {
+                                let mut map = act_by_dev_del.borrow_mut();
+                                for v in map.values_mut() {
+                                    if *v == p_id_del {
+                                        *v = next_id.clone();
+                                    }
+                                }
+                            }
+                            ProfileStore::save_profiles_async(&pr, &act_by_dev_del.borrow());
+                            drop(pr);
                         }
-                        drop(pr);
-                        on_update_del();
                         if let Some(ref r) = *self_cell_del.borrow() {
                             r();
                         }
@@ -900,15 +977,30 @@ pub fn create_settings_window(
                 row.add_suffix(&row_action_box);
 
                 // Clicking the row activates it without switching the main application window device
+                let profs_click = profs_ref.clone();
                 let act_id_click = act_id_ref.clone();
+                let act_by_dev_click = act_by_dev_ref.clone();
+                let devs_click = conn_devs_prof.clone();
                 let p_id_click = p_id.clone();
                 let on_update_click = on_update_cb.clone();
                 let self_cell_click = self_cell.clone();
 
                 row.connect_activated(move |_| {
-                    *act_id_click.borrow_mut() = p_id_click.clone();
                     if cur_dev == main_window_dev_kind {
+                        *act_id_click.borrow_mut() = p_id_click.clone();
                         on_update_click();
+                    } else {
+                        let mut map = act_by_dev_click.borrow_mut();
+                        let devs = devs_click.borrow();
+                        let mut updated_any = false;
+                        for d in devs.iter().filter(|d| d.kind == cur_dev) {
+                            map.insert(d.stable_key(), p_id_click.clone());
+                            updated_any = true;
+                        }
+                        if !updated_any {
+                            map.insert(format!("{cur_dev:?}"), p_id_click.clone());
+                        }
+                        ProfileStore::save_profiles_async(&profs_click.borrow(), &map);
                     }
                     if let Some(ref r) = *self_cell_click.borrow() {
                         r();
@@ -933,6 +1025,8 @@ pub fn create_settings_window(
 
             let profs_add = profs_ref.clone();
             let act_id_add = act_id_ref.clone();
+            let act_by_dev_add = act_by_dev_ref.clone();
+            let devs_add = conn_devs_prof.clone();
             let on_update_add = on_update_cb.clone();
             let self_cell_add = self_cell.clone();
 
@@ -940,11 +1034,25 @@ pub fn create_settings_window(
                 let mut pr = profs_add.borrow_mut();
                 let count = pr.iter().filter(|p| p.device_kind == cur_dev).count();
                 let new_profile = Profile::new_for_device(format!("Profile {}", count + 1), cur_dev);
-                *act_id_add.borrow_mut() = new_profile.id.clone();
+                let new_id = new_profile.id.clone();
                 pr.push(new_profile);
-                drop(pr);
                 if cur_dev == main_window_dev_kind {
+                    *act_id_add.borrow_mut() = new_id;
+                    drop(pr);
                     on_update_add();
+                } else {
+                    let mut map = act_by_dev_add.borrow_mut();
+                    let devs = devs_add.borrow();
+                    let mut updated_any = false;
+                    for d in devs.iter().filter(|d| d.kind == cur_dev) {
+                        map.insert(d.stable_key(), new_id.clone());
+                        updated_any = true;
+                    }
+                    if !updated_any {
+                        map.insert(format!("{cur_dev:?}"), new_id);
+                    }
+                    ProfileStore::save_profiles_async(&pr, &map);
+                    drop(pr);
                 }
                 if let Some(ref r) = *self_cell_add.borrow() {
                     r();
@@ -990,7 +1098,7 @@ pub fn create_settings_window(
         "Midnight Dark",
         "Follow System",
     ]);
-    let initial_theme_idx = match WindowState::load().app_theme {
+    let initial_theme_idx = match WindowState::load_cached().app_theme {
         AppTheme::MidnightDark => 0,
         AppTheme::System => 1,
     };
@@ -1005,7 +1113,7 @@ pub fn create_settings_window(
             1 => AppTheme::System,
             _ => AppTheme::MidnightDark,
         };
-        let mut st = WindowState::load();
+        let mut st = WindowState::load_cached();
         st.app_theme = theme;
         st.save();
         crate::ui::theme::apply_theme(theme);
@@ -1023,11 +1131,32 @@ pub fn create_settings_window(
         .subtitle("Launch Ballista background service automatically as soon as your desktop session starts")
         .active(autostart::is_autostart_enabled())
         .build();
-    autostart_row.connect_active_notify(|sw| {
-        if let Err(e) = autostart::set_autostart_enabled(sw.is_active()) {
-            tracing::warn!("Failed to update autostart setting: {e}");
-        }
-    });
+    let reverting_autostart = Rc::new(Cell::new(false));
+    {
+        let rev_flag = reverting_autostart.clone();
+        autostart_row.connect_active_notify(move |sw| {
+            if rev_flag.get() {
+                return;
+            }
+            let desired = sw.is_active();
+            sw.set_sensitive(false);
+            let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
+            std::thread::spawn(move || {
+                let _ = tx.send_blocking(autostart::set_autostart_enabled(desired));
+            });
+            let sw_done = sw.clone();
+            let rev_done = rev_flag.clone();
+            glib::spawn_future_local(async move {
+                if let Ok(Err(e)) = rx.recv().await {
+                    tracing::warn!("Failed to update autostart setting: {e}");
+                    rev_done.set(true);
+                    sw_done.set_active(!desired);
+                    rev_done.set(false);
+                }
+                sw_done.set_sensitive(true);
+            });
+        });
+    }
     system_group.add(&autostart_row);
 
     let close_options = gtk::StringList::new(&[
@@ -1035,7 +1164,7 @@ pub fn create_settings_window(
         "Keep Running in Tray",
         "Quit Ballista",
     ]);
-    let initial_close_idx = match WindowState::load().close_behavior {
+    let initial_close_idx = match WindowState::load_cached().close_behavior {
         CloseBehavior::Ask => 0,
         CloseBehavior::MinimizeToTray => 1,
         CloseBehavior::Quit => 2,
@@ -1052,7 +1181,7 @@ pub fn create_settings_window(
             2 => CloseBehavior::Quit,
             _ => CloseBehavior::Ask,
         };
-        let mut st = WindowState::load();
+        let mut st = WindowState::load_cached();
         st.close_behavior = behavior;
         st.save();
     });
@@ -1061,10 +1190,10 @@ pub fn create_settings_window(
     let autoupdate_row = SwitchRow::builder()
         .title("Automatic update check")
         .subtitle("Check for new Ballista versions on startup and show a popup when an update is available")
-        .active(WindowState::load().auto_update_check)
+        .active(WindowState::load_cached().auto_update_check)
         .build();
     autoupdate_row.connect_active_notify(|sw| {
-        let mut st = WindowState::load();
+        let mut st = WindowState::load_cached();
         st.auto_update_check = sw.is_active();
         st.save();
     });
@@ -1086,10 +1215,15 @@ pub fn create_settings_window(
     let open_folder_btn = Button::with_label("Open Folder");
     open_folder_btn.set_valign(gtk::Align::Center);
     open_folder_btn.add_css_class("flat");
-    open_folder_btn.connect_clicked(|_| {
-        let path = shellexpand_plugins_dir();
-        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
-    });
+    {
+        let win_open = window.clone();
+        open_folder_btn.connect_clicked(move |_| {
+            let path = shellexpand_plugins_dir();
+            let _ = std::fs::create_dir_all(&path);
+            gtk::FileLauncher::new(Some(&gio::File::for_path(&path)))
+                .launch(Some(&win_open), gio::Cancellable::NONE, |_| {});
+        });
+    }
     path_row.add_suffix(&open_folder_btn);
     storage_group.add(&path_row);
 
@@ -1110,10 +1244,14 @@ pub fn create_settings_window(
     open_logs_btn.set_valign(gtk::Align::Center);
     open_logs_btn.add_css_class("flat");
     open_logs_btn.set_tooltip_text(Some("Open Ballista logs directory in your file manager"));
-    open_logs_btn.connect_clicked(|_| {
-        let path = crate::core::logging::ensure_logs_dir();
-        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
-    });
+    {
+        let win_logs = window.clone();
+        open_logs_btn.connect_clicked(move |_| {
+            let path = crate::core::logging::ensure_logs_dir();
+            gtk::FileLauncher::new(Some(&gio::File::for_path(&path)))
+                .launch(Some(&win_logs), gio::Cancellable::NONE, |_| {});
+        });
+    }
     logs_row.add_suffix(&open_logs_btn);
     logs_group.add(&logs_row);
 

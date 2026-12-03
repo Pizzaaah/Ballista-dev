@@ -185,6 +185,35 @@ impl MultiActionStep {
         base_slot.starts_with("ma_")
     }
 
+    /// Parses a virtual Multi-Action bridge base slot (`"ma_{parent_slot}_{step_id}"`,
+    /// e.g. `"ma_key_3_s193a_1"`) back into `(parent_slot, step_id)`.
+    pub fn parse_virtual_multi_slot(base_slot: &str) -> Option<(&str, &str)> {
+        let rest = base_slot.strip_prefix("ma_")?;
+        if let Some(after_key) = rest.strip_prefix("key_") {
+            let sep = after_key.find('_')?;
+            let parent_end = 4 + sep;
+            let parent = &rest[..parent_end];
+            let step_id = &rest[parent_end + 1..];
+            if !step_id.is_empty() {
+                return Some((parent, step_id));
+            }
+        } else if let Some(after_dial) = rest.strip_prefix("dial_") {
+            let sep = after_dial.find('_')?;
+            let parent_end = 5 + sep;
+            let parent = &rest[..parent_end];
+            let step_id = &rest[parent_end + 1..];
+            if !step_id.is_empty() {
+                return Some((parent, step_id));
+            }
+        } else if let Some(step_id) = rest.strip_prefix("touchscreen_") {
+            if !step_id.is_empty() {
+                return Some(("touchscreen", step_id));
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
     pub fn summary(&self) -> String {
         match self {
             Self::Delay { ms } => format!("Delay {} ms", ms),
@@ -237,6 +266,7 @@ pub struct DeckDeviceInfo {
     pub device_key: String,
     pub display_name: String,
     pub page_names: Vec<String>,
+    pub has_touchscreen: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -265,6 +295,11 @@ pub enum HostCommand {
     EnterFolder {
         folder_id: String,
         folder_name: String,
+        slide_to_exit: bool,
+    },
+    SetFolderSwipeExit {
+        folder_id: String,
+        enabled: bool,
     },
     ExitFolder,
     SwitchPage {

@@ -65,6 +65,7 @@ struct GpuMonitorState {
     merged_samples: Vec<GpuSample>,
     probe_done: bool,
     last_requested: Option<Instant>,
+    last_sysfs_sample: Option<Instant>,
 }
 
 struct GpuMonitor {
@@ -93,6 +94,7 @@ impl GpuMonitor {
                         merged_samples: initial_samples,
                         probe_done: false,
                         last_requested: None,
+                        last_sysfs_sample: Some(Instant::now()),
                     }),
                     cv: Condvar::new(),
                 });
@@ -205,9 +207,12 @@ impl GpuMonitor {
         self.state.lock().unwrap().merged_samples.clone()
     }
 
-    /// Instant non-blocking GPU sample lookup. Refreshes ultra-fast kernel `sysfs` cards directly
-    /// (<0.05ms) and wakes the lazy background thread if a CLI backend (`nvidia-smi` / `nvtop` /
-    /// `amdgpu_top`) is active.
+    fn gpu_count(&self) -> usize {
+        self.state.lock().unwrap().merged_samples.len()
+    }
+
+    /// Instant non-blocking GPU sample lookup. Coalesces kernel `sysfs` reads across multiple GPU
+    /// tiles via a 380ms TTL and wakes the lazy background thread for CLI backends (`nvidia-smi` etc.).
     fn sample_for(&self, preferred_id: &str) -> Option<GpuSample> {
         let mut st = self.state.lock().unwrap();
         let was_idle = st
@@ -220,7 +225,14 @@ impl GpuMonitor {
         }
 
         if !st.sysfs_cards.is_empty() {
-            rebuild_merged_samples(&mut st);
+            let stale = st
+                .last_sysfs_sample
+                .map(|t| t.elapsed() >= Duration::from_millis(380))
+                .unwrap_or(true);
+            if stale {
+                rebuild_merged_samples(&mut st);
+                st.last_sysfs_sample = Some(Instant::now());
+            }
         }
 
         if st.merged_samples.is_empty() {
@@ -362,9 +374,14 @@ impl SystemMetricsAction {
                     self.prev_cpu_total = total;
                     self.prev_cpu_idle = idle;
                 }
-                self.detail_label = read_cpu_temp_c()
-                    .map(|c| format!("{}°C", c.round() as i32))
-                    .unwrap_or_default();
+                // Secondary CPU temp readout is only rendered on Dial cards (skip on Keys)
+                if self.surface == SlotSurface::Dial {
+                    self.detail_label = read_cpu_temp_c()
+                        .map(|c| format!("{}°C", c.round() as i32))
+                        .unwrap_or_default();
+                } else {
+                    self.detail_label.clear();
+                }
             }
             1 => {
                 // RAM Usage from /proc/meminfo
@@ -819,22 +836,42 @@ impl BallistaAction for SystemMetricsAction {
 
     fn on_tick(&mut self, ctx: &mut ActionContext) {
         let mon = GpuMonitor::global();
-        let cur_gpu_count = mon.list_gpus().len();
+        let cur_gpu_count = mon.gpu_count();
+        let mut forced_dirty = false;
         if cur_gpu_count != self.last_gpu_count {
             self.last_gpu_count = cur_gpu_count;
             let resolved = self.resolve_effective_metric(self.configured_metric_idx);
             if resolved != self.metric_idx {
                 self.metric_idx = resolved;
                 self.history.clear();
+                forced_dirty = true;
             }
             ctx.push(HostCommand::RefreshConfigRows);
         } else if mon.is_probe_done() && is_gpu_metric(self.metric_idx) && !mon.has_gpu() {
             self.metric_idx = 0;
             self.history.clear();
+            forced_dirty = true;
             ctx.push(HostCommand::RefreshConfigRows);
         }
+
+        let prev_val = self.display_value.clone();
+        let prev_sub = self.sub_label.clone();
+        let prev_detail = self.detail_label.clone();
+        let prev_pct_q = self.current_pct.round() as i32;
+
         self.sample();
-        ctx.mark_dirty();
+
+        // Live Graph mode (style_idx == 1) scrolls history on every tick; Percentage & Radial Gauge
+        // modes skip redundant Cairo renders + USB writes when the visible readout hasn't changed.
+        let visual_changed = forced_dirty
+            || self.style_idx == 1
+            || self.display_value != prev_val
+            || self.sub_label != prev_sub
+            || self.detail_label != prev_detail
+            || (self.current_pct.round() as i32) != prev_pct_q;
+        if visual_changed {
+            ctx.mark_dirty();
+        }
     }
 
     fn config_rows(&self, ctx: &ConfigContext) -> Vec<BridgeConfigRow> {
@@ -1185,9 +1222,11 @@ fn read_proc_mem() -> Option<(f64, f64, f64)> {
     Some((used_gb, total_gb, pct))
 }
 
-fn read_cpu_temp_c() -> Option<f64> {
+static CPU_TEMP_SENSOR_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+fn discover_cpu_temp_sensor_path() -> Option<PathBuf> {
     if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
-        let mut fallback: Option<f64> = None;
+        let mut fallback: Option<PathBuf> = None;
         for entry in entries.flatten() {
             let dir = entry.path();
             let name = fs::read_to_string(dir.join("name"))
@@ -1203,12 +1242,12 @@ fn read_cpu_temp_c() -> Option<f64> {
                             name.as_str(),
                             "k10temp" | "coretemp" | "zenpower" | "cpu_thermal"
                         ) {
-                            return Some(c);
+                            return Some(temp_path);
                         }
                         if fallback.is_none()
                             && !matches!(name.as_str(), "amdgpu" | "nouveau" | "i915" | "xe")
                         {
-                            fallback = Some(c);
+                            fallback = Some(temp_path);
                         }
                     }
                 }
@@ -1218,15 +1257,27 @@ fn read_cpu_temp_c() -> Option<f64> {
             return fallback;
         }
     }
-    if let Ok(raw) = fs::read_to_string("/sys/class/thermal/thermal_zone0/temp") {
+    let tz = PathBuf::from("/sys/class/thermal/thermal_zone0/temp");
+    if let Ok(raw) = fs::read_to_string(&tz) {
         if let Ok(milli_c) = raw.trim().parse::<f64>() {
             let c = milli_c / 1000.0;
             if c > 5.0 && c < 130.0 {
-                return Some(c);
+                return Some(tz);
             }
         }
     }
     None
+}
+
+fn read_cpu_temp_c() -> Option<f64> {
+    let path = CPU_TEMP_SENSOR_PATH.get_or_init(discover_cpu_temp_sensor_path).as_ref()?;
+    let raw = fs::read_to_string(path).ok()?;
+    let c = raw.trim().parse::<f64>().ok()? / 1000.0;
+    if (5.0..130.0).contains(&c) {
+        Some(c)
+    } else {
+        None
+    }
 }
 
 fn read_disk_usage(path: &str) -> Option<(f64, f64, f64)> {
@@ -1363,6 +1414,7 @@ struct SysfsGpuCard {
     pci_slot: Option<String>,
     name: String,
     device_dir: PathBuf,
+    temp_path: Option<PathBuf>,
     is_discrete: bool,
 }
 
@@ -1385,6 +1437,9 @@ fn discover_sysfs_gpus() -> Vec<SysfsGpuCard> {
         }
     }
     card_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // Read pci.ids once for all cards (avoids reading ~1.5 MB once per DRM device)
+    let mut pci_ids_cache: Option<Option<String>> = None;
 
     for (card_name, dev_dir) in card_dirs {
         let has_busy = dev_dir.join("gpu_busy_percent").is_file();
@@ -1415,7 +1470,11 @@ fn discover_sysfs_gpus() -> Vec<SysfsGpuCard> {
 
         let name = product_name
             .or_else(|| {
+                let pci_text = pci_ids_cache
+                    .get_or_insert_with(load_pci_ids_text)
+                    .as_deref()?;
                 lookup_pci_gpu_name(
+                    pci_text,
                     vendor_hex.as_deref()?,
                     device_hex.as_deref()?,
                     sub_vendor_hex.as_deref(),
@@ -1432,11 +1491,14 @@ fn discover_sysfs_gpus() -> Vec<SysfsGpuCard> {
                 format!("{vendor_lbl} ({card_name})")
             });
 
+        let temp_path = discover_drm_hwmon_temp_path(&dev_dir);
+
         cards.push(SysfsGpuCard {
             id: format!("drm:{card_name}"),
             pci_slot,
             name,
             device_dir: dev_dir,
+            temp_path,
             is_discrete,
         });
     }
@@ -1468,7 +1530,11 @@ fn sample_sysfs_gpu(card: &SysfsGpuCard) -> GpuSample {
         _ => (None, None, None),
     };
 
-    let temp_c = read_drm_hwmon_temp_c(&card.device_dir);
+    let temp_c = card.temp_path.as_deref().and_then(|p| {
+        let raw = fs::read_to_string(p).ok()?;
+        let c = raw.trim().parse::<f64>().ok()? / 1000.0;
+        (5.0..135.0).contains(&c).then_some(c)
+    });
 
     GpuSample {
         id: card.id.clone(),
@@ -1483,10 +1549,10 @@ fn sample_sysfs_gpu(card: &SysfsGpuCard) -> GpuSample {
     }
 }
 
-fn read_drm_hwmon_temp_c(dev_dir: &Path) -> Option<f64> {
+fn discover_drm_hwmon_temp_path(dev_dir: &Path) -> Option<PathBuf> {
     let hwmon_root = dev_dir.join("hwmon");
     let entries = fs::read_dir(hwmon_root).ok()?;
-    let mut fallback: Option<f64> = None;
+    let mut fallback: Option<PathBuf> = None;
 
     for entry in entries.flatten() {
         let dir = entry.path();
@@ -1510,10 +1576,10 @@ fn read_drm_hwmon_temp_c(dev_dir: &Path) -> Option<f64> {
                 .trim()
                 .to_lowercase();
             if lbl == "edge" || lbl == "gpu" || lbl == "composite" {
-                return Some(c);
+                return Some(input_p);
             }
             if fallback.is_none() {
-                fallback = Some(c);
+                fallback = Some(input_p);
             }
         }
     }
@@ -1555,19 +1621,23 @@ fn normalize_pci_slot(raw: &str) -> String {
     }
 }
 
-/// Resolves a friendly GPU marketing name from system `pci.ids` once at startup (zero subprocesses).
-fn lookup_pci_gpu_name(
-    vendor: &str,
-    device: &str,
-    sub_vendor: Option<&str>,
-    sub_device: Option<&str>,
-) -> Option<String> {
+fn load_pci_ids_text() -> Option<String> {
     let paths = [
         "/usr/share/misc/pci.ids",
         "/usr/share/hwdata/pci.ids",
         "/usr/share/pci.ids",
     ];
-    let content = paths.iter().find_map(|p| fs::read_to_string(p).ok())?;
+    paths.iter().find_map(|p| fs::read_to_string(p).ok())
+}
+
+/// Resolves a friendly GPU marketing name from cached `pci.ids` text once at startup (zero subprocesses).
+fn lookup_pci_gpu_name(
+    content: &str,
+    vendor: &str,
+    device: &str,
+    sub_vendor: Option<&str>,
+    sub_device: Option<&str>,
+) -> Option<String> {
 
     let mut in_vendor = false;
     let mut in_device = false;

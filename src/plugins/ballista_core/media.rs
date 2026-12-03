@@ -11,7 +11,7 @@ use glib::VariantTy;
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const MEDIA_MODES: &[&str] = &[
@@ -89,13 +89,17 @@ impl MprisPlayerInfo {
 #[derive(Default)]
 struct MprisSnapshot {
     players: Vec<MprisPlayerInfo>,
-    art_cache: HashMap<String, Option<Arc<CachedArt>>>,
+    art_cache: HashMap<String, Arc<CachedArt>>,
+    art_failed_at: HashMap<String, Instant>,
     art_in_flight: HashMap<String, bool>,
+    last_requested: Option<Instant>,
 }
 
 /// Shared native Linux D-Bus MPRIS2 monitor (zero playerctl subprocesses, supports http/https/file art).
+/// Uses lazy Condvar idle gating so D-Bus polling pauses completely when zero Media tiles are active.
 pub struct MprisService {
     state: Arc<Mutex<MprisSnapshot>>,
+    cv: Arc<Condvar>,
 }
 
 static MPRIS_SINGLETON: OnceLock<Arc<MprisService>> = OnceLock::new();
@@ -105,24 +109,58 @@ impl MprisService {
         MPRIS_SINGLETON
             .get_or_init(|| {
                 let state = Arc::new(Mutex::new(MprisSnapshot::default()));
+                let cv = Arc::new(Condvar::new());
                 let svc = Arc::new(Self {
                     state: state.clone(),
+                    cv: cv.clone(),
                 });
                 let state_bg = state.clone();
+                let cv_bg = cv.clone();
                 std::thread::spawn(move || {
+                    let mut cached_bus: Option<gio::DBusConnection> = None;
                     loop {
-                        let players = poll_mpris_players();
+                        // Sleep cleanly until a Media action or inspector requests MPRIS state (6s active window)
+                        {
+                            let mut guard = state_bg.lock().unwrap();
+                            loop {
+                                let active = guard
+                                    .last_requested
+                                    .map(|t| t.elapsed() < Duration::from_secs(6))
+                                    .unwrap_or(false);
+                                if active {
+                                    break;
+                                }
+                                guard = cv_bg.wait(guard).unwrap();
+                            }
+                        }
+
+                        if cached_bus.as_ref().map(|c| c.is_closed()).unwrap_or(true) {
+                            cached_bus =
+                                gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok();
+                        }
+                        let players = cached_bus
+                            .as_ref()
+                            .map(poll_mpris_players)
+                            .unwrap_or_default();
+
                         let urls_to_fetch: Vec<String> = {
                             let mut guard = state_bg.lock().unwrap();
                             let mut fetch = Vec::new();
                             for p in &players {
-                                if !p.art_url.is_empty()
-                                    && !guard.art_cache.contains_key(&p.art_url)
-                                    && !guard.art_in_flight.contains_key(&p.art_url)
+                                if p.art_url.is_empty()
+                                    || guard.art_cache.contains_key(&p.art_url)
+                                    || guard.art_in_flight.contains_key(&p.art_url)
                                 {
-                                    guard.art_in_flight.insert(p.art_url.clone(), true);
-                                    fetch.push(p.art_url.clone());
+                                    continue;
                                 }
+                                // Allow retrying transient HTTP failures after a 30s cooldown
+                                if let Some(failed_at) = guard.art_failed_at.get(&p.art_url) {
+                                    if failed_at.elapsed() < Duration::from_secs(30) {
+                                        continue;
+                                    }
+                                }
+                                guard.art_in_flight.insert(p.art_url.clone(), true);
+                                fetch.push(p.art_url.clone());
                             }
                             guard.players = players;
                             fetch
@@ -134,10 +172,18 @@ impl MprisService {
                                 let decoded = fetch_and_decode_art(&url).map(Arc::new);
                                 let mut guard = st_art.lock().unwrap();
                                 guard.art_in_flight.remove(&url);
-                                if guard.art_cache.len() > 24 {
-                                    guard.art_cache.clear();
+                                if let Some(art) = decoded {
+                                    guard.art_failed_at.remove(&url);
+                                    if guard.art_cache.len() > 24 {
+                                        guard.art_cache.clear();
+                                    }
+                                    guard.art_cache.insert(url, art);
+                                } else {
+                                    if guard.art_failed_at.len() > 32 {
+                                        guard.art_failed_at.clear();
+                                    }
+                                    guard.art_failed_at.insert(url, Instant::now());
                                 }
-                                guard.art_cache.insert(url, decoded);
                             });
                         }
 
@@ -149,8 +195,20 @@ impl MprisService {
             .clone()
     }
 
+    fn touch_activity(&self, guard: &mut MprisSnapshot) {
+        let was_idle = guard
+            .last_requested
+            .map(|t| t.elapsed() >= Duration::from_secs(6))
+            .unwrap_or(true);
+        guard.last_requested = Some(Instant::now());
+        if was_idle {
+            self.cv.notify_one();
+        }
+    }
+
     pub fn list_identities(&self) -> Vec<String> {
-        let guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap();
+        self.touch_activity(&mut guard);
         let mut out = vec!["Auto (Active Player)".to_string()];
         for p in &guard.players {
             let label = if !p.identity.is_empty() {
@@ -171,7 +229,8 @@ impl MprisService {
         &self,
         preferred: &str,
     ) -> Option<(MprisPlayerInfo, Option<Arc<CachedArt>>)> {
-        let guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap();
+        self.touch_activity(&mut guard);
         if guard.players.is_empty() {
             return None;
         }
@@ -198,10 +257,7 @@ impl MprisService {
                 .cloned()
         }?;
 
-        let art = guard
-            .art_cache
-            .get(&chosen.art_url)
-            .and_then(|opt| opt.clone());
+        let art = guard.art_cache.get(&chosen.art_url).cloned();
         Some((chosen, art))
     }
 
@@ -275,7 +331,7 @@ pub struct MediaAction {
     last_track_skip: Option<Instant>,
     flash_control: FlashControl,
     flash_until: Option<Instant>,
-    marquee_start: Instant,
+    labels_cleared: bool,
 }
 
 impl MediaAction {
@@ -295,7 +351,7 @@ impl MediaAction {
             last_track_skip: None,
             flash_control: FlashControl::None,
             flash_until: None,
-            marquee_start: Instant::now(),
+            labels_cleared: false,
         }
     }
 
@@ -403,18 +459,13 @@ impl MediaAction {
             )
         };
 
-        let title_changed =
-            self.cached_player.as_ref().map(|p| &p.title) != p_opt.as_ref().map(|p| &p.title);
-        if title_changed {
-            self.marquee_start = Instant::now();
-        }
-
         self.cached_player = p_opt.clone();
         self.cached_art = art_opt;
 
         if sig != self.last_sig || flash_expired {
             self.last_sig = sig;
             if self.surface == SlotSurface::Key && self.mode_idx == 6 {
+                self.labels_cleared = false;
                 let title = p_opt
                     .as_ref()
                     .map(|p| p.title.clone())
@@ -436,8 +487,9 @@ impl MediaAction {
                     font_size: Some(11),
                     color: Some("#ffffff".to_string()),
                 });
-            } else {
-                // On Dial cards or non-TrackInfo keys, clear external label overlays so custom Cairo artwork stays clean
+            } else if !self.labels_cleared {
+                // On Dial cards or non-TrackInfo keys, clear external label overlays once so custom Cairo artwork stays clean
+                self.labels_cleared = true;
                 ctx.push(HostCommand::SetLabel {
                     position: LabelPos::Top,
                     text: String::new(),
@@ -1174,10 +1226,7 @@ fn variant_to_i64(v: &glib::Variant) -> Option<i64> {
         .or_else(|| v.get::<f64>().map(|x| x as i64))
 }
 
-fn poll_mpris_players() -> Vec<MprisPlayerInfo> {
-    let Ok(conn) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
-        return Vec::new();
-    };
+fn poll_mpris_players(conn: &gio::DBusConnection) -> Vec<MprisPlayerInfo> {
     let Ok(reply) = conn.call_sync(
         Some("org.freedesktop.DBus"),
         "/org/freedesktop/DBus",
@@ -1409,6 +1458,36 @@ fn set_mpris_volume(bus_name: &str, vol: f64) {
     }
 }
 
+fn prune_album_art_cache(dir: &std::path::Path, max_entries: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) == Some("img") {
+                let mtime = e
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                Some((mtime, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if files.len() <= max_entries {
+        return;
+    }
+    files.sort_by_key(|(mtime, _)| *mtime);
+    let to_delete = files.len().saturating_sub(max_entries);
+    for (_, path) in files.into_iter().take(to_delete) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Fetches album art from `file://`, `http://` (e.g. local Music Assistant), or `https://`
 /// and decodes it to a crisp 200x200 premultiplied BGRA32 buffer for direct Cairo painting.
 fn fetch_and_decode_art(url: &str) -> Option<CachedArt> {
@@ -1431,6 +1510,7 @@ fn fetch_and_decode_art(url: &str) -> Option<CachedArt> {
                 return None;
             }
             let _ = std::fs::write(&cache_file, &out.stdout);
+            prune_album_art_cache(&cache_dir, 96);
             out.stdout
         }
     } else if std::path::Path::new(url).exists() {

@@ -459,6 +459,11 @@ class ActionCore(_RPYC_BASE):
         if self.backend_process is not None and self.backend_process.poll() is None:
             try:
                 self.backend_process.terminate()
+                try:
+                    self.backend_process.wait(timeout=1.0)
+                except Exception:
+                    self.backend_process.kill()
+                    self.backend_process.wait(timeout=0.5)
             except Exception:
                 pass
         self.server = None

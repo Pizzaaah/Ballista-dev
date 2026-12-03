@@ -468,12 +468,8 @@ impl BallistaAction for ClockAction {
     }
 
     fn on_tick(&mut self, ctx: &mut ActionContext) {
-        let (_, min, sec, _, _, _, now) = self.current_tm();
-        let key_val = if self.show_seconds {
-            now
-        } else {
-            now / 60 + (min as i64) * 10000 + if sec == 0 { 1 } else { 0 }
-        };
+        let (_, _, _, _, _, _, now) = self.current_tm();
+        let key_val = if self.show_seconds { now } else { now / 60 };
         if key_val != self.last_rendered_sec {
             self.last_rendered_sec = key_val;
             ctx.mark_dirty();

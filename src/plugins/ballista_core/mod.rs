@@ -643,11 +643,13 @@ mod tests {
                 device_key: "DECK_PLUS".into(),
                 display_name: "Stream Deck +".into(),
                 page_names: vec!["Page 1".into(), "Page 2".into()],
+                has_touchscreen: true,
             },
             DeckDeviceInfo {
                 device_key: "DECK_XL".into(),
                 display_name: "Stream Deck XL".into(),
                 page_names: vec!["Page 1".into(), "Page 2".into(), "Page 3".into()],
+                has_touchscreen: false,
             },
         ];
         let profiles = vec!["Default".to_string()];
@@ -810,5 +812,27 @@ mod tests {
                 } if t == "Stream Deck +" && b == "Page 2"
             )));
         }
+    }
+
+    #[test]
+    fn virtual_multi_slot_roundtrip_parses_parent_slot_and_step_id() {
+        use crate::native_sdk::MultiActionStep;
+        let v_key = MultiActionStep::virtual_bridge_slot("DECK_A", "key_12", "s193a_42");
+        let base_key = v_key.split("::").nth(1).unwrap();
+        assert!(MultiActionStep::is_virtual_multi_slot(base_key));
+        assert_eq!(
+            MultiActionStep::parse_virtual_multi_slot(base_key),
+            Some(("key_12", "s193a_42"))
+        );
+
+        let v_dial = MultiActionStep::virtual_bridge_slot("DECK_A", "dial_3", "step_1");
+        let base_dial = v_dial.split("::").nth(1).unwrap();
+        assert_eq!(
+            MultiActionStep::parse_virtual_multi_slot(base_dial),
+            Some(("dial_3", "step_1"))
+        );
+
+        assert_eq!(MultiActionStep::parse_virtual_multi_slot("key_0"), None);
+        assert_eq!(MultiActionStep::parse_virtual_multi_slot("ma_key_0_"), None);
     }
 }

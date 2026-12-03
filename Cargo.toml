@@ -24,3 +24,8 @@ gdk-pixbuf = "0.22"
 cairo-rs = "0.22"
 pango = "0.22"
 pangocairo = "0.22"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

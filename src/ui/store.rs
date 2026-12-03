@@ -1,7 +1,6 @@
 #![allow(deprecated)]
 
 use crate::core::PluginManager;
-use crate::models::WindowState;
 use adw::prelude::*;
 use adw::{ActionRow, Carousel, CarouselIndicatorDots, Clamp, HeaderBar, ToolbarView, Window};
 use gtk::{
@@ -50,7 +49,6 @@ pub struct PluginInfo {
     pub actions: Vec<PluginActionPreview>,
     pub rating: Option<f64>,
     pub rating_count: u32,
-    pub local_path: Option<String>,
 }
 
 struct MarketplaceCatalog {
@@ -358,244 +356,274 @@ fn market_plugin_cache_dir(plugin_id: &str) -> PathBuf {
     dir
 }
 
-fn load_marketplace_catalog() -> MarketplaceCatalog {
+fn download_file_atomic(url: &str, dest: &Path, timeout_secs: u64) -> bool {
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dest.with_extension(format!("tmp.{}.{}", std::process::id(), nonce));
+    let ok = std::process::Command::new("curl")
+        .arg("-fsSL")
+        .arg("-m")
+        .arg(timeout_secs.max(1).to_string())
+        .arg("-o")
+        .arg(&tmp)
+        .arg(url)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok && std::fs::metadata(&tmp).map(|m| m.len() > 0).unwrap_or(false) {
+        if std::fs::rename(&tmp, dest).is_ok() {
+            return true;
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    false
+}
+
+fn parse_marketplace_catalog_json(
+    data: &str,
+    img_cache_dir: &Path,
+    download_missing_images: bool,
+) -> Option<MarketplaceCatalog> {
+    let val = serde_json::from_str::<serde_json::Value>(data).ok()?;
+    let arr = val.get("plugins").and_then(|v| v.as_array())?;
+    let spotlight_ids: Vec<String> = val
+        .get("spotlight")
+        .and_then(|v| v.as_array())
+        .map(|sarr| {
+            sarr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .filter(|s| !s.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut list = Vec::new();
+    for p in arr {
+        let id = p.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let author = p.get("author").and_then(|v| v.as_str()).unwrap_or("Unknown").to_string();
+        let license = p.get("license").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let version = p.get("version").and_then(|v| v.as_str()).unwrap_or("0.1.1").to_string();
+        let runtime = match p
+            .get("runtime")
+            .or_else(|| p.get("plugin_type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("streamcontroller")
+            .to_lowercase()
+            .as_str()
+        {
+            "ballista" | "native" => PluginRuntime::Ballista,
+            _ => PluginRuntime::StreamController,
+        };
+        let category = p.get("category").and_then(|v| v.as_str()).unwrap_or("Utility").to_string();
+        let description = p.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let short_description = p
+            .get("short_description")
+            .or_else(|| p.get("short-description"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                description
+                    .split('\n')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            });
+        let tags: Vec<String> = p
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let github_url = p
+            .get("github_url")
+            .or_else(|| p.get("repository_url"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string());
+        let download_url = p.get("download_url").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let screenshots: Vec<String> = p
+            .get("screenshots")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .filter(|s| !s.trim().is_empty())
+                    .take(6)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let surfaces: Vec<String> = p
+            .get("surfaces")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_lowercase()))
+                    .collect()
+            })
+            .unwrap_or_else(|| vec!["keys".to_string(), "dials".to_string()]);
+        let compatible_devices: Vec<String> = p
+            .get("compatible_devices")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let actions: Vec<PluginActionPreview> = p
+            .get("actions")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| {
+                        let a_name = a.get("name")?.as_str()?.to_string();
+                        let a_desc = a
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let a_surfs = a
+                            .get("surfaces")
+                            .and_then(|v| v.as_array())
+                            .map(|sa| {
+                                sa.iter()
+                                    .filter_map(|x| x.as_str().map(|s| s.to_lowercase()))
+                                    .collect()
+                            })
+                            .unwrap_or_else(|| vec!["keys".to_string()]);
+                        Some(PluginActionPreview {
+                            name: a_name,
+                            description: a_desc,
+                            surfaces: a_surfs,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let rating = p.get("rating").and_then(|v| v.as_f64());
+        let rating_count = p.get("rating_count").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+
+        let per_plugin_cache = market_plugin_cache_dir(&id);
+
+        // Cache and resolve thumbnail (prefer per-plugin dir, fall back to legacy flat cache)
+        let thumb_url = p.get("thumbnail").and_then(|v| v.as_str());
+        let thumbnail = if let Some(t_url) = thumb_url {
+            if t_url.starts_with("http") {
+                let thumb_file = per_plugin_cache.join("thumb.png");
+                let legacy_thumb = img_cache_dir.join(format!("{id}_thumb.png"));
+                if !thumb_file.exists() && legacy_thumb.exists() {
+                    let _ = std::fs::copy(&legacy_thumb, &thumb_file);
+                }
+                if download_missing_images && !thumb_file.exists() {
+                    let _ = download_file_atomic(t_url, &thumb_file, 5);
+                }
+                if thumb_file.exists() {
+                    Some(thumb_file.to_string_lossy().to_string())
+                } else {
+                    None
+                }
+            } else {
+                Some(t_url.to_string())
+            }
+        } else {
+            None
+        };
+
+        // Cache and resolve icon
+        let icon_url = p.get("icon").and_then(|v| v.as_str()).unwrap_or("system-run-symbolic");
+        let (icon, is_file_icon) = if icon_url.starts_with("http") {
+            let icon_file = per_plugin_cache.join("icon.png");
+            let legacy_icon = img_cache_dir.join(format!("{id}_icon.png"));
+            if !icon_file.exists() && legacy_icon.exists() {
+                let _ = std::fs::copy(&legacy_icon, &icon_file);
+            }
+            if download_missing_images && !icon_file.exists() {
+                let _ = download_file_atomic(icon_url, &icon_file, 5);
+            }
+            if icon_file.exists() {
+                (icon_file.to_string_lossy().to_string(), true)
+            } else {
+                ("system-run-symbolic".to_string(), false)
+            }
+        } else if icon_url.ends_with(".png") || icon_url.ends_with(".svg") {
+            (icon_url.to_string(), true)
+        } else {
+            (icon_url.to_string(), false)
+        };
+
+        let fallback_grad = match category.as_str() {
+            "Streaming" => "thumb-grad-streaming".to_string(),
+            "System" => "thumb-grad-system".to_string(),
+            "Audio" => "thumb-grad-audio".to_string(),
+            "Developer" => "thumb-grad-developer".to_string(),
+            "Productivity" => "thumb-grad-productivity".to_string(),
+            _ => "thumb-grad-utility".to_string(),
+        };
+
+        list.push(PluginInfo {
+            id,
+            name,
+            category,
+            author,
+            license,
+            version,
+            runtime,
+            icon,
+            thumbnail,
+            is_file_icon,
+            fallback_grad,
+            short_description,
+            description,
+            tags,
+            github_url,
+            download_url,
+            screenshots,
+            surfaces,
+            compatible_devices,
+            actions,
+            rating,
+            rating_count,
+        });
+    }
+    Some(MarketplaceCatalog {
+        plugins: list,
+        spotlight_ids,
+    })
+}
+
+/// Instant non-blocking catalog load from local cache (zero network I/O on GTK main thread).
+fn load_cached_marketplace_catalog() -> MarketplaceCatalog {
+    let cache_dir = glib::user_cache_dir().join("ballista");
+    let img_cache_dir = cache_dir.join("market_images");
+    if let Ok(data) = std::fs::read_to_string(market_catalog_cache_path()) {
+        if let Some(cat) = parse_marketplace_catalog_json(&data, &img_cache_dir, false) {
+            return cat;
+        }
+    }
+    bundled_fallback_catalog(&img_cache_dir)
+}
+
+/// Background worker catalog refresh: fetches latest catalog JSON and caches missing icons/thumbnails.
+fn fetch_fresh_marketplace_catalog() -> Option<MarketplaceCatalog> {
     let cache_dir = glib::user_cache_dir().join("ballista");
     let _ = std::fs::create_dir_all(&cache_dir);
     let img_cache_dir = cache_dir.join("market_images");
     let _ = std::fs::create_dir_all(&img_cache_dir);
+    let data = refresh_market_catalog_json(4)?;
+    parse_marketplace_catalog_json(&data, &img_cache_dir, true)
+}
 
-    // Fetch live catalog from Ballista-Market atomically with 3s timeout (preserves cache when offline)
-    if let Some(data) = refresh_market_catalog_json(3) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&data) {
-            if let Some(arr) = val.get("plugins").and_then(|v| v.as_array()) {
-                let spotlight_ids: Vec<String> = val
-                    .get("spotlight")
-                    .and_then(|v| v.as_array())
-                    .map(|sarr| {
-                        sarr.iter()
-                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                            .filter(|s| !s.trim().is_empty())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mut list = Vec::new();
-                for p in arr {
-                    let id = p.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let author = p.get("author").and_then(|v| v.as_str()).unwrap_or("Unknown").to_string();
-                    let license = p.get("license").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let version = p.get("version").and_then(|v| v.as_str()).unwrap_or("0.1.1").to_string();
-                    let runtime = match p
-                        .get("runtime")
-                        .or_else(|| p.get("plugin_type"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("streamcontroller")
-                        .to_lowercase()
-                        .as_str()
-                    {
-                        "ballista" | "native" => PluginRuntime::Ballista,
-                        _ => PluginRuntime::StreamController,
-                    };
-                    let category = p.get("category").and_then(|v| v.as_str()).unwrap_or("Utility").to_string();
-                    let description = p.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let short_description = p
-                        .get("short_description")
-                        .or_else(|| p.get("short-description"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| {
-                            description
-                                .split('\n')
-                                .next()
-                                .unwrap_or("")
-                                .trim()
-                                .to_string()
-                        });
-                    let tags: Vec<String> = p
-                        .get("tags")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let github_url = p
-                        .get("github_url")
-                        .or_else(|| p.get("repository_url"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|s| s.to_string());
-                    let download_url = p.get("download_url").and_then(|v| v.as_str()).map(|s| s.to_string());
-                    let screenshots: Vec<String> = p
-                        .get("screenshots")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                .filter(|s| !s.trim().is_empty())
-                                .take(6)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let surfaces: Vec<String> = p
-                        .get("surfaces")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(|s| s.to_lowercase()))
-                                .collect()
-                        })
-                        .unwrap_or_else(|| vec!["keys".to_string(), "dials".to_string()]);
-                    let compatible_devices: Vec<String> = p
-                        .get("compatible_devices")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let actions: Vec<PluginActionPreview> = p
-                        .get("actions")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|a| {
-                                    let a_name = a.get("name")?.as_str()?.to_string();
-                                    let a_desc = a
-                                        .get("description")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string();
-                                    let a_surfs = a
-                                        .get("surfaces")
-                                        .and_then(|v| v.as_array())
-                                        .map(|sa| {
-                                            sa.iter()
-                                                .filter_map(|x| x.as_str().map(|s| s.to_lowercase()))
-                                                .collect()
-                                        })
-                                        .unwrap_or_else(|| vec!["keys".to_string()]);
-                                    Some(PluginActionPreview {
-                                        name: a_name,
-                                        description: a_desc,
-                                        surfaces: a_surfs,
-                                    })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let rating = p.get("rating").and_then(|v| v.as_f64());
-                    let rating_count = p.get("rating_count").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                    let local_path: Option<String> = None;
-
-                    let per_plugin_cache = market_plugin_cache_dir(&id);
-
-                    // Cache and resolve thumbnail (prefer per-plugin dir, fall back to legacy flat cache)
-                    let thumb_url = p.get("thumbnail").and_then(|v| v.as_str());
-                    let thumbnail = if let Some(t_url) = thumb_url {
-                        if t_url.starts_with("http") {
-                            let thumb_file = per_plugin_cache.join("thumb.png");
-                            let legacy_thumb = img_cache_dir.join(format!("{id}_thumb.png"));
-                            if !thumb_file.exists() && legacy_thumb.exists() {
-                                let _ = std::fs::copy(&legacy_thumb, &thumb_file);
-                            }
-                            if !thumb_file.exists() {
-                                let _ = std::process::Command::new("curl")
-                                    .arg("-s")
-                                    .arg("-m")
-                                    .arg("5")
-                                    .arg("-o")
-                                    .arg(&thumb_file)
-                                    .arg(t_url)
-                                    .status();
-                            }
-                            if thumb_file.exists() {
-                                Some(thumb_file.to_string_lossy().to_string())
-                            } else {
-                                None
-                            }
-                        } else {
-                            Some(t_url.to_string())
-                        }
-                    } else {
-                        None
-                    };
-
-                    // Cache and resolve icon
-                    let icon_url = p.get("icon").and_then(|v| v.as_str()).unwrap_or("system-run-symbolic");
-                    let (icon, is_file_icon) = if icon_url.starts_with("http") {
-                        let icon_file = per_plugin_cache.join("icon.png");
-                        let legacy_icon = img_cache_dir.join(format!("{id}_icon.png"));
-                        if !icon_file.exists() && legacy_icon.exists() {
-                            let _ = std::fs::copy(&legacy_icon, &icon_file);
-                        }
-                        if !icon_file.exists() {
-                            let _ = std::process::Command::new("curl")
-                                .arg("-s")
-                                .arg("-m")
-                                .arg("5")
-                                .arg("-o")
-                                .arg(&icon_file)
-                                .arg(icon_url)
-                                .status();
-                        }
-                        if icon_file.exists() {
-                            (icon_file.to_string_lossy().to_string(), true)
-                        } else {
-                            ("system-run-symbolic".to_string(), false)
-                        }
-                    } else if icon_url.ends_with(".png") || icon_url.ends_with(".svg") {
-                        (icon_url.to_string(), true)
-                    } else {
-                        (icon_url.to_string(), false)
-                    };
-
-                    let fallback_grad = match category.as_str() {
-                        "Streaming" => "thumb-grad-streaming".to_string(),
-                        "System" => "thumb-grad-system".to_string(),
-                        "Audio" => "thumb-grad-audio".to_string(),
-                        "Developer" => "thumb-grad-developer".to_string(),
-                        "Productivity" => "thumb-grad-productivity".to_string(),
-                        _ => "thumb-grad-utility".to_string(),
-                    };
-
-                    list.push(PluginInfo {
-                        id,
-                        name,
-                        category,
-                        author,
-                        license,
-                        version,
-                        runtime,
-                        icon,
-                        thumbnail,
-                        is_file_icon,
-                        fallback_grad,
-                        short_description,
-                        description,
-                        tags,
-                        github_url,
-                        download_url,
-                        screenshots,
-                        surfaces,
-                        compatible_devices,
-                        actions,
-                        rating,
-                        rating_count,
-                        local_path,
-                    });
-                }
-                return MarketplaceCatalog {
-                    plugins: list,
-                    spotlight_ids,
-                };
-            }
-        }
-    }
-
+fn bundled_fallback_catalog(img_cache_dir: &Path) -> MarketplaceCatalog {
     // Bundled offline fallback (100% portable using XDG cache dirs and remote GitHub URLs)
     MarketplaceCatalog {
         plugins: vec![
@@ -629,7 +657,6 @@ fn load_marketplace_catalog() -> MarketplaceCatalog {
             }],
             rating: None,
             rating_count: 0,
-            local_path: None,
         },
         PluginInfo {
             id: "com_oparada_DiscordSC".into(),
@@ -662,7 +689,6 @@ fn load_marketplace_catalog() -> MarketplaceCatalog {
             ],
             rating: None,
             rating_count: 0,
-            local_path: None,
         },
         PluginInfo {
             id: "com_oparada_GoveeStreamController".into(),
@@ -695,7 +721,6 @@ fn load_marketplace_catalog() -> MarketplaceCatalog {
             ],
             rating: None,
             rating_count: 0,
-            local_path: None,
         },
         ],
         spotlight_ids: Vec::new(),
@@ -708,8 +733,6 @@ pub fn create_store_window(
     on_plugin_installed: Rc<dyn Fn()>,
     on_open_plugin_settings: Rc<dyn Fn(String, String)>,
 ) -> Window {
-    let _saved_state = WindowState::load();
-
     let window = Window::builder()
         .title("Plugin Store")
         .transient_for(parent)
@@ -722,17 +745,6 @@ pub fn create_store_window(
     window.set_size_request(940, 840);
     window.add_css_class("ballista-modal");
     window.add_css_class("ballista-midnight-window");
-
-    // Persist store window dimensions on close
-    window.connect_close_request(|win| {
-        let mut state = WindowState::load();
-        let w = win.width().max(760);
-        let h = win.height().max(560);
-        state.store_width = w;
-        state.store_height = h;
-        state.save();
-        glib::Propagation::Proceed
-    });
 
     let toolbar_view = ToolbarView::new();
 
@@ -841,10 +853,12 @@ pub fn create_store_window(
     spotlight_header.append(&next_btn);
     scroll_content.append(&spotlight_header);
 
-    // Live Marketplace Catalog queried directly from Ballista-Market
-    let marketplace_catalog = load_marketplace_catalog();
-    let plugins_catalog = marketplace_catalog.plugins;
-    let spotlight_ids = marketplace_catalog.spotlight_ids;
+    // Load cached/fallback catalog immediately (zero network blocking on open),
+    // then refresh live catalog + missing artwork asynchronously below.
+    let initial_catalog = load_cached_marketplace_catalog();
+    let plugins_catalog: Rc<RefCell<Vec<PluginInfo>>> = Rc::new(RefCell::new(initial_catalog.plugins));
+    let spotlight_ids: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(initial_catalog.spotlight_ids));
+    let current_category_name: Rc<RefCell<Option<&'static str>>> = Rc::new(RefCell::new(None));
 
     // =========================================================================
     // Page 2: Plugin Detail Subview (Two-Column Hero + 16:9 Gallery + Actions)
@@ -1176,8 +1190,9 @@ pub fn create_store_window(
     let cat_hdr = plugins_catalog.clone();
     let refresh_header_status = Rc::new(move || {
         let pm_b = pm_hdr.borrow();
+        let cat_b = cat_hdr.borrow();
         let mut has_update = false;
-        for c in &cat_hdr {
+        for c in cat_b.iter() {
             if let Some(inst) = pm_b.plugins.get(&c.id) {
                 if is_newer_version(&c.version, &inst.version) {
                     has_update = true;
@@ -1228,7 +1243,26 @@ pub fn create_store_window(
                 empty_lbl.set_xalign(0.5);
                 list_box_inner.append(&empty_lbl);
             } else {
-                for (p_id, p_obj) in pm.plugins.iter() {
+                let cat_b = catalog_copy.borrow();
+                let mut sorted_plugins: Vec<(&String, &crate::core::plugin_manager::DiscoveredPlugin)> =
+                    pm.plugins.iter().collect();
+                sorted_plugins.sort_by(|(id_a, a), (id_b, b)| {
+                    let upd_a = cat_b
+                        .iter()
+                        .find(|c| c.id == **id_a)
+                        .map(|c| is_newer_version(&c.version, &a.version))
+                        .unwrap_or(false);
+                    let upd_b = cat_b
+                        .iter()
+                        .find(|c| c.id == **id_b)
+                        .map(|c| is_newer_version(&c.version, &b.version))
+                        .unwrap_or(false);
+                    upd_b
+                        .cmp(&upd_a)
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                });
+
+                for (p_id, p_obj) in sorted_plugins {
                     let card = Box::new(Orientation::Vertical, 6);
                     card.add_css_class("card");
                     card.add_css_class("store-card");
@@ -1241,7 +1275,7 @@ pub fn create_store_window(
                         .build();
 
                     // Resolve best icon from catalog cache or plugin assets directory
-                    let cat_match = catalog_copy.iter().find(|c| c.id == *p_id);
+                    let cat_match = cat_b.iter().find(|c| c.id == *p_id);
                     let resolved_icon_file = cat_match
                         .filter(|c| c.is_file_icon && std::path::Path::new(&c.icon).exists())
                         .map(|c| std::path::PathBuf::from(&c.icon))
@@ -1333,17 +1367,25 @@ pub fn create_store_window(
                         }
                     }
 
-                    let settings_btn = Button::from_icon_name("preferences-system-symbolic");
-                    settings_btn.add_css_class("flat");
-                    settings_btn.set_tooltip_text(Some(&format!("{} Settings", p_obj.name)));
-                    settings_btn.set_valign(gtk::Align::Center);
-                    let pid_set = p_id.clone();
-                    let pname_set = p_obj.name.clone();
-                    let on_set_cb = on_settings_inner.clone();
-                    settings_btn.connect_clicked(move |_| {
-                        on_set_cb(pid_set.clone(), pname_set.clone());
-                    });
-                    btn_box.append(&settings_btn);
+                    let has_settings = pm
+                        .plugin_has_settings
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(p_id).copied())
+                        .unwrap_or(true);
+                    if has_settings {
+                        let settings_btn = Button::from_icon_name("preferences-system-symbolic");
+                        settings_btn.add_css_class("flat");
+                        settings_btn.set_tooltip_text(Some(&format!("{} Settings", p_obj.name)));
+                        settings_btn.set_valign(gtk::Align::Center);
+                        let pid_set = p_id.clone();
+                        let pname_set = p_obj.name.clone();
+                        let on_set_cb = on_settings_inner.clone();
+                        settings_btn.connect_clicked(move |_| {
+                            on_set_cb(pid_set.clone(), pname_set.clone());
+                        });
+                        btn_box.append(&settings_btn);
+                    }
 
                     let uninst_btn = Button::with_label("Uninstall");
                     uninst_btn.add_css_class("btn-uninstall");
@@ -2118,16 +2160,7 @@ pub fn create_store_window(
                             let dl_url = src.clone();
                             let dl_dest = cache_path.clone();
                             std::thread::spawn(move || {
-                                let ok = std::process::Command::new("curl")
-                                    .arg("-fsSL")
-                                    .arg("-m")
-                                    .arg("12")
-                                    .arg("-o")
-                                    .arg(&dl_dest)
-                                    .arg(&dl_url)
-                                    .status()
-                                    .map(|s| s.success())
-                                    .unwrap_or(false);
+                                let ok = download_file_atomic(&dl_url, &dl_dest, 12);
                                 let _ = tx.send_blocking(if ok && dl_dest.exists() {
                                     Some(dl_dest)
                                 } else {
@@ -2239,9 +2272,11 @@ pub fn create_store_window(
         let on_ref_hdr_cat = refresh_header_status.clone();
         let open_detail_cat = open_plugin_detail.clone();
         let last_page_cat = last_page.clone();
+        let cur_cat_name = current_category_name.clone();
 
         Rc::new(move |selected_category: &'static str| {
             *last_page_cat.borrow_mut() = "category";
+            *cur_cat_name.borrow_mut() = Some(selected_category);
             win_title_cat.set_title(Some(selected_category));
             page_title_cat.set_text(&format!("{} Plugins", selected_category));
             page_sub_cat.set_text(&format!("Browse and install extensions in the {} category", selected_category));
@@ -2252,7 +2287,8 @@ pub fn create_store_window(
             }
 
             // Filter plugins matching this category
-            let matching: Vec<&PluginInfo> = catalog_copy.iter()
+            let cat_b = catalog_copy.borrow();
+            let matching: Vec<&PluginInfo> = cat_b.iter()
                 .filter(|item| item.category.to_lowercase().contains(&selected_category.to_lowercase()))
                 .collect();
 
@@ -2285,26 +2321,38 @@ pub fn create_store_window(
     };
 
     // Connect Back Button
-    let stack_back = stack.clone();
-    let back_btn_clone = back_btn.clone();
-    let install_local_clone = install_local_btn.clone();
-    let window_title_back = window.clone();
-    let last_page_back = last_page.clone();
-    back_btn.connect_clicked(move |_| {
-        let cur = stack_back.visible_child_name();
-        let last = *last_page_back.borrow();
+    let navigate_back: Rc<dyn Fn()> = {
+        let stack_back = stack.clone();
+        let back_btn_clone = back_btn.clone();
+        let install_local_clone = install_local_btn.clone();
+        let window_title_back = window.clone();
+        let last_page_back = last_page.clone();
+        let cur_cat_back = current_category_name.clone();
+        Rc::new(move || {
+            let cur = stack_back.visible_child_name();
+            let last = *last_page_back.borrow();
 
-        if cur.as_deref() == Some("detail") && last == "category" {
-            stack_back.set_visible_child_name("category");
-            *last_page_back.borrow_mut() = "main";
-        } else {
-            stack_back.set_visible_child_name("main");
-            back_btn_clone.set_visible(false);
-            install_local_clone.set_visible(true);
-            window_title_back.set_title(Some("Plugin Store"));
-            *last_page_back.borrow_mut() = "main";
-        }
-    });
+            if cur.as_deref() == Some("detail") && last == "category" {
+                stack_back.set_visible_child_name("category");
+                if let Some(cat) = *cur_cat_back.borrow() {
+                    window_title_back.set_title(Some(cat));
+                }
+                *last_page_back.borrow_mut() = "main";
+            } else {
+                stack_back.set_visible_child_name("main");
+                back_btn_clone.set_visible(false);
+                install_local_clone.set_visible(true);
+                window_title_back.set_title(Some("Plugin Store"));
+                *last_page_back.borrow_mut() = "main";
+            }
+        })
+    };
+    {
+        let nav_b = navigate_back.clone();
+        back_btn.connect_clicked(move |_| {
+            nav_b();
+        });
+    }
 
     // Connect "My Plugins" button
     let stack_my_plugins = stack.clone();
@@ -2333,33 +2381,59 @@ pub fn create_store_window(
     carousel.set_hexpand(true);
     carousel.set_size_request(-1, 105);
 
-    let spotlight_plugins = resolve_spotlight_plugins(&plugins_catalog, &spotlight_ids);
-    let spotlight_slides = build_spotlight_slides(&spotlight_plugins);
-    for slide_items in spotlight_slides {
-        let slide_box = Box::new(Orientation::Horizontal, 12);
-        slide_box.set_hexpand(true);
-        slide_box.set_homogeneous(true);
-        slide_box.set_size_request(-1, 105);
-        let card_count = slide_items.len();
-        for item in slide_items {
-            let card = create_spotlight_card(item, open_plugin_detail.clone());
-            slide_box.append(&card);
-        }
-        // Keep 3 homogeneous columns when fewer than 3 total plugins exist
-        for _ in card_count..3 {
-            let spacer = Box::new(Orientation::Vertical, 0);
-            spacer.set_hexpand(true);
-            spacer.set_can_target(false);
-            slide_box.append(&spacer);
-        }
-        carousel.append(&slide_box);
-    }
-
     scroll_content.append(&carousel);
 
-    let has_multiple_slides = carousel.n_pages() > 1;
-    prev_btn.set_visible(has_multiple_slides);
-    next_btn.set_visible(has_multiple_slides);
+    let dots = CarouselIndicatorDots::new();
+    dots.set_carousel(Some(&carousel));
+    dots.set_halign(gtk::Align::Center);
+    dots.set_margin_top(4);
+    dots.set_margin_bottom(6);
+    scroll_content.append(&dots);
+
+    let rebuild_spotlight: Rc<dyn Fn()> = {
+        let car_r = carousel.clone();
+        let prev_r = prev_btn.clone();
+        let next_r = next_btn.clone();
+        let dots_r = dots.clone();
+        let cat_r = plugins_catalog.clone();
+        let spot_r = spotlight_ids.clone();
+        let open_det_r = open_plugin_detail.clone();
+        let search_r = search_entry.clone();
+        Rc::new(move || {
+            while car_r.n_pages() > 0 {
+                let page = car_r.nth_page(0);
+                car_r.remove(&page);
+            }
+            let cat_b = cat_r.borrow();
+            let spot_b = spot_r.borrow();
+            let spotlight_plugins = resolve_spotlight_plugins(&cat_b, &spot_b);
+            let spotlight_slides = build_spotlight_slides(&spotlight_plugins);
+            for slide_items in spotlight_slides {
+                let slide_box = Box::new(Orientation::Horizontal, 12);
+                slide_box.set_hexpand(true);
+                slide_box.set_homogeneous(true);
+                slide_box.set_size_request(-1, 105);
+                let card_count = slide_items.len();
+                for item in slide_items {
+                    let card = create_spotlight_card(item, open_det_r.clone());
+                    slide_box.append(&card);
+                }
+                for _ in card_count..3 {
+                    let spacer = Box::new(Orientation::Vertical, 0);
+                    spacer.set_hexpand(true);
+                    spacer.set_can_target(false);
+                    slide_box.append(&spacer);
+                }
+                car_r.append(&slide_box);
+            }
+            let has_multiple_slides = car_r.n_pages() > 1;
+            let searching = !search_r.text().trim().is_empty();
+            prev_r.set_visible(has_multiple_slides && !searching);
+            next_r.set_visible(has_multiple_slides && !searching);
+            dots_r.set_visible(has_multiple_slides && !searching);
+        })
+    };
+    rebuild_spotlight();
 
     // Carousel Navigation chevrons
     let car_clone1 = carousel.clone();
@@ -2381,26 +2455,41 @@ pub fn create_store_window(
         }
     });
 
-    // Automatic scrolling every 4.5 seconds
-    let car_auto = carousel.clone();
-    glib::timeout_add_local(std::time::Duration::from_millis(4500), move || {
-        let total = car_auto.n_pages();
+    // Automatic scrolling every 4.5 seconds (weakly bound & cleanly cancelled on window close)
+    let car_auto = carousel.downgrade();
+    let carousel_timer_id: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let timer_slot_tick = carousel_timer_id.clone();
+    let src_id = glib::timeout_add_local(std::time::Duration::from_millis(4500), move || {
+        let Some(car) = car_auto.upgrade() else {
+            *timer_slot_tick.borrow_mut() = None;
+            return glib::ControlFlow::Break;
+        };
+        if !car.is_mapped() {
+            return glib::ControlFlow::Continue;
+        }
+        let total = car.n_pages();
         if total > 1 {
-            let cur = car_auto.position().round() as u32;
+            let cur = car.position().round() as u32;
             let next_page = (cur + 1) % total;
-            let child = car_auto.nth_page(next_page);
-            car_auto.scroll_to(&child, true);
+            let child = car.nth_page(next_page);
+            car.scroll_to(&child, true);
         }
         glib::ControlFlow::Continue
     });
+    *carousel_timer_id.borrow_mut() = Some(src_id);
 
-    let dots = CarouselIndicatorDots::new();
-    dots.set_carousel(Some(&carousel));
-    dots.set_halign(gtk::Align::Center);
-    dots.set_margin_top(4);
-    dots.set_margin_bottom(6);
-    dots.set_visible(has_multiple_slides);
-    scroll_content.append(&dots);
+    // Cleanly stop timers & in-flight detail GIF animations when the Store window closes
+    {
+        let timer_close = carousel_timer_id.clone();
+        let shots_gen_close = detail_shots_gen.clone();
+        window.connect_close_request(move |_| {
+            shots_gen_close.set(shots_gen_close.get().wrapping_add(1));
+            if let Some(id) = timer_close.borrow_mut().take() {
+                id.remove();
+            }
+            glib::Propagation::Proceed
+        });
+    }
 
     // =========================================================================
     // Centered Content Box for Categories and Popular Plugins (Locked within Red Box, 760px)
@@ -2474,24 +2563,63 @@ pub fn create_store_window(
     center_content_box.append(&pop_header_box);
 
     let list_box = Box::new(Orientation::Vertical, 10);
-    let catalog_items_rc: Rc<RefCell<Vec<(Box, String, String)>>> = Rc::new(RefCell::new(Vec::new()));
-    let active_cat = Rc::new(RefCell::new(Option::<String>::None));
+    let empty_search_lbl = Label::new(None);
+    empty_search_lbl.add_css_class("dim-label");
+    empty_search_lbl.set_margin_top(18);
+    empty_search_lbl.set_xalign(0.5);
+    empty_search_lbl.set_visible(false);
+    // (card widget, lowercase haystack spanning name, description, author, category, tags, actions)
+    let catalog_items_rc: Rc<RefCell<Vec<(Box, String)>>> = Rc::new(RefCell::new(Vec::new()));
 
     let filter_catalog = {
         let items = catalog_items_rc.clone();
         let search_ent = search_entry.clone();
-        let active_cat_ref = active_cat.clone();
+        let spot_hdr = spotlight_header.clone();
+        let car_f = carousel.clone();
+        let dots_f = dots.clone();
+        let prev_f = prev_btn.clone();
+        let next_f = next_btn.clone();
+        let cat_t = cat_title.clone();
+        let cat_g = cat_grid.clone();
+        let pop_t = plugins_title.clone();
+        let pop_s = plugins_sub.clone();
+        let empty_l = empty_search_lbl.clone();
         Rc::new(move || {
-            let query = search_ent.text().to_string().to_lowercase();
-            let cur_cat = active_cat_ref.borrow().clone();
+            let raw_q = search_ent.text().to_string();
+            let query = raw_q.trim().to_lowercase();
+            let searching = !query.is_empty();
 
-            for (card, title, cats) in items.borrow().iter() {
-                let matches_cat = match &cur_cat {
-                    Some(c) => cats.contains(c.as_str()),
-                    None => true,
-                };
-                let matches_search = query.is_empty() || title.to_lowercase().contains(&query);
-                card.set_visible(matches_cat && matches_search);
+            let multi_slides = car_f.n_pages() > 1;
+            spot_hdr.set_visible(!searching);
+            car_f.set_visible(!searching);
+            dots_f.set_visible(!searching && multi_slides);
+            prev_f.set_visible(!searching && multi_slides);
+            next_f.set_visible(!searching && multi_slides);
+            cat_t.set_visible(!searching);
+            cat_g.set_visible(!searching);
+
+            let mut matched = 0usize;
+            for (card, haystack) in items.borrow().iter() {
+                let matches = !searching || haystack.contains(&query);
+                card.set_visible(matches);
+                if matches {
+                    matched += 1;
+                }
+            }
+
+            if searching {
+                pop_t.set_text(&format!("Search Results ({matched})"));
+                pop_s.set_text(&format!("Matching plugins for \"{}\"", raw_q.trim()));
+                if matched == 0 {
+                    empty_l.set_text(&format!("No plugins matched \"{}\".", raw_q.trim()));
+                    empty_l.set_visible(true);
+                } else {
+                    empty_l.set_visible(false);
+                }
+            } else {
+                pop_t.set_text("Popular Plugins");
+                pop_s.set_text("Trending and community favorite Stream Deck plugins");
+                empty_l.set_visible(false);
             }
         })
     };
@@ -2510,7 +2638,8 @@ pub fn create_store_window(
                 lb.remove(&child);
             }
             let mut new_items = Vec::new();
-            for item in cat_data.iter() {
+            let cat_b = cat_data.borrow();
+            for item in cat_b.iter() {
                 let is_installed = pm_cat_main.borrow().plugins.contains_key(&item.id);
                 let card = create_catalog_card(
                     item,
@@ -2521,7 +2650,25 @@ pub fn create_store_window(
                     ref_hdr.clone(),
                 );
                 lb.append(&card);
-                new_items.push((card, item.name.clone(), item.category.clone()));
+                let mut hay = String::with_capacity(256);
+                hay.push_str(&item.name.to_lowercase());
+                hay.push(' ');
+                hay.push_str(&item.author.to_lowercase());
+                hay.push(' ');
+                hay.push_str(&item.category.to_lowercase());
+                hay.push(' ');
+                hay.push_str(&item.short_description.to_lowercase());
+                hay.push(' ');
+                hay.push_str(&item.description.to_lowercase());
+                for t in &item.tags {
+                    hay.push(' ');
+                    hay.push_str(&t.to_lowercase());
+                }
+                for a in &item.actions {
+                    hay.push(' ');
+                    hay.push_str(&a.name.to_lowercase());
+                }
+                new_items.push((card, hay));
             }
             *items_store.borrow_mut() = new_items;
             filt();
@@ -2531,8 +2678,79 @@ pub fn create_store_window(
     rebuild_main_catalog();
 
     center_content_box.append(&list_box);
+    center_content_box.append(&empty_search_lbl);
     center_clamp.set_child(Some(&center_content_box));
     scroll_content.append(&center_clamp);
+
+    // Fetch live marketplace catalog + missing icons/thumbnails off-thread so the window opens instantaneously
+    {
+        let (tx, rx) = async_channel::bounded::<Option<MarketplaceCatalog>>(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(fetch_fresh_marketplace_catalog());
+        });
+        let win_weak = window.downgrade();
+        let cat_async = plugins_catalog.clone();
+        let spot_async = spotlight_ids.clone();
+        let rebuild_spot_async = rebuild_spotlight.clone();
+        let rebuild_main_async = rebuild_main_catalog.clone();
+        let ref_hdr_async = refresh_header_status.clone();
+        let render_inst_async = render_installed_list.clone();
+        let open_cat_async = open_category_page.clone();
+        let cur_cat_async = current_category_name.clone();
+        let stack_async = stack.clone();
+        glib::spawn_future_local(async move {
+            if let Ok(Some(fresh)) = rx.recv().await {
+                if win_weak.upgrade().is_none() {
+                    return;
+                }
+                *cat_async.borrow_mut() = fresh.plugins;
+                *spot_async.borrow_mut() = fresh.spotlight_ids;
+                rebuild_spot_async();
+                rebuild_main_async();
+                ref_hdr_async();
+                match stack_async.visible_child_name().as_deref() {
+                    Some("installed") => render_inst_async(),
+                    Some("category") => {
+                        if let Some(c) = *cur_cat_async.borrow() {
+                            open_cat_async(c);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    // Store keyboard shortcuts: Escape / Alt+Left navigates back (or clears search / closes Store)
+    {
+        let key_ctrl = gtk::EventControllerKey::new();
+        let stack_k = stack.clone();
+        let nav_k = navigate_back.clone();
+        let search_k = search_entry.clone();
+        let win_k = window.clone();
+        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            let is_alt_left = key == gtk::gdk::Key::Left && mods.contains(gtk::gdk::ModifierType::ALT_MASK);
+            if is_alt_left {
+                if stack_k.visible_child_name().as_deref() != Some("main") {
+                    nav_k();
+                    return glib::Propagation::Stop;
+                }
+            } else if key == gtk::gdk::Key::Escape {
+                if stack_k.visible_child_name().as_deref() != Some("main") {
+                    nav_k();
+                    return glib::Propagation::Stop;
+                } else if !search_k.text().is_empty() {
+                    search_k.set_text("");
+                    return glib::Propagation::Stop;
+                } else {
+                    win_k.close();
+                    return glib::Propagation::Stop;
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(key_ctrl);
+    }
 
     for (cat_name, btn) in cat_buttons {
         let open_cat = open_category_page.clone();
@@ -2641,7 +2859,7 @@ pub fn create_store_window(
         });
     }
 
-    // Handle "Install from Folder..." dialog
+    // Handle "Install from Folder..." dialog (runs copy + install hook off the GTK main thread)
     {
         let pm_local = plugin_manager.clone();
         let on_installed_local = on_plugin_installed.clone();
@@ -2649,6 +2867,8 @@ pub fn create_store_window(
         let ref_cat_local = refresh_main_catalog_cell.clone();
         let window_ref = window.clone();
         let popover_folder = install_local_popover.clone();
+        let menu_btn_folder = install_local_btn.clone();
+        let my_plugins_folder = my_plugins_btn.clone();
 
         install_folder_btn.connect_clicked(move |_| {
             popover_folder.popdown();
@@ -2661,22 +2881,50 @@ pub fn create_store_window(
             let ref_hdr_in = ref_hdr_local.clone();
             let ref_cat_in = ref_cat_local.clone();
             let win_in = window_ref.clone();
+            let btn_in = menu_btn_folder.clone();
+            let my_plugins_in = my_plugins_folder.clone();
             dialog.select_folder(Some(&window_ref), Option::<&gio::Cancellable>::None, move |result| {
                 if let Ok(file) = result {
                     if let Some(path) = file.path() {
-                        match pm_inner.borrow_mut().install_from_dir(&path) {
-                            Ok(_) => {
-                                cb_inner();
-                                ref_hdr_in();
-                                if let Some(ref rc) = *ref_cat_in.borrow() {
-                                    rc();
+                        btn_in.set_sensitive(false);
+                        btn_in.set_label("Installing...");
+
+                        let p_dir = pm_inner.borrow().plugins_dir.clone();
+                        let (tx, rx) = async_channel::bounded::<Result<crate::core::plugin_manager::InstalledPluginSummary, String>>(1);
+                        std::thread::spawn(move || {
+                            let res = PluginManager::copy_plugin_from_dir(&p_dir, &path);
+                            let _ = tx.send_blocking(res);
+                        });
+
+                        let pm_done = pm_inner.clone();
+                        let cb_done = cb_inner.clone();
+                        let ref_hdr_done = ref_hdr_in.clone();
+                        let ref_cat_done = ref_cat_in.clone();
+                        let win_done = win_in.clone();
+                        let btn_done = btn_in.clone();
+                        let my_plugins_done = my_plugins_in.clone();
+
+                        glib::spawn_future_local(async move {
+                            if let Ok(res) = rx.recv().await {
+                                btn_done.set_label("Install Local");
+                                btn_done.set_sensitive(true);
+                                match res {
+                                    Ok(summary) => {
+                                        pm_done.borrow_mut().rescan_plugins();
+                                        cb_done();
+                                        ref_hdr_done();
+                                        if let Some(ref rc) = *ref_cat_done.borrow() {
+                                            rc();
+                                        }
+                                        show_plugin_installed_dialog(&win_done, &summary, my_plugins_done.clone());
+                                    }
+                                    Err(err) => {
+                                        tracing::error!("Failed to install plugin from folder: {err}");
+                                        show_plugin_install_error_dialog(&win_done, "Folder Installation Failed", &err);
+                                    }
                                 }
                             }
-                            Err(err) => {
-                                tracing::error!("Failed to install plugin from folder: {err}");
-                                show_plugin_install_error_dialog(&win_in, "Folder Installation Failed", &err);
-                            }
-                        }
+                        });
                     }
                 }
             });
@@ -2999,6 +3247,33 @@ fn show_screenshot_lightbox(
                 ren_n();
             }
         });
+    }
+
+    // Left / Right keyboard navigation inside screenshot lightbox
+    {
+        let key_ctrl = gtk::EventControllerKey::new();
+        let idx_k = cur_idx.clone();
+        let total_k = items_rc.len();
+        let ren_k = render_slide.clone();
+        key_ctrl.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk::gdk::Key::Left {
+                let i = idx_k.get();
+                if i > 0 {
+                    idx_k.set(i - 1);
+                    ren_k();
+                }
+                return glib::Propagation::Stop;
+            } else if key == gtk::gdk::Key::Right {
+                let i = idx_k.get();
+                if i + 1 < total_k {
+                    idx_k.set(i + 1);
+                    ren_k();
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        root.add_controller(key_ctrl);
     }
 
     render_slide();
@@ -3556,7 +3831,6 @@ mod tests {
             actions: Vec::new(),
             rating: None,
             rating_count: 0,
-            local_path: None,
         }
     }
 

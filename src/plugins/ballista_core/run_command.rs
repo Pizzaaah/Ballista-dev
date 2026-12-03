@@ -5,6 +5,7 @@ use crate::native_sdk::plugin::{
 use crate::plugins::ballista_core::system_metrics::draw_cairo_text;
 use serde_json::json;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,9 @@ pub struct RunCommandAction {
     in_terminal: bool,
     show_output: bool,
     last_result: Arc<Mutex<Option<RunResult>>>,
+    pending_run: Arc<AtomicBool>,
     last_shown_at: Option<Instant>,
+    flash_cleared: bool,
 }
 
 impl RunCommandAction {
@@ -32,7 +35,9 @@ impl RunCommandAction {
             in_terminal: false,
             show_output: false,
             last_result: Arc::new(Mutex::new(None)),
+            pending_run: Arc::new(AtomicBool::new(false)),
             last_shown_at: None,
+            flash_cleared: true,
         }
     }
 
@@ -52,6 +57,8 @@ impl RunCommandAction {
         let in_term = self.in_terminal;
         let capture = self.show_output;
         let res_slot = self.last_result.clone();
+        let pending = self.pending_run.clone();
+        pending.store(true, Ordering::SeqCst);
 
         std::thread::spawn(move || {
             if in_term {
@@ -100,7 +107,20 @@ impl RunCommandAction {
                     at: Instant::now(),
                 });
             }
+            pending.store(false, Ordering::SeqCst);
         });
+    }
+}
+
+fn spawn_and_reap(mut cmd: Command) -> bool {
+    match cmd.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            true
+        }
+        Err(_) => false,
     }
 }
 
@@ -117,11 +137,12 @@ pub fn execute_shell_command(cmd: &str, workdir: &str, in_terminal: bool) -> boo
     if !workdir.is_empty() && std::path::Path::new(workdir).is_dir() {
         c.current_dir(workdir);
     }
-    c.spawn().is_ok()
+    spawn_and_reap(c)
 }
 
 fn spawn_in_terminal(cmd: &str, workdir: &str) -> bool {
-    let shell_cmd = format!("{cmd}; echo; read -n 1 -s -r -p 'Press any key to close...'");
+    // Strictly POSIX-compliant pause so Debian/Ubuntu `dash` (/bin/sh) never errors on bashisms
+    let shell_cmd = format!("{cmd}; printf '\\nPress Enter to close...'; read dummy");
     let candidates: &[(&str, &[&str])] = &[
         ("ptyxis", &["--", "sh", "-c"]),
         ("gnome-terminal", &["--", "sh", "-c"]),
@@ -129,7 +150,7 @@ fn spawn_in_terminal(cmd: &str, workdir: &str) -> bool {
         ("kitty", &["sh", "-c"]),
         ("alacritty", &["-e", "sh", "-c"]),
         ("konsole", &["-e", "sh", "-c"]),
-        ("xfce4-terminal", &["-e"]),
+        ("xfce4-terminal", &["-x", "sh", "-c"]),
         ("xterm", &["-e", "sh", "-c"]),
     ];
     for (bin, args) in candidates {
@@ -139,7 +160,7 @@ fn spawn_in_terminal(cmd: &str, workdir: &str) -> bool {
         }
         c.args(*args);
         c.arg(&shell_cmd);
-        if c.spawn().is_ok() {
+        if spawn_and_reap(c) {
             return true;
         }
     }
@@ -157,7 +178,20 @@ impl BallistaAction for RunCommandAction {
     }
 
     fn tick_interval(&self) -> Option<Duration> {
-        Some(Duration::from_millis(350))
+        // Zero idle polling when no command is running and status flash has settled
+        if self.pending_run.load(Ordering::Relaxed)
+            || !self.flash_cleared
+            || self
+                .last_result
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|r| self.last_shown_at != Some(r.at)))
+                .unwrap_or(false)
+        {
+            Some(Duration::from_millis(350))
+        } else {
+            None
+        }
     }
 
     fn on_tick(&mut self, ctx: &mut ActionContext) {
@@ -165,6 +199,7 @@ impl BallistaAction for RunCommandAction {
         if let Some(res) = res_opt {
             if self.last_shown_at != Some(res.at) {
                 self.last_shown_at = Some(res.at);
+                self.flash_cleared = false;
                 if self.show_output {
                     ctx.push(HostCommand::SetLabel {
                         position: LabelPos::Bottom,
@@ -178,8 +213,9 @@ impl BallistaAction for RunCommandAction {
                     });
                 }
                 ctx.mark_dirty();
-            } else if res.at.elapsed() >= Duration::from_secs(2) && res.at.elapsed() < Duration::from_millis(2500) {
-                // Fade out status border flash cleanly
+            } else if !self.flash_cleared && res.at.elapsed() >= Duration::from_secs(2) {
+                // Fade out status border flash cleanly (guaranteed even if a tick is delayed)
+                self.flash_cleared = true;
                 ctx.mark_dirty();
             }
         }

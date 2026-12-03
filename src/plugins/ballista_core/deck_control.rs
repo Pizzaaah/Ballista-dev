@@ -41,7 +41,6 @@ pub struct DeckControlAction {
     live_total_pages: usize,
     live_page_name: String,
     live_profile: String,
-    live_profiles: Vec<String>,
     last_rotate_step: Option<Instant>,
 }
 
@@ -65,7 +64,6 @@ impl DeckControlAction {
             live_total_pages: 1,
             live_page_name: "Page 1".to_string(),
             live_profile: "Default Profile".to_string(),
-            live_profiles: Vec::new(),
             last_rotate_step: None,
         }
     }
@@ -191,7 +189,6 @@ impl DeckControlAction {
         self.live_page_name =
             Self::resolve_live_page_name(ctx.available_decks, ctx.device_key, ctx.current_page_idx);
         self.live_profile = ctx.active_profile_name.to_string();
-        self.live_profiles = ctx.available_profiles.to_vec();
     }
 
     fn emit_auto_key_labels(&self, ctx: &mut ActionContext) {
@@ -610,7 +607,6 @@ impl BallistaAction for DeckControlAction {
             self.live_total_pages = ctx.total_pages.max(1);
             self.live_page_name = next_page_name;
             self.live_profile = ctx.active_profile_name.to_string();
-            self.live_profiles = ctx.available_profiles.to_vec();
             ctx.mark_dirty();
         }
     }
@@ -936,6 +932,7 @@ mod tests {
             device_key: "sd-plus".into(),
             display_name: "Stream Deck +".into(),
             page_names: vec!["SD+ Home".into(), "SD+ OBS".into()],
+            has_touchscreen: true,
         }];
         let profiles = vec!["Default Profile".to_string()];
 
@@ -993,6 +990,7 @@ mod tests {
             device_key: "sd-plus".into(),
             display_name: "Stream Deck +".into(),
             page_names: vec!["SD+ Home".into(), "Studio Live".into()],
+            has_touchscreen: true,
         }];
         {
             let mut ctx = ActionContext::with_decks(

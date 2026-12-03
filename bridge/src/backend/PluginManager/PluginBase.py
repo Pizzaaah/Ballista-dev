@@ -318,6 +318,11 @@ class PluginBase(_RPYC_BASE):
             logger.info(f"[backend] stopping plugin backend pid={self.backend_process.pid} plugin={self.plugin_id}")
             try:
                 self.backend_process.terminate()
+                try:
+                    self.backend_process.wait(timeout=1.0)
+                except Exception:
+                    self.backend_process.kill()
+                    self.backend_process.wait(timeout=0.5)
             except Exception:
                 pass
         self.server = None

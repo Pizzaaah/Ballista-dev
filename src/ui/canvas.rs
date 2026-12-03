@@ -76,7 +76,8 @@ impl BoundedTextureCache {
 
 thread_local! {
     static TEXTURE_CACHE: RefCell<BoundedTextureCache> = RefCell::new(BoundedTextureCache::new(160));
-    static RESOLVED_ICON_CACHE: RefCell<HashMap<(String, i32), String>> = RefCell::new(HashMap::new());
+    // Caches both hits (`Some(path)`) and negative misses (`None`) so missing icon names never trigger ~100 stat() storms
+    static RESOLVED_ICON_CACHE: RefCell<HashMap<(String, i32), Option<String>>> = RefCell::new(HashMap::new());
 }
 
 pub fn resolve_icon_path(icon_name_or_path: &str, size: i32) -> Option<String> {
@@ -90,25 +91,28 @@ pub fn resolve_icon_path(icon_name_or_path: &str, size: i32) -> Option<String> {
     }
 
     let cache_key = (icon_name_or_path.to_string(), size);
-    if let Some(cached) = RESOLVED_ICON_CACHE.with(|c| c.borrow().get(&cache_key).cloned()) {
-        if std::path::Path::new(&cached).exists() {
-            return Some(cached);
+    if let Some(cached_opt) = RESOLVED_ICON_CACHE.with(|c| c.borrow().get(&cache_key).cloned()) {
+        match cached_opt {
+            Some(cached) => {
+                if std::path::Path::new(&cached).exists() {
+                    return Some(cached);
+                }
+                RESOLVED_ICON_CACHE.with(|c| {
+                    c.borrow_mut().remove(&cache_key);
+                });
+            }
+            None => return None,
         }
-        RESOLVED_ICON_CACHE.with(|c| {
-            c.borrow_mut().remove(&cache_key);
-        });
     }
 
     let resolved = resolve_icon_path_uncached(icon_name_or_path, size);
-    if let Some(ref found) = resolved {
-        RESOLVED_ICON_CACHE.with(|c| {
-            let mut map = c.borrow_mut();
-            if map.len() >= 512 {
-                map.clear();
-            }
-            map.insert(cache_key, found.clone());
-        });
-    }
+    RESOLVED_ICON_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 1024 {
+            map.clear();
+        }
+        map.insert(cache_key, resolved.clone());
+    });
     resolved
 }
 
@@ -353,7 +357,7 @@ pub fn lookup_icon_paintable(
                     return Some(gtk::gdk::Texture::for_pixbuf(&pb).upcast());
                 }
             }
-            // Direct path check if name is a filepath
+            // Direct path check if name is a relative filepath (absolute paths & /usr/share/* already checked by resolve_icon_path)
             if std::path::Path::new(name).exists() {
                 if let Some(texture) = create_rounded_texture(name, size, size, radius, true) {
                     return Some(texture.upcast());
@@ -361,25 +365,7 @@ pub fn lookup_icon_paintable(
                     return Some(gtk::gdk::Texture::for_pixbuf(&pb).upcast());
                 }
             }
-            // Candidate icon paths in /usr/share/
-            let candidates = [
-                format!("/usr/share/pixmaps/{name}.png"),
-                format!("/usr/share/pixmaps/{name}.svg"),
-                format!("/usr/share/icons/hicolor/48x48/apps/{name}.png"),
-                format!("/usr/share/icons/hicolor/scalable/apps/{name}.svg"),
-                format!("/usr/share/icons/hicolor/128x128/apps/{name}.png"),
-                format!("/usr/share/icons/hicolor/256x256/apps/{name}.png"),
-            ];
-            for cand in &candidates {
-                if std::path::Path::new(cand).exists() {
-                    if let Some(texture) = create_rounded_texture(cand, size, size, radius, true) {
-                        return Some(texture.upcast());
-                    } else if let Ok(pb) = gdk_pixbuf::Pixbuf::from_file_at_scale(cand, size, size, true) {
-                        return Some(gtk::gdk::Texture::for_pixbuf(&pb).upcast());
-                    }
-                }
-            }
-            // GtkIconTheme lookup
+            // GtkIconTheme lookup (covers symbolic icons without file paths)
             if let Some(display) = gtk::gdk::Display::default() {
                 let theme = gtk::IconTheme::for_display(&display);
                 if theme.has_icon(name) {
@@ -732,7 +718,6 @@ pub struct Canvas {
     pub folder_bar_box: Box,
     pub folder_breadcrumb_label: Label,
     pub folder_lock_badge: gtk::Image,
-    pub folder_back_btn: Button,
     pub on_folder_back: Rc<RefCell<Option<std::boxed::Box<dyn Fn()>>>>,
     pub native_host: Rc<RefCell<Option<crate::native_sdk::NativePluginHost>>>,
     pub active_device_key: Rc<RefCell<String>>,
@@ -744,7 +729,6 @@ pub struct Canvas {
     pub key_label_states: Rc<RefCell<Vec<Rc<RefCell<KeyLabelSlotState>>>>>,
     pub marquee_timer: Rc<RefCell<Option<glib::SourceId>>>,
     pub key_icons: Rc<RefCell<Vec<Picture>>>,
-    pub key_overlays: Rc<RefCell<Vec<Overlay>>>,
     pub touch_segments: Rc<RefCell<Vec<Box>>>,
     pub touch_native_canvases: Rc<RefCell<Vec<DrawingArea>>>,
     pub touch_labels: Rc<RefCell<Vec<Label>>>,
@@ -756,7 +740,6 @@ pub struct Canvas {
     pub dials_row_box: Rc<RefCell<Option<Box>>>,
     pub neo_info_label: Rc<RefCell<Option<Label>>>,
     pub dial_draw_areas: Rc<RefCell<Vec<DrawingArea>>>,
-    pub dial_angles: Rc<RefCell<Vec<Rc<Cell<f64>>>>>,
     pub dial_drop_hovered: Rc<RefCell<Vec<Rc<Cell<bool>>>>>,
     pub dial_pressed_states: Rc<RefCell<Vec<Rc<Cell<bool>>>>>,
     pub selected_dial_idx: Rc<RefCell<Option<usize>>>,
@@ -898,7 +881,6 @@ impl Canvas {
             folder_bar_box,
             folder_breadcrumb_label,
             folder_lock_badge,
-            folder_back_btn,
             on_folder_back,
             native_host: Rc::new(RefCell::new(None)),
             active_device_key: Rc::new(RefCell::new(String::new())),
@@ -910,7 +892,6 @@ impl Canvas {
             key_label_states: Rc::new(RefCell::new(Vec::new())),
             marquee_timer: Rc::new(RefCell::new(None)),
             key_icons: Rc::new(RefCell::new(Vec::new())),
-            key_overlays: Rc::new(RefCell::new(Vec::new())),
             touch_segments: Rc::new(RefCell::new(Vec::new())),
             touch_native_canvases: Rc::new(RefCell::new(Vec::new())),
             touch_labels: Rc::new(RefCell::new(Vec::new())),
@@ -922,7 +903,6 @@ impl Canvas {
             dials_row_box: Rc::new(RefCell::new(None)),
             neo_info_label: Rc::new(RefCell::new(None)),
             dial_draw_areas: Rc::new(RefCell::new(Vec::new())),
-            dial_angles: Rc::new(RefCell::new(Vec::new())),
             dial_drop_hovered: Rc::new(RefCell::new(Vec::new())),
             dial_pressed_states: Rc::new(RefCell::new(Vec::new())),
             selected_dial_idx: Rc::new(RefCell::new(None)),
@@ -969,11 +949,11 @@ impl Canvas {
 
     /// Updates page chip tooltips, folder breadcrumb & Neo info bar after an inline page rename.
     pub fn refresh_page_metadata(&self, profile: &Profile) {
-        let total_pages = profile.pages.len();
-        let cur_idx = profile.current_page_idx;
+        let total_pages = profile.active_pages_len();
+        let cur_idx = profile.active_page_idx();
         for (i, chip) in self.page_chips.borrow().iter().enumerate() {
-            let name = profile.page_display_name(i);
-            let tip = if profile.is_page_locked(i) {
+            let name = profile.active_page_display_name(i);
+            let tip = if profile.is_active_page_locked(i) {
                 format!("{name} — This page is locked")
             } else {
                 name
@@ -984,7 +964,7 @@ impl Canvas {
             self.folder_breadcrumb_label.set_text(&profile.folder_breadcrumb());
         }
         if let Some(ref neo_lbl) = *self.neo_info_label.borrow() {
-            let cur_name = profile.page_display_name(cur_idx);
+            let cur_name = profile.active_page_display_name(cur_idx);
             let default_name = format!("Page {}", cur_idx + 1);
             if cur_name == default_name {
                 neo_lbl.set_text(&format!("Page {} / {}", cur_idx + 1, total_pages.max(1)));
@@ -1057,7 +1037,6 @@ impl Canvas {
             src.remove();
         }
         self.key_icons.borrow_mut().clear();
-        self.key_overlays.borrow_mut().clear();
         self.key_visual_sigs.borrow_mut().clear();
         self.touch_visual_sigs.borrow_mut().clear();
         *self.touch_wallpaper_sig.borrow_mut() = None;
@@ -1076,7 +1055,6 @@ impl Canvas {
         *self.dials_row_box.borrow_mut() = None;
         *self.neo_info_label.borrow_mut() = None;
         self.dial_draw_areas.borrow_mut().clear();
-        self.dial_angles.borrow_mut().clear();
         self.dial_drop_hovered.borrow_mut().clear();
         self.dial_pressed_states.borrow_mut().clear();
         for (_, src) in self.key_release_timers.borrow_mut().drain() {
@@ -1123,7 +1101,6 @@ impl Canvas {
         let mut key_label_canvases = Vec::new();
         let mut key_label_states = Vec::new();
         let mut key_icons = Vec::new();
-        let mut key_overlays = Vec::new();
 
         let inner_btn_w = (btn_size - 4).max(20);
         let inner_btn_h = (btn_height - 4).max(20);
@@ -1541,7 +1518,6 @@ impl Canvas {
                 key_label_canvases.push(label_da);
                 key_label_states.push(label_state);
                 key_icons.push(icon);
-                key_overlays.push(overlay);
             }
         }
 
@@ -1982,7 +1958,6 @@ impl Canvas {
             dials_row_box.set_size_request(strip_width, -1);
 
             let mut dial_draw_areas = Vec::new();
-            let mut dial_angles = Vec::new();
 
             for dial_idx in 0..dial_count {
                 let dial_wrapper = Box::new(Orientation::Vertical, 0);
@@ -1999,9 +1974,6 @@ impl Canvas {
                 da.set_halign(gtk::Align::Center);
                 da.set_valign(gtk::Align::Center);
                 da.set_cursor_from_name(Some("grab"));
-
-                let angle_cell = Rc::new(Cell::new(0.0f64));
-                dial_angles.push(angle_cell.clone());
 
                 let is_hovered = Rc::new(Cell::new(false));
                 let is_drop_hov = dial_drop_hovered
@@ -2153,7 +2125,6 @@ impl Canvas {
                 dial_wrapper.add_controller(dial_drop);
 
                 let selected_dial_ref = self.selected_dial_idx.clone();
-                let _angle_draw = angle_cell.clone();
                 let is_hovered_draw = is_hovered.clone();
                 let is_drop_draw = is_drop_hov.clone();
                 let is_pressed_draw = is_pressed_cell.clone();
@@ -2338,7 +2309,6 @@ impl Canvas {
 
                 let start_pos_update = start_pos_cell.clone();
                 let last_pos_update = last_pos_cell.clone();
-                let angle_update = angle_cell.clone();
                 let da_drag_update = da.clone();
                 let accum_update = Rc::new(Cell::new(0.0f64));
                 let rotate_cb_update = self.on_dial_rotate.clone();
@@ -2371,12 +2341,6 @@ impl Canvas {
                         linear_delta
                     };
 
-                    let mut new_a = angle_update.get() + delta;
-                    while new_a >= 2.0 * std::f64::consts::PI { new_a -= 2.0 * std::f64::consts::PI; }
-                    while new_a < 0.0 { new_a += 2.0 * std::f64::consts::PI; }
-                    angle_update.set(new_a);
-                    da_drag_update.queue_draw();
-
                     // Step threshold: approx 15 degrees (~0.2618 rad) per rotary step
                     let step_rad = std::f64::consts::PI / 12.0;
                     let acc = accum_update.get() + delta;
@@ -2397,19 +2361,10 @@ impl Canvas {
 
                 // Mouse Scroll Wheel Controller
                 let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
-                let angle_scroll = angle_cell.clone();
-                let da_scroll = da.clone();
                 let rotate_cb_scroll = self.on_dial_rotate.clone();
 
                 scroll.connect_scroll(move |_c, _dx, dy| {
                     let step = if dy < 0.0 { 1 } else { -1 };
-                    let delta_angle = (step as f64) * (std::f64::consts::PI / 12.0);
-                    let mut new_a = angle_scroll.get() + delta_angle;
-                    while new_a >= 2.0 * std::f64::consts::PI { new_a -= 2.0 * std::f64::consts::PI; }
-                    while new_a < 0.0 { new_a += 2.0 * std::f64::consts::PI; }
-                    angle_scroll.set(new_a);
-                    da_scroll.queue_draw();
-
                     if let Some(ref cb) = *rotate_cb_scroll.borrow() {
                         cb(d_idx, step);
                     }
@@ -2424,7 +2379,6 @@ impl Canvas {
             grid.attach(&dials_row_box, 0, dial_row, cols as i32, 1);
             *self.dials_row_box.borrow_mut() = Some(dials_row_box);
             *self.dial_draw_areas.borrow_mut() = dial_draw_areas;
-            *self.dial_angles.borrow_mut() = dial_angles;
         }
 
         // 2c. Stream Deck Neo: Info Bar LCD + Left/Right Touch Points
@@ -2468,7 +2422,6 @@ impl Canvas {
         *self.key_label_canvases.borrow_mut() = key_label_canvases;
         *self.key_label_states.borrow_mut() = key_label_states;
         *self.key_icons.borrow_mut() = key_icons;
-        *self.key_overlays.borrow_mut() = key_overlays;
         *self.dial_drop_hovered.borrow_mut() = dial_drop_hovered;
         *self.dial_pressed_states.borrow_mut() = dial_pressed_states;
     }
@@ -2485,24 +2438,9 @@ impl Canvas {
         *self.on_dial_pressed.borrow_mut() = Some(std::boxed::Box::new(f));
     }
 
-    pub fn rotate_dial(&self, dial_idx: usize, delta_steps: i32) {
-        let angles = self.dial_angles.borrow();
-        if let Some(angle_cell) = angles.get(dial_idx) {
-            let delta_angle = (delta_steps as f64) * (std::f64::consts::PI / 12.0);
-            let mut a = angle_cell.get() + delta_angle;
-            while a >= 2.0 * std::f64::consts::PI { a -= 2.0 * std::f64::consts::PI; }
-            while a < 0.0 { a += 2.0 * std::f64::consts::PI; }
-            angle_cell.set(a);
-
-            let areas = self.dial_draw_areas.borrow();
-            if let Some(da) = areas.get(dial_idx) {
-                da.queue_draw();
-            }
-        }
-    }
-
-    /// Proportionally scales the hardware canvas based on available window height while strictly preserving aspect ratios
-    pub fn update_scale(&self, available_h: i32) {
+    /// Proportionally scales the hardware canvas based on available window height while strictly preserving aspect ratios.
+    /// Returns `true` if the button size actually changed (allowing callers to skip redundant page re-renders).
+    pub fn update_scale(&self, available_h: i32) -> bool {
         let kind = *self.current_kind.borrow();
         let (rows, _cols) = kind.grid_dimensions();
         let row_count = if kind.has_touchscreen() && kind.has_dials() {
@@ -2522,7 +2460,7 @@ impl Canvas {
 
         let target_size = (((available_h - 110) as f64 / row_count) as i32).clamp(min_sz, max_sz);
         if target_size == self.current_btn_size.get() {
-            return;
+            return false;
         }
         self.current_btn_size.set(target_size);
 
@@ -2574,6 +2512,7 @@ impl Canvas {
             da.set_content_height(dial_size);
             da.queue_draw();
         }
+        true
     }
 
     pub fn set_touch_capsule_click_callback<F: Fn() + 'static>(&self, f: F) {
@@ -2798,18 +2737,17 @@ impl Canvas {
         }
     }
 
-    pub fn select_dial(&self, index: usize) {
-        self.select_dial_and_touch(index);
-    }
-
     /// Renders profile page data and dynamically rebuilds the animated page pill chips
     pub fn render_profile_page(&self, profile: &Profile) {
-        let total_pages = profile.pages.len();
-        let cur_idx = profile.current_page_idx;
+        let total_pages = profile.active_pages_len();
+        let cur_idx = profile.active_page_idx();
         let is_locked = profile.is_current_page_locked();
+        let in_folder = profile.is_in_folder();
+        let parent_locked = profile.is_parent_page_locked();
         self.is_page_locked.set(is_locked);
 
         // Incrementally update dynamic circular page chips [ (1) ] [ 2 ] [ 3 ] ...
+        // Works seamlessly for both top-level pages and multi-page folders (up to 10 pages each).
         // Locked pages highlight in red with an explanatory tooltip.
         if self.page_chips.borrow().len() != total_pages {
             while let Some(child) = self.page_chips_box.first_child() {
@@ -2835,7 +2773,7 @@ impl Canvas {
 
         for (i, chip) in self.page_chips.borrow().iter().enumerate() {
             let active = i == cur_idx;
-            let locked = profile.is_page_locked(i);
+            let locked = profile.is_active_page_locked(i);
             if active {
                 chip.add_css_class("active");
             } else {
@@ -2846,7 +2784,7 @@ impl Canvas {
             } else {
                 chip.remove_css_class("locked");
             }
-            let page_name = profile.page_display_name(i);
+            let page_name = profile.active_page_display_name(i);
             let tip = if locked {
                 format!("{page_name} — This page is locked")
             } else {
@@ -2855,7 +2793,22 @@ impl Canvas {
             chip.set_tooltip_text(Some(&tip));
         }
 
-        self.add_page_btn.set_sensitive(total_pages < 10);
+        let can_add_page = total_pages < 10 && !(in_folder && parent_locked);
+        self.add_page_btn.set_sensitive(can_add_page);
+        if in_folder && parent_locked {
+            self.add_page_btn
+                .set_tooltip_text(Some("Unlock parent page before adding folder pages"));
+        } else if total_pages >= 10 {
+            self.add_page_btn
+                .set_tooltip_text(Some("Maximum of 10 pages reached"));
+        } else if in_folder {
+            self.add_page_btn
+                .set_tooltip_text(Some("Add New Folder Page (Max 10)"));
+        } else {
+            self.add_page_btn
+                .set_tooltip_text(Some("Add New Page (Max 10)"));
+        }
+
         self.remove_page_btn
             .set_sensitive(total_pages > 1 && !is_locked);
         if is_locked {
@@ -2864,24 +2817,27 @@ impl Canvas {
         } else if total_pages <= 1 {
             self.remove_page_btn
                 .set_tooltip_text(Some("Cannot delete the only remaining page"));
+        } else if in_folder {
+            self.remove_page_btn
+                .set_tooltip_text(Some("Delete Current Folder Page"));
         } else {
             self.remove_page_btn
                 .set_tooltip_text(Some("Delete Current Page"));
         }
 
-        // Update Folder Breadcrumb Bar when inside a Folder
-        if profile.is_in_folder() {
+        // Update Folder Breadcrumb Bar when inside a Folder while keeping the Page Pill visible
+        // so users can create, switch, and delete pages inside Folders (up to 10 pages).
+        if in_folder {
             self.folder_breadcrumb_label.set_text(&profile.folder_breadcrumb());
             self.folder_lock_badge.set_visible(is_locked);
             self.folder_bar_box.set_visible(true);
-            self.page_pill_box.set_visible(false);
         } else {
             self.folder_bar_box.set_visible(false);
-            self.page_pill_box.set_visible(true);
         }
+        self.page_pill_box.set_visible(true);
 
         let cur_default = format!("Page {}", cur_idx + 1);
-        let cur_display_name = profile.page_display_name(cur_idx);
+        let cur_display_name = profile.active_page_display_name(cur_idx);
         if let Some(ref neo_lbl) = *self.neo_info_label.borrow() {
             if cur_display_name == cur_default {
                 neo_lbl.set_text(&format!("Page {} / {}", cur_idx + 1, total_pages.max(1)));
@@ -3066,6 +3022,7 @@ impl Canvas {
                                 if let Some(src) = self.active_ui_animations.borrow_mut().remove(&idx) {
                                     src.remove();
                                 }
+                                icon.set_content_fit(gtk::ContentFit::Contain);
                                 icon.set_margin_start(pad);
                                 icon.set_margin_end(pad);
                                 icon.set_margin_top(pad);
@@ -3081,18 +3038,24 @@ impl Canvas {
                                         }
 
                                         // 2. Decode animation frames in background thread via async_channel
-                                        let (sender, receiver) = async_channel::unbounded::<Vec<crate::core::animation::RawGifFrame>>();
+                                        let (sender, receiver) = async_channel::bounded::<Vec<crate::core::animation::RawGifFrame>>(1);
                                         let pic_clone = icon.clone();
                                         let active_anims = self.active_ui_animations.clone();
+                                        let sigs_check = self.key_visual_sigs.clone();
+                                        let expected_sig = desired_sig.clone();
                                         let key_idx = idx;
 
                                         glib::spawn_future_local(async move {
                                             if let Ok(raw_frames) = receiver.recv().await {
+                                                // Drop stale decode if user switched pages or reassigned this key
+                                                if sigs_check.borrow().get(key_idx) != Some(&expected_sig) {
+                                                    return;
+                                                }
                                                 if raw_frames.len() > 1 {
                                                     use gtk::prelude::Cast;
-                                                    let mut textures: Vec<(gtk::gdk::Texture, u32)> = Vec::new();
+                                                    let mut textures: Vec<(gtk::gdk::Texture, u32)> = Vec::with_capacity(raw_frames.len());
                                                     for f in raw_frames {
-                                                        let bytes = glib::Bytes::from(&f.rgba[..]);
+                                                        let bytes = glib::Bytes::from_owned(f.rgba);
                                                         let texture = gtk::gdk::MemoryTexture::new(
                                                             f.width as i32,
                                                             f.height as i32,

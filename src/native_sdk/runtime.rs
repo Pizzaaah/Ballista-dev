@@ -214,21 +214,6 @@ impl NativePluginHost {
         rt.deck.current_brightness = brightness.min(100);
     }
 
-    #[allow(dead_code)]
-    pub fn set_page_state(
-        &self,
-        device_key: &str,
-        active_profile_name: &str,
-        current_page_idx: usize,
-        total_pages: usize,
-    ) {
-        let mut guard = self.inner.lock().unwrap();
-        let rt = guard.decks.entry(device_key.to_string()).or_default();
-        rt.deck.active_profile_name = active_profile_name.to_string();
-        rt.deck.current_page_idx = current_page_idx;
-        rt.deck.total_pages = total_pages.max(1);
-    }
-
     /// Synchronizes all active native plugin slot instances for `device_key`'s active Page/Folder
     /// without disturbing any other connected Stream Deck's runtime instances.
     /// Reuses unchanged slot instances so live graphs, timers, and clocks never reset unnecessarily!
@@ -637,10 +622,33 @@ impl NativePluginHost {
     pub fn tick_due(&self) -> Vec<(String, String, Vec<HostCommand>)> {
         let mut guard = self.inner.lock().unwrap();
         let now = Instant::now();
+
+        // Fast idle check: skip cloning `available_decks` and per-deck state when zero slots are due
+        let any_due = guard.decks.values().any(|rt| {
+            rt.instances.values().any(|inst| {
+                inst.action
+                    .tick_interval()
+                    .map(|iv| now.duration_since(inst.last_tick) >= iv)
+                    .unwrap_or(false)
+            })
+        });
+        if !any_due {
+            return Vec::new();
+        }
+
         let mut results = Vec::new();
         let avail_decks = guard.available_decks.clone();
 
         for (device_key, rt) in guard.decks.iter_mut() {
+            let deck_has_due = rt.instances.values().any(|inst| {
+                inst.action
+                    .tick_interval()
+                    .map(|iv| now.duration_since(inst.last_tick) >= iv)
+                    .unwrap_or(false)
+            });
+            if !deck_has_due {
+                continue;
+            }
             let deck = rt.deck.clone();
             for (slot, inst) in rt.instances.iter_mut() {
                 if let Some(interval) = inst.action.tick_interval() {

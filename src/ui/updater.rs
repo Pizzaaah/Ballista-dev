@@ -8,7 +8,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -261,7 +260,18 @@ where
                         repo
                     );
                     on_status(ManualCheckStatus::UpdateAvailable(remote_ver.clone()));
-                    show_updater_dialog(&parent_widget, repo, local_ver, remote_ver);
+                    // Guard against the user closing Preferences while the network check was running
+                    let target_parent = if parent_widget.is_visible() {
+                        parent_widget
+                    } else {
+                        gtk::Window::toplevels()
+                            .into_iter()
+                            .filter_map(|obj| obj.ok()?.downcast::<gtk::Window>().ok())
+                            .find(|w| w.is_visible())
+                            .map(|w| w.upcast::<gtk::Widget>())
+                            .unwrap_or(parent_widget)
+                    };
+                    show_updater_dialog(&target_parent, repo, local_ver, remote_ver);
                 } else {
                     tracing::info!(
                         "Manual check: Ballista is up to date (local={}, remote={})",
@@ -492,7 +502,7 @@ pub fn show_updater_dialog(
         let cb = dont_show_cb.clone();
         move || {
             if cb.is_active() {
-                let mut st = WindowState::load();
+                let mut st = WindowState::load_cached();
                 st.auto_update_check = false;
                 st.save();
             }
@@ -549,8 +559,10 @@ pub fn show_updater_dialog(
                             let target = t_dl.get();
                             let cur = c_dl.get();
                             let next = cur + (target - cur) * 0.22;
-                            c_dl.set(next);
-                            bar_dl.set_fraction(next.clamp(0.0, 1.0));
+                            if (next - cur).abs() >= 1e-4 {
+                                c_dl.set(next);
+                                bar_dl.set_fraction(next.clamp(0.0, 1.0));
+                            }
                             glib::ControlFlow::Continue
                         }
                         2 => {
@@ -563,8 +575,10 @@ pub fn show_updater_dialog(
                             }
                             let cur = c_inst.get();
                             let next = cur + (target - cur) * 0.18;
-                            c_inst.set(next);
-                            bar_inst.set_fraction(next.clamp(0.0, 1.0));
+                            if (next - cur).abs() >= 1e-4 {
+                                c_inst.set(next);
+                                bar_inst.set_fraction(next.clamp(0.0, 1.0));
+                            }
                             glib::ControlFlow::Continue
                         }
                         _ => glib::ControlFlow::Break,
@@ -646,9 +660,7 @@ pub fn show_updater_dialog(
     }
     {
         let start = start_update.clone();
-        let save_cb = persist_dont_show.clone();
         update_btn.connect_clicked(move |_| {
-            save_cb();
             start();
         });
     }
@@ -672,14 +684,14 @@ pub fn show_updater_dialog(
     // Wire Error Stage buttons
     {
         let log_cell = last_log_path_cell.clone();
+        let parent_for_log = parent.as_ref().clone();
         err_log_btn.connect_clicked(move |_| {
             let path = log_cell.borrow().clone();
-            let _ = Command::new("xdg-open")
-                .arg(&path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+            let win = parent_for_log
+                .root()
+                .and_then(|r| r.downcast::<gtk::Window>().ok());
+            gtk::FileLauncher::new(Some(&gio::File::for_path(&path)))
+                .launch(win.as_ref(), gio::Cancellable::NONE, |_| {});
         });
     }
     {
@@ -701,13 +713,16 @@ pub fn show_updater_dialog(
 fn open_external_url(url: &str, parent_win: Option<&gtk::Window>) {
     if let Some(win) = parent_win {
         gtk::UriLauncher::new(url).launch(Some(win), gio::Cancellable::NONE, |_| {});
-    } else {
-        let _ = Command::new("xdg-open")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+    } else if let Ok(mut child) = Command::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
     }
 }
 
@@ -1138,10 +1153,8 @@ fn build_release_binary(
     // Drain stderr concurrently so the pipe can never fill and deadlock cargo
     let stderr_lines: Arc<std::sync::Mutex<Vec<String>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
-    let stderr_done = Arc::new(AtomicBool::new(false));
     let stderr_thread = child.stderr.take().map(|err| {
         let lines_ref = stderr_lines.clone();
-        let done_ref = stderr_done.clone();
         std::thread::spawn(move || {
             let reader = BufReader::new(err);
             for line in reader.lines().map_while(Result::ok) {
@@ -1149,7 +1162,6 @@ fn build_release_binary(
                     guard.push(line);
                 }
             }
-            done_ref.store(true, Ordering::SeqCst);
         })
     });
 

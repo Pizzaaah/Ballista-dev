@@ -23,9 +23,6 @@
 @define-color ballista_fg_strong @window_fg_color;
 @define-color ballista_fg_muted alpha(@window_fg_color, 0.68);
 @define-color ballista_fg_subtle alpha(@window_fg_color, 0.54);
-@define-color ballista_dial_center mix(@card_bg_color, @window_fg_color, 0.06);
-@define-color ballista_dial_edge @card_bg_color;
-@define-color ballista_dial_rim alpha(@window_fg_color, 0.14);
 @define-color ballista_accent_bright mix(@accent_bg_color, white, 0.22);
 @define-color ballista_dial_badge_fg mix(@window_fg_color, #14b8a6, 0.65);
 @define-color ballista_update_amber mix(@window_fg_color, #f59e0b, 0.85);
@@ -275,37 +272,6 @@ headerbar.ballista-headerbar button.header-store-btn.has-updates:hover {
     box-shadow: none;
 }
 
-/* Stream Deck + Rotary Dial Knobs */
-.deck-dial-knob {
-    background: radial-gradient(circle, @ballista_dial_center 0%, @ballista_dial_edge 100%);
-    border: 2px solid @ballista_dial_rim;
-    border-radius: 50%;
-    min-width: 62px;
-    min-height: 62px;
-    padding: 0;
-    box-shadow: 0 4px 10px rgba(0, 0, 0, 0.25), inset 0 1px 2px rgba(255, 255, 255, 0.1);
-    transition: all 140ms ease;
-}
-
-.deck-dial-knob:hover {
-    border-color: alpha(@accent_bg_color, 0.60);
-    box-shadow: 0 0 12px alpha(@accent_bg_color, 0.35);
-}
-
-.deck-dial-knob.selected {
-    border-color: @accent_bg_color;
-    box-shadow: 0 0 16px alpha(@accent_bg_color, 0.65);
-}
-
-.deck-dial-notch {
-    min-width: 3px;
-    min-height: 10px;
-    border-radius: 2px;
-    background-color: @accent_bg_color;
-    margin-top: 6px;
-    box-shadow: 0 0 4px alpha(@accent_bg_color, 0.60);
-}
-
 /* Elgato-Style Growing Page Navigation Pill */
 .page-pill {
     background-color: @ballista_pill_bg;
@@ -377,13 +343,39 @@ headerbar.ballista-headerbar button.header-store-btn.has-updates:hover {
     background-color: @ballista_card_bg;
     border: 1px solid @ballista_border;
     border-radius: 10px;
-    padding: 6px 10px;
+    padding: 6px 8px;
     transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.multi-step-card.icon-source-active {
+    border-color: alpha(@accent_bg_color, 0.48);
 }
 
 .multi-step-card.drop-hover {
     border-color: @accent_bg_color;
     background-color: alpha(@accent_bg_color, 0.14);
+}
+
+.multi-rail-btn {
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
+    border-radius: 7px;
+}
+
+.multi-rail-btn.multi-icon-active {
+    background-color: alpha(@accent_bg_color, 0.24);
+    border: 1px solid alpha(@accent_bg_color, 0.72);
+    color: @accent_color;
+}
+
+.multi-rail-btn.multi-icon-active:hover {
+    background-color: alpha(@accent_bg_color, 0.36);
+}
+
+.multi-step-icon-sub {
+    color: @accent_color;
+    font-weight: 600;
 }
 
 .multi-step-drag-handle {
@@ -819,37 +811,6 @@ paned > separator:hover {
     color: @ballista_fg_strong;
 }
 
-.store-category-tile.active {
-    background-color: alpha(@accent_bg_color, 0.20);
-    border-color: @accent_bg_color;
-    color: @ballista_fg_strong;
-    box-shadow: 0 0 12px alpha(@accent_bg_color, 0.25);
-}
-
-/* Category Filter Chips */
-.store-category-chip {
-    background-color: @ballista_elevated_bg;
-    border: 1px solid @ballista_border;
-    border-radius: 20px;
-    padding: 5px 14px;
-    font-size: 12px;
-    font-weight: 600;
-    color: @ballista_fg_muted;
-    transition: all 120ms ease;
-}
-
-.store-category-chip:hover {
-    background-color: alpha(@accent_bg_color, 0.18);
-    border-color: @accent_bg_color;
-    color: @ballista_fg_strong;
-}
-
-.store-category-chip.active {
-    background-color: @accent_bg_color;
-    border-color: @accent_bg_color;
-    color: @accent_fg_color;
-}
-
 .store-updates-btn {
     background-color: @accent_bg_color;
     color: @accent_fg_color;
@@ -946,13 +907,6 @@ paned > separator:hover {
 }
 
 /* Plugin Detail Subpage (Redesigned Two-Column Hero & 16:9 Gallery) */
-.store-detail-header-card {
-    background-color: @ballista_card_bg;
-    border: 1px solid @ballista_border;
-    border-radius: 14px;
-    padding: 18px 22px;
-}
-
 .store-detail-icon-frame {
     background-color: @ballista_elevated_bg;
     border: 1px solid @ballista_border_strong;

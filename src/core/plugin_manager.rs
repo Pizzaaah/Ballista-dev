@@ -114,10 +114,10 @@ impl PluginManager {
         let plugins_dir = glib::user_data_dir().join("ballista").join("plugins");
         let _ = fs::create_dir_all(&plugins_dir);
 
+        // Python compatibility bridge starts lazily inside `rescan_plugins()` only when
+        // at least one non-native StreamController plugin is installed (saves ~50-80 MB RAM
+        // and ~150-300 ms startup time for native-only setups).
         let bridge = super::plugin_bridge::PluginBridge::new();
-        if let Err(e) = bridge.start() {
-            tracing::warn!("Failed to start plugin bridge: {e}");
-        }
 
         let mut manager = Self {
             plugins_dir,
@@ -134,23 +134,6 @@ impl PluginManager {
         // Defer desktop app scanning off startup critical path for instant login boot
         manager.rescan_plugins();
         manager
-    }
-
-    /// Scans freedesktop `.desktop` entries off the UI/startup thread
-    pub fn collect_installed_apps() -> Vec<InstalledApp> {
-        let mut tmp = Self {
-            plugins_dir: PathBuf::new(),
-            plugins: HashMap::new(),
-            installed_apps: Vec::new(),
-            bridge: super::plugin_bridge::PluginBridge::new(),
-            live_config_rows: Arc::new(Mutex::new(HashMap::new())),
-            cached_uuid_config_rows: Arc::new(Mutex::new(HashMap::new())),
-            live_plugin_settings_rows: Arc::new(Mutex::new(HashMap::new())),
-            plugin_has_settings: Arc::new(Mutex::new(HashMap::new())),
-            plugin_init_errors: Arc::new(Mutex::new(HashMap::new())),
-        };
-        tmp.scan_installed_apps();
-        tmp.installed_apps
     }
 
     pub fn set_live_config_rows(&self, slot: &str, rows: Vec<super::plugin_bridge::BridgeConfigRow>) {
@@ -193,12 +176,6 @@ impl PluginManager {
     pub fn clear_live_config_rows(&self, slot: &str) {
         if let Ok(mut lock) = self.live_config_rows.lock() {
             lock.remove(slot);
-        }
-    }
-
-    pub fn clear_all_live_config_rows(&self) {
-        if let Ok(mut lock) = self.live_config_rows.lock() {
-            lock.clear();
         }
     }
 
@@ -255,6 +232,7 @@ impl PluginManager {
                 plugin.name = plugin_name.to_string();
             }
             if !actions_meta.is_empty() {
+                let icon_ctx = PluginAssetContext::load(&plugin.path);
                 let mut updated_actions = Vec::new();
                 for am in actions_meta {
                     let action_stem = am.action_id.split("::").last().unwrap_or(&am.action_id);
@@ -263,7 +241,7 @@ impl PluginManager {
                     } else if !am.icon_name.is_empty() && am.icon_name != "insert-image-symbolic" {
                         am.icon_name.clone()
                     } else {
-                        find_action_icon(&plugin.path, action_stem)
+                        icon_ctx.find_action_icon(action_stem)
                     };
                     let caps = if plugin.is_native {
                         Some(crate::native_sdk::TargetCaps {
@@ -323,7 +301,8 @@ impl PluginManager {
         dirs
     }
 
-    pub fn scan_installed_apps(&mut self) {
+    /// Scans freedesktop `.desktop` entries off the UI/startup thread without creating dummy PluginManager instances
+    pub fn collect_installed_apps() -> Vec<InstalledApp> {
         let mut apps: Vec<InstalledApp> = Vec::new();
         let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         let user_apps_dir = glib::user_data_dir().join("applications");
@@ -461,19 +440,14 @@ impl PluginManager {
                 .cmp(&b.name.to_lowercase())
                 .then_with(|| a.source.cmp(&b.source))
         });
-        self.installed_apps = apps;
+        apps
     }
 
     pub fn rescan_plugins(&mut self) {
         self.plugins.clear();
 
-        let plugin_search_dirs = [
-            self.plugins_dir.clone(),
-        ];
-
-        for search_dir in &plugin_search_dirs {
-            if let Ok(entries) = fs::read_dir(search_dir) {
-                for entry in entries.flatten() {
+        if let Ok(entries) = fs::read_dir(&self.plugins_dir) {
+            for entry in entries.flatten() {
                     let p = entry.path();
                     if p.is_dir() {
                         let manifest_file = p.join("manifest.json");
@@ -537,7 +511,7 @@ impl PluginManager {
                                                     }
                                                 } else {
                                                     let stem = a_id.split("::").last().unwrap_or(a_id);
-                                                    find_action_icon(&p, stem)
+                                                    PluginAssetContext::load(&p).find_action_icon(stem)
                                                 };
                                                 let surfs: Vec<String> = a
                                                     .get("surfaces")
@@ -583,6 +557,7 @@ impl PluginManager {
                                         }
                                     } else {
                                         let actions_dir = p.join("actions");
+                                        let icon_ctx = PluginAssetContext::load(&p);
 
                                         if actions_dir.exists() && actions_dir.is_dir() {
                                             if let Ok(act_entries) = fs::read_dir(&actions_dir) {
@@ -605,8 +580,8 @@ impl PluginManager {
                                                     let action_id = format!("{id}::{action_stem}");
                                                     let display_name = format_action_name(&action_stem);
 
-                                                    // Find candidate action icon in assets/
-                                                    let icon_str = find_action_icon(&p, &action_stem);
+                                                    // Find candidate action icon in pre-indexed assets/ (zero repeated main.py reads!)
+                                                    let icon_str = icon_ctx.find_action_icon(&action_stem);
 
                                                     // Parse interactive config rows from the action Python file
                                                     let action_py = if act_p.is_dir() {
@@ -627,30 +602,30 @@ impl PluginManager {
                                                 }
                                             }
                                         }
-                                    }
 
-                                    // Fallback if no sub-actions were parsed
-                                    if actions.is_empty() && !is_native {
-                                        if id.contains("AppLauncher") {
-                                            let icon_str = find_action_icon(&p, "action_launch");
-                                            actions.push(PluginActionInfo {
-                                                id: format!("{id}::LaunchAppAction"),
-                                                name: "Launch App".into(),
-                                                icon_name_or_file: icon_str,
-                                                config_rows: Vec::new(),
-                                                caps: None,
-                                                states: Vec::new(),
-                                            });
-                                        } else {
-                                            let icon_str = find_action_icon(&p, "action");
-                                            actions.push(PluginActionInfo {
-                                                id: format!("{id}::DefaultAction"),
-                                                name: "Execute Action".into(),
-                                                icon_name_or_file: icon_str,
-                                                config_rows: Vec::new(),
-                                                caps: None,
-                                                states: Vec::new(),
-                                            });
+                                        // Fallback if no sub-actions were parsed
+                                        if actions.is_empty() {
+                                            if id.contains("AppLauncher") {
+                                                let icon_str = icon_ctx.find_action_icon("action_launch");
+                                                actions.push(PluginActionInfo {
+                                                    id: format!("{id}::LaunchAppAction"),
+                                                    name: "Launch App".into(),
+                                                    icon_name_or_file: icon_str,
+                                                    config_rows: Vec::new(),
+                                                    caps: None,
+                                                    states: Vec::new(),
+                                                });
+                                            } else {
+                                                let icon_str = icon_ctx.find_action_icon("action");
+                                                actions.push(PluginActionInfo {
+                                                    id: format!("{id}::DefaultAction"),
+                                                    name: "Execute Action".into(),
+                                                    icon_name_or_file: icon_str,
+                                                    config_rows: Vec::new(),
+                                                    caps: None,
+                                                    states: Vec::new(),
+                                                });
+                                            }
                                         }
                                     }
 
@@ -693,10 +668,13 @@ impl PluginManager {
                 }
             }
         }
-    }
 
-    /// Sideload / Install from a local directory containing manifest.json
-    pub fn install_from_dir(&mut self, source_dir: &Path) -> Result<String, String> {
+    /// Copy and install a plugin from a local directory without holding PluginManager locks
+    /// (safe to run on a background worker thread).
+    pub fn copy_plugin_from_dir(
+        plugins_dir: &Path,
+        source_dir: &Path,
+    ) -> Result<InstalledPluginSummary, String> {
         let manifest = source_dir.join("manifest.json");
         if !manifest.exists() {
             return Err("Selected folder does not contain a valid manifest.json".into());
@@ -704,17 +682,61 @@ impl PluginManager {
 
         let data = fs::read_to_string(&manifest).map_err(|e| e.to_string())?;
         let json: serde_json::Value = serde_json::from_str(&data).map_err(|e| e.to_string())?;
-        let id = json.get("id").and_then(|v| v.as_str()).unwrap_or("custom_plugin");
+        let fallback_id = source_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("custom_plugin");
+        let id = json
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback_id)
+            .trim()
+            .to_string();
+        let name = json
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&id)
+            .trim()
+            .to_string();
+        let version = json
+            .get("version")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("1.0.0")
+            .trim()
+            .to_string();
+        let author = json
+            .get("author")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let thumb_rel = json
+            .get("thumbnail")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string());
 
-        let dest = self.plugins_dir.join(id);
+        let dest = plugins_dir.join(&id);
         let _ = fs::remove_dir_all(&dest);
 
         // Copy directory recursively
         Self::copy_dir_all(source_dir, &dest).map_err(|e| format!("Failed to copy plugin: {e}"))?;
         Self::run_plugin_install_hook(&dest);
+        let thumbnail_path = thumb_rel
+            .map(|rel| dest.join(rel))
+            .filter(|p| p.is_file())
+            .map(|p| p.to_string_lossy().to_string());
 
-        self.rescan_plugins();
-        Ok(id.to_string())
+        Ok(InstalledPluginSummary {
+            id,
+            name,
+            version,
+            author,
+            thumbnail_path,
+        })
     }
 
     /// Extract and install a plugin from a local `.zip` archive without holding PluginManager locks
@@ -855,14 +877,6 @@ impl PluginManager {
         })
     }
 
-    /// Sideload / Install a plugin from a local `.zip` archive
-    #[allow(dead_code)]
-    pub fn install_from_zip(&mut self, zip_path: &Path) -> Result<String, String> {
-        let summary = Self::extract_plugin_zip(&self.plugins_dir, zip_path)?;
-        self.rescan_plugins();
-        Ok(summary.id)
-    }
-
     /// Download & Extract a plugin directly from a remote zip archive URL without touching UI or plugin state
     pub fn download_and_extract_plugin(plugins_dir: &Path, id: &str, download_url: &str) -> Result<(), String> {
         let url = download_url.trim();
@@ -994,13 +1008,6 @@ impl PluginManager {
         }
     }
 
-    /// Download & Install a plugin directly from a zip archive URL (e.g. GitHub release or main branch)
-    pub fn install_from_url(&mut self, id: &str, download_url: &str) -> Result<String, String> {
-        Self::download_and_extract_plugin(&self.plugins_dir, id, download_url)?;
-        self.rescan_plugins();
-        Ok(id.to_string())
-    }
-
     pub fn uninstall_plugin(&mut self, plugin_id: &str) -> Result<(), String> {
         self.bridge.uninstall_plugin(plugin_id);
         let dest = self.plugins_dir.join(plugin_id);
@@ -1014,7 +1021,9 @@ impl PluginManager {
         if let Ok(mut lock) = self.plugin_has_settings.lock() {
             lock.remove(plugin_id);
         }
-        self.rescan_plugins();
+        if let Ok(mut lock) = self.plugin_init_errors.lock() {
+            lock.remove(plugin_id);
+        }
         Ok(())
     }
 
@@ -1182,8 +1191,8 @@ impl PluginManager {
             }
         }
 
-        // 6. Fallback: check find_action_icon
-        let icon_path = find_action_icon(&plugin.path, action_stem);
+        // 6. Fallback: check PluginAssetContext::find_action_icon
+        let icon_path = PluginAssetContext::load(&plugin.path).find_action_icon(action_stem);
         if std::path::Path::new(&icon_path).exists() {
             vec![create_state_appearance(&display_title, Some(icon_path))]
         } else {
@@ -1320,32 +1329,60 @@ fn to_kebab_case(s: &str) -> String {
     result
 }
 
-fn find_action_icon(plugin_dir: &Path, action_stem: &str) -> String {
-    let assets = plugin_dir.join("assets");
-    if !assets.exists() {
-        return "system-run-symbolic".into();
+/// Pre-loaded per-plugin asset listing and `main.py` contents so `rescan_plugins()` reads
+/// each plugin's files once instead of O(N_actions) repeated reads & stat() probes.
+struct PluginAssetContext {
+    assets_dir: PathBuf,
+    asset_files: std::collections::HashSet<String>,
+    main_py_content: Option<String>,
+}
+
+impl PluginAssetContext {
+    fn load(plugin_dir: &Path) -> Self {
+        let assets_dir = plugin_dir.join("assets");
+        let mut asset_files = std::collections::HashSet::new();
+        if let Ok(entries) = fs::read_dir(&assets_dir) {
+            for e in entries.flatten() {
+                if let Some(name) = e.file_name().to_str() {
+                    asset_files.insert(name.to_string());
+                }
+            }
+        }
+        let main_py_content = if !asset_files.is_empty() {
+            fs::read_to_string(plugin_dir.join("main.py")).ok()
+        } else {
+            None
+        };
+        Self {
+            assets_dir,
+            asset_files,
+            main_py_content,
+        }
     }
 
-    // 1. Priority: Extract author-declared ActionHolder icon directly from main.py if present
-    let main_py = plugin_dir.join("main.py");
-    if main_py.exists() {
-        if let Ok(content) = fs::read_to_string(&main_py) {
+    fn find_action_icon(&self, action_stem: &str) -> String {
+        if self.asset_files.is_empty() {
+            return "system-run-symbolic".into();
+        }
+
+        // 1. Priority: Extract author-declared ActionHolder icon directly from main.py if present
+        if let Some(ref content) = self.main_py_content {
             if let Some(pos) = content.find(action_stem) {
                 let slice = &content[pos..content.len().min(pos + 600)];
                 for line in slice.lines().take(15) {
                     if line.contains("icon=") || line.contains("assets") {
                         for ext in &[".png", ".svg", ".jpg", ".jpeg"] {
                             if let Some(end) = line.find(ext) {
-                                let start = line[..end].rfind(|c: char| c == '/' || c == '"' || c == '\'').map_or(0, |idx| idx + 1);
+                                let start = line[..end]
+                                    .rfind(|c: char| c == '/' || c == '"' || c == '\'')
+                                    .map_or(0, |idx| idx + 1);
                                 let icon_filename = &line[start..end + ext.len()];
-                                if !icon_filename.is_empty() 
-                                    && !icon_filename.contains("thumbnail") 
-                                    && !icon_filename.contains("banner") 
+                                if !icon_filename.is_empty()
+                                    && !icon_filename.contains("thumbnail")
+                                    && !icon_filename.contains("banner")
+                                    && self.asset_files.contains(icon_filename)
                                 {
-                                    let cand = assets.join(icon_filename);
-                                    if cand.exists() {
-                                        return cand.to_string_lossy().to_string();
-                                    }
+                                    return self.assets_dir.join(icon_filename).to_string_lossy().to_string();
                                 }
                             }
                         }
@@ -1353,67 +1390,48 @@ fn find_action_icon(plugin_dir: &Path, action_stem: &str) -> String {
                 }
             }
         }
-    }
 
-    let clean = action_stem.trim_end_matches("Action").trim_end_matches(".py");
-    let snake = to_snake_case(clean);
-    let kebab = to_kebab_case(clean);
-    let raw_stem_lower = action_stem.to_lowercase();
+        let clean = action_stem.trim_end_matches("Action").trim_end_matches(".py");
+        let snake = to_snake_case(clean);
+        let kebab = to_kebab_case(clean);
+        let raw_stem_lower = action_stem.to_lowercase();
 
-    // 2. Author patterns in order of precedence
-    let mut candidate_filenames = Vec::new();
+        let candidates = [
+            format!("action-{kebab}.png"),
+            format!("action-{kebab}.svg"),
+            format!("action_{snake}.png"),
+            format!("action_{snake}.svg"),
+            format!("{snake}_action.png"),
+            format!("{snake}_action.svg"),
+            format!("{snake}.png"),
+            format!("{snake}.svg"),
+            format!("{kebab}.png"),
+            format!("{kebab}.svg"),
+            format!("{action_stem}.png"),
+            format!("{raw_stem_lower}.png"),
+            format!("{clean}.png"),
+            format!("{}.png", clean.to_lowercase()),
+            "action.png".into(),
+            "action_launch.png".into(),
+        ];
 
-    // Pattern 1: action-<kebab>.png (DiscordSC standard: e.g. action-call-mixer.png, action-mute.png)
-    candidate_filenames.push(format!("action-{kebab}.png"));
-    candidate_filenames.push(format!("action-{kebab}.svg"));
-
-    // Pattern 2: action_<snake>.png
-    candidate_filenames.push(format!("action_{snake}.png"));
-    candidate_filenames.push(format!("action_{snake}.svg"));
-
-    // Pattern 3: <snake>_action.png (Govee standard: e.g. brightness_temp_action.png, scene_action.png)
-    candidate_filenames.push(format!("{snake}_action.png"));
-    candidate_filenames.push(format!("{snake}_action.svg"));
-
-    // Pattern 4: <snake>.png (OBS standard: e.g. scene.png, stream_active.png, stats.png)
-    candidate_filenames.push(format!("{snake}.png"));
-    candidate_filenames.push(format!("{snake}.svg"));
-
-    // Pattern 5: <kebab>.png
-    candidate_filenames.push(format!("{kebab}.png"));
-    candidate_filenames.push(format!("{kebab}.svg"));
-
-    // Pattern 6: Direct stem matches
-    candidate_filenames.push(format!("{action_stem}.png"));
-    candidate_filenames.push(format!("{raw_stem_lower}.png"));
-    candidate_filenames.push(format!("{clean}.png"));
-    candidate_filenames.push(format!("{}.png", clean.to_lowercase()));
-
-    // Pattern 7: Fallback action icon
-    candidate_filenames.push("action.png".into());
-    candidate_filenames.push("action_launch.png".into());
-
-    for fname in candidate_filenames {
-        // Strict blacklist: Never use wide store banners or thumbnails as action icons
-        if fname.contains("thumbnail") || fname.contains("banner") || fname.contains("preview") {
-            continue;
+        for fname in &candidates {
+            if fname.contains("thumbnail") || fname.contains("banner") || fname.contains("preview") {
+                continue;
+            }
+            if self.asset_files.contains(fname.as_str()) {
+                return self.assets_dir.join(fname).to_string_lossy().to_string();
+            }
         }
-        let candidate_path = assets.join(&fname);
-        if candidate_path.exists() {
-            return candidate_path.to_string_lossy().to_string();
-        }
-    }
 
-    // 3. Fallback to 1:1 square plugin icon if available (strictly excluding thumbnail/banner)
-    let square_icons = ["icon.png", "plugin_icon.png", "logo.png"];
-    for sq in square_icons {
-        let p = assets.join(sq);
-        if p.exists() {
-            return p.to_string_lossy().to_string();
+        for sq in ["icon.png", "plugin_icon.png", "logo.png"] {
+            if self.asset_files.contains(sq) {
+                return self.assets_dir.join(sq).to_string_lossy().to_string();
+            }
         }
-    }
 
-    "system-run-symbolic".into()
+        "system-run-symbolic".into()
+    }
 }
 
 pub fn extract_row_arg(chunk: &str, param: &str) -> Option<String> {

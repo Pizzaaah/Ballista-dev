@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 pub mod action;
 pub mod device;
 pub mod profile;

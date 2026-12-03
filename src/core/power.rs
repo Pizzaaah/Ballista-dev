@@ -144,12 +144,11 @@ impl PowerMonitor {
         variant.get::<bool>()
     }
 
-    pub fn start<F>(callback: F) -> Self
+    pub fn start<F>(initially_locked: bool, callback: F) -> Self
     where
         F: Fn(PowerEvent) + 'static,
     {
         let cb: Rc<dyn Fn(PowerEvent)> = Rc::new(callback);
-        let initially_locked = Self::query_screen_locked_now();
         let last_locked = Rc::new(Cell::new(initially_locked));
         let mut subs: Vec<gio::SignalSubscription> = Vec::new();
 
@@ -376,8 +375,10 @@ impl PowerMonitor {
         }
 
         let params = (what, "Ballista", why, "delay").to_variant();
+        let slot_async = slot.clone();
+        let what_owned = what.to_string();
 
-        match conn.call_with_unix_fd_list_sync(
+        conn.call_with_unix_fd_list(
             Some(LOGIND_BUS_NAME),
             LOGIND_OBJECT_PATH,
             LOGIND_MANAGER_IFACE,
@@ -388,25 +389,32 @@ impl PowerMonitor {
             2000,
             gio::UnixFDList::NONE,
             gio::Cancellable::NONE,
-        ) {
-            Ok((_reply, Some(fd_list))) if fd_list.length() > 0 => match fd_list.get(0) {
-                Ok(fd) => {
-                    *slot.borrow_mut() = Some(fd);
-                    tracing::debug!("Acquired systemd-logind '{what}' delay inhibitor lock");
+            move |res| match res {
+                Ok((_reply, Some(fd_list))) if fd_list.length() > 0 => match fd_list.get(0) {
+                    Ok(fd) => {
+                        *slot_async.borrow_mut() = Some(fd);
+                        tracing::debug!(
+                            "Acquired systemd-logind '{what_owned}' delay inhibitor lock"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "Failed to extract '{what_owned}' inhibitor FD from logind reply: {e}"
+                        );
+                    }
+                },
+                Ok(_) => {
+                    tracing::warn!(
+                        "systemd-logind Inhibit('{what_owned}') returned no file descriptor"
+                    );
                 }
                 Err(e) => {
                     tracing::warn!(
-                        "Failed to extract '{what}' inhibitor FD from logind reply: {e}"
+                        "Could not acquire systemd-logind '{what_owned}' delay inhibitor: {e}"
                     );
                 }
             },
-            Ok(_) => {
-                tracing::warn!("systemd-logind Inhibit('{what}') returned no file descriptor");
-            }
-            Err(e) => {
-                tracing::warn!("Could not acquire systemd-logind '{what}' delay inhibitor: {e}");
-            }
-        }
+        );
     }
 
     pub fn acquire_sleep_inhibitor(&self) {

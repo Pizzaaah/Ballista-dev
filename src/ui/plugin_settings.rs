@@ -5,7 +5,7 @@ use crate::core::PluginManager;
 use crate::ui::inspector::{hex_to_rgba, rgba_to_hex};
 use adw::prelude::*;
 use adw::{
-    ActionRow, ComboRow, EntryRow, HeaderBar, PasswordEntryRow, PreferencesGroup, PreferencesPage,
+    ActionRow, ComboRow, EntryRow, HeaderBar, PasswordEntryRow, PreferencesGroup,
     SpinRow, SwitchRow, ToolbarView, Window,
 };
 use gtk::{Box, Button, ColorDialog, ColorDialogButton, Label, Orientation, Scale, ScrolledWindow};
@@ -110,7 +110,6 @@ fn open_live_settings_dialog(
         .vexpand(true)
         .build();
 
-    let page = PreferencesPage::new();
     let group_holder = Box::new(Orientation::Vertical, 12);
     group_holder.set_margin_top(16);
     group_holder.set_margin_bottom(16);
@@ -121,11 +120,6 @@ fn open_live_settings_dialog(
     loading_lbl.add_css_class("dim-label");
     loading_lbl.set_margin_top(24);
     group_holder.append(&loading_lbl);
-
-    let custom_group = PreferencesGroup::new();
-    custom_group.set_title(group_title);
-    custom_group.set_description(Some(group_desc));
-    page.add(&custom_group);
 
     let content_wrapper = Box::new(Orientation::Vertical, 0);
     content_wrapper.append(&group_holder);
