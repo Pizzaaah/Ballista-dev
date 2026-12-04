@@ -1,7 +1,7 @@
 use super::action::KeyAction;
 use super::device::DeviceKind;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -628,6 +628,403 @@ impl Profile {
             false
         }
     }
+
+    /// Captures a self-contained, immutable snapshot of `root_folder_id` and all nested
+    /// folders reachable from it (including multi-page `folder_extra_pages` and `swipe_exit_folders`).
+    pub fn snapshot_folder_tree(&self, root_folder_id: &str) -> Option<FolderTreeSnapshot> {
+        if root_folder_id.is_empty() || !self.folders.contains_key(root_folder_id) {
+            return None;
+        }
+        let mut folders = HashMap::new();
+        let mut folder_extra_pages = HashMap::new();
+        let mut swipe_exit_folders = HashSet::new();
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+
+        visited.insert(root_folder_id.to_string());
+        queue.push_back(root_folder_id.to_string());
+
+        while let Some(fid) = queue.pop_front() {
+            let Some(first_pg) = self.folders.get(&fid) else {
+                continue;
+            };
+            folders.insert(fid.clone(), first_pg.clone());
+            if self.swipe_exit_folders.contains(&fid) {
+                swipe_exit_folders.insert(fid.clone());
+            }
+
+            let extras = self.folder_extra_pages.get(&fid).cloned().unwrap_or_default();
+            if !extras.is_empty() {
+                folder_extra_pages.insert(fid.clone(), extras.clone());
+            }
+
+            for pg in std::iter::once(first_pg).chain(extras.iter()) {
+                for act in pg
+                    .keys
+                    .values()
+                    .chain(pg.dial_actions.values())
+                    .chain(pg.touchscreen_action.iter())
+                {
+                    if let Some(child_fid) = action_folder_id(act) {
+                        if self.folders.contains_key(&child_fid) && visited.insert(child_fid.clone()) {
+                            queue.push_back(child_fid);
+                        }
+                    }
+                }
+            }
+        }
+
+        Some(FolderTreeSnapshot {
+            root_folder_id: root_folder_id.to_string(),
+            folders,
+            folder_extra_pages,
+            swipe_exit_folders,
+        })
+    }
+
+    /// Creates an app-wide clipboard entry for `action` (deep-snapshotting its entire
+    /// folder tree when `action` is a `ballista.folder` key).
+    pub fn copy_slot_action(
+        &self,
+        action: &KeyAction,
+        caps: crate::native_sdk::TargetCaps,
+    ) -> SlotClipboardEntry {
+        let folder_tree = action_folder_id(action)
+            .and_then(|fid| self.snapshot_folder_tree(&fid));
+        SlotClipboardEntry {
+            action: action.clone(),
+            caps,
+            folder_tree,
+        }
+    }
+
+    /// Materializes a ready-to-insert clone of `entry` for this profile:
+    /// - Generates a fresh `KeyAction.uuid`
+    /// - Regenerates Multi-Action `step_id`s (remapping `icon_step` / `icon_step_b`)
+    /// - Deep-clones any attached `FolderTreeSnapshot` (including multi-page & nested folders)
+    ///   with fresh folder UUIDs and fresh action/step IDs on every nested page.
+    pub fn materialize_clipboard_action(&mut self, entry: &SlotClipboardEntry) -> KeyAction {
+        let mut folder_id_map: HashMap<String, String> = HashMap::new();
+        let has_touch = self.device_kind.has_touchscreen();
+
+        if let Some(ref tree) = entry.folder_tree {
+            for old_fid in tree.folders.keys() {
+                folder_id_map.insert(old_fid.clone(), glib::uuid_string_random().to_string());
+            }
+            folder_id_map
+                .entry(tree.root_folder_id.clone())
+                .or_insert_with(|| glib::uuid_string_random().to_string());
+
+            for (old_fid, old_page_1) in &tree.folders {
+                let new_fid = folder_id_map[old_fid].clone();
+                let cloned_first =
+                    clone_page_with_fresh_ids(old_page_1, &folder_id_map, has_touch);
+                self.folders.insert(new_fid.clone(), cloned_first);
+
+                if let Some(old_extras) = tree.folder_extra_pages.get(old_fid) {
+                    if !old_extras.is_empty() {
+                        let cloned_extras: Vec<Page> = old_extras
+                            .iter()
+                            .map(|pg| clone_page_with_fresh_ids(pg, &folder_id_map, has_touch))
+                            .collect();
+                        self.folder_extra_pages.insert(new_fid.clone(), cloned_extras);
+                    }
+                }
+
+                if tree.swipe_exit_folders.contains(old_fid) {
+                    if has_touch {
+                        self.swipe_exit_folders.insert(new_fid);
+                    } else {
+                        // Target deck lacks a touch strip: restore a non-destructive Back key
+                        self.set_folder_swipe_exit(&new_fid, false);
+                    }
+                }
+            }
+        }
+
+        clone_action_with_fresh_ids(&entry.action, &folder_id_map, has_touch)
+    }
+
+    /// Safely prunes `candidate_root_id` (and any nested descendants) when no longer referenced
+    /// by any page or open folder stack entry in this profile.
+    pub fn prune_folder_tree_if_unreferenced(&mut self, candidate_root_id: &str) {
+        if candidate_root_id.is_empty() || !self.folders.contains_key(candidate_root_id) {
+            return;
+        }
+        // Collect all folder IDs reachable from top-level pages or the active folder_stack
+        let mut reachable: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+
+        for (fid, _) in &self.folder_stack {
+            if reachable.insert(fid.clone()) {
+                queue.push_back(fid.clone());
+            }
+        }
+        for pg in &self.pages {
+            for act in pg
+                .keys
+                .values()
+                .chain(pg.dial_actions.values())
+                .chain(pg.touchscreen_action.iter())
+            {
+                if let Some(fid) = action_folder_id(act) {
+                    if reachable.insert(fid.clone()) {
+                        queue.push_back(fid);
+                    }
+                }
+            }
+        }
+        while let Some(fid) = queue.pop_front() {
+            if let Some(first_pg) = self.folders.get(&fid) {
+                let extras = self.folder_extra_pages.get(&fid);
+                let extra_iter = extras.into_iter().flat_map(|v| v.iter());
+                for pg in std::iter::once(first_pg).chain(extra_iter) {
+                    for act in pg
+                        .keys
+                        .values()
+                        .chain(pg.dial_actions.values())
+                        .chain(pg.touchscreen_action.iter())
+                    {
+                        if let Some(child_fid) = action_folder_id(act) {
+                            if reachable.insert(child_fid.clone()) {
+                                queue.push_back(child_fid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if reachable.contains(candidate_root_id) {
+            return;
+        }
+
+        // BFS from `candidate_root_id` and remove only unreachable nodes in its subtree
+        let mut to_remove: HashSet<String> = HashSet::new();
+        let mut rm_queue: VecDeque<String> = VecDeque::new();
+        to_remove.insert(candidate_root_id.to_string());
+        rm_queue.push_back(candidate_root_id.to_string());
+
+        while let Some(fid) = rm_queue.pop_front() {
+            if let Some(first_pg) = self.folders.get(&fid) {
+                let extras = self.folder_extra_pages.get(&fid);
+                let extra_iter = extras.into_iter().flat_map(|v| v.iter());
+                for pg in std::iter::once(first_pg).chain(extra_iter) {
+                    for act in pg
+                        .keys
+                        .values()
+                        .chain(pg.dial_actions.values())
+                        .chain(pg.touchscreen_action.iter())
+                    {
+                        if let Some(child_fid) = action_folder_id(act) {
+                            if !reachable.contains(&child_fid) && to_remove.insert(child_fid.clone())
+                            {
+                                rm_queue.push_back(child_fid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for fid in &to_remove {
+            self.folders.remove(fid);
+            self.folder_extra_pages.remove(fid);
+            self.swipe_exit_folders.remove(fid);
+            self.folder_page_indices.remove(fid);
+        }
+    }
+}
+
+/// Snapshot of a `ballista.folder` key's entire nested folder tree captured at Copy time.
+#[derive(Debug, Clone)]
+pub struct FolderTreeSnapshot {
+    pub root_folder_id: String,
+    pub folders: HashMap<String, Page>,
+    pub folder_extra_pages: HashMap<String, Vec<Page>>,
+    pub swipe_exit_folders: HashSet<String>,
+}
+
+/// App-wide clipboard entry for copying & pasting Keys and Dials across any connected deck,
+/// profile, page, or folder.
+#[derive(Debug, Clone)]
+pub struct SlotClipboardEntry {
+    pub action: KeyAction,
+    pub caps: crate::native_sdk::TargetCaps,
+    pub folder_tree: Option<FolderTreeSnapshot>,
+}
+
+/// Returns the referenced `folder_id` if `action` is a `ballista.folder` key.
+pub fn action_folder_id(action: &KeyAction) -> Option<String> {
+    if action.action_id != "ballista.folder" {
+        return None;
+    }
+    action
+        .raw_settings
+        .get("folder_id")
+        .and_then(|v| v.as_str())
+        .or_else(|| action.parameters.get("folder_id").map(|s| s.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+/// Returns a concise, single-line user-facing label for an action (for context menus & toasts).
+pub fn action_display_label(action: &KeyAction) -> String {
+    let raw = if action.action_id == "ballista.folder" {
+        action
+            .raw_settings
+            .get("folder_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+    } else {
+        ""
+    };
+
+    let title = action.active_appearance().title.trim();
+    let name = action.action_name.trim();
+    let candidate = if !raw.is_empty() {
+        raw
+    } else if !title.is_empty() {
+        title
+    } else if !name.is_empty() {
+        name
+    } else {
+        "Action"
+    };
+
+    let single_line: String = candidate
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = single_line.chars();
+    let truncated: String = chars.by_ref().take(28).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else if truncated.is_empty() {
+        "Action".to_string()
+    } else {
+        truncated
+    }
+}
+
+fn regenerate_multi_action_steps(action: &mut KeyAction) {
+    use crate::native_sdk::plugin::MultiActionStep;
+
+    for (seq_key, icon_key) in [("steps", "icon_step"), ("steps_b", "icon_step_b")] {
+        let Some(val) = action.raw_settings.get(seq_key).cloned() else {
+            continue;
+        };
+        let Ok(mut steps) = serde_json::from_value::<Vec<MultiActionStep>>(val) else {
+            continue;
+        };
+        let mut id_map: HashMap<String, String> = HashMap::new();
+        for st in &mut steps {
+            if let MultiActionStep::PluginAction { step_id, .. } = st {
+                let new_id = MultiActionStep::generate_step_id();
+                if !step_id.is_empty() {
+                    id_map.insert(step_id.clone(), new_id.clone());
+                }
+                *step_id = new_id;
+            }
+        }
+        if let Ok(serialized) = serde_json::to_value(&steps) {
+            action.raw_settings.insert(seq_key.to_string(), serialized);
+        }
+        if let Some(old_icon_sid) = action
+            .raw_settings
+            .get(icon_key)
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+        {
+            if let Some(new_icon_sid) = id_map.get(&old_icon_sid) {
+                action.raw_settings.insert(
+                    icon_key.to_string(),
+                    serde_json::Value::String(new_icon_sid.clone()),
+                );
+            }
+        }
+        if let Some(old_icon_sid) = action.parameters.get(icon_key).cloned() {
+            if let Some(new_icon_sid) = id_map.get(&old_icon_sid) {
+                action
+                    .parameters
+                    .insert(icon_key.to_string(), new_icon_sid.clone());
+            }
+        }
+    }
+}
+
+/// Deep-clones `action` with a fresh `uuid`, fresh Multi-Action `step_id`s, and remapped
+/// `folder_id` (normalizing `slide_to_exit` when targeting a non-touchscreen deck).
+pub fn clone_action_with_fresh_ids(
+    action: &KeyAction,
+    folder_id_map: &HashMap<String, String>,
+    target_has_touchscreen: bool,
+) -> KeyAction {
+    let mut cloned = action.clone();
+    cloned.uuid = glib::uuid_string_random().to_string();
+
+    if cloned.action_id == "ballista.multi_action" {
+        regenerate_multi_action_steps(&mut cloned);
+    }
+
+    if cloned.action_id == "ballista.folder" {
+        let old_fid = action_folder_id(&cloned);
+        let new_fid = old_fid
+            .as_deref()
+            .and_then(|id| folder_id_map.get(id))
+            .cloned()
+            .unwrap_or_else(|| glib::uuid_string_random().to_string());
+        cloned.raw_settings.insert(
+            "folder_id".to_string(),
+            serde_json::Value::String(new_fid.clone()),
+        );
+        if cloned.parameters.contains_key("folder_id") {
+            cloned.parameters.insert("folder_id".to_string(), new_fid);
+        }
+        if !target_has_touchscreen {
+            cloned
+                .raw_settings
+                .insert("slide_to_exit".to_string(), serde_json::Value::Bool(false));
+        }
+    }
+
+    cloned
+}
+
+fn clone_page_with_fresh_ids(
+    page: &Page,
+    folder_id_map: &HashMap<String, String>,
+    target_has_touchscreen: bool,
+) -> Page {
+    let mut cloned = page.clone();
+    cloned.keys = page
+        .keys
+        .iter()
+        .map(|(&k, act)| {
+            (
+                k,
+                clone_action_with_fresh_ids(act, folder_id_map, target_has_touchscreen),
+            )
+        })
+        .collect();
+    cloned.dial_actions = page
+        .dial_actions
+        .iter()
+        .map(|(&d, act)| {
+            (
+                d,
+                clone_action_with_fresh_ids(act, folder_id_map, target_has_touchscreen),
+            )
+        })
+        .collect();
+    cloned.touchscreen_action = page
+        .touchscreen_action
+        .as_ref()
+        .map(|act| clone_action_with_fresh_ids(act, folder_id_map, target_has_touchscreen));
+    cloned
 }
 
 /// Persistent container for all device profiles & per-device active profile mappings.
@@ -993,5 +1390,186 @@ mod tests {
         let pg0 = prof.current_page().unwrap();
         assert_eq!(pg0.keys.get(&0).map(|a| a.action_id.as_str()), Some("test.act"));
         assert_eq!(pg0.keys.get(&1).map(|a| a.action_id.as_str()), Some("ballista.folder_back"));
+    }
+
+    #[test]
+    fn copy_and_materialize_clones_multi_action_with_fresh_ids_and_remapped_icon_steps() {
+        use crate::native_sdk::plugin::MultiActionStep;
+
+        let src_prof = Profile::new_for_device("Deck A", DeviceKind::StreamDeckXL);
+        let mut dst_prof = Profile::new_for_device("Deck B", DeviceKind::StreamDeckPlus);
+
+        let mut ma = KeyAction::new(
+            crate::native_sdk::BALLISTA_CORE_PLUGIN_ID,
+            crate::native_sdk::BALLISTA_CORE_PLUGIN_NAME,
+            "ballista.multi_action",
+            "Multi-Action",
+        );
+        ma.appearance.title = "Go Live".into();
+        let steps_a = vec![MultiActionStep::PluginAction {
+            step_id: "step_a1".into(),
+            plugin_id: "com_oparada_BallistaOBS".into(),
+            plugin_name: "OBS".into(),
+            action_id: "com_oparada_BallistaOBS::SceneAction".into(),
+            action_name: "Scene".into(),
+            icon_name: "obs".into(),
+            settings: HashMap::new(),
+        }];
+        let steps_b = vec![MultiActionStep::PluginAction {
+            step_id: "step_b1".into(),
+            plugin_id: "com_oparada_BallistaOBS".into(),
+            plugin_name: "OBS".into(),
+            action_id: "com_oparada_BallistaOBS::SceneAction".into(),
+            action_name: "Scene B".into(),
+            icon_name: "obs".into(),
+            settings: HashMap::new(),
+        }];
+        ma.raw_settings
+            .insert("steps".into(), serde_json::to_value(&steps_a).unwrap());
+        ma.raw_settings
+            .insert("steps_b".into(), serde_json::to_value(&steps_b).unwrap());
+        ma.raw_settings
+            .insert("icon_step".into(), serde_json::json!("step_a1"));
+        ma.raw_settings
+            .insert("icon_step_b".into(), serde_json::json!("step_b1"));
+
+        let entry = src_prof.copy_slot_action(&ma, crate::native_sdk::TargetCaps::KEYS_ONLY);
+        let pasted = dst_prof.materialize_clipboard_action(&entry);
+
+        assert_ne!(pasted.uuid, ma.uuid);
+        assert_eq!(pasted.appearance.title, "Go Live");
+
+        let new_a: Vec<MultiActionStep> =
+            serde_json::from_value(pasted.raw_settings["steps"].clone()).unwrap();
+        let new_b: Vec<MultiActionStep> =
+            serde_json::from_value(pasted.raw_settings["steps_b"].clone()).unwrap();
+
+        let MultiActionStep::PluginAction { step_id: new_a_id, .. } = &new_a[0] else {
+            panic!("expected PluginAction");
+        };
+        let MultiActionStep::PluginAction { step_id: new_b_id, .. } = &new_b[0] else {
+            panic!("expected PluginAction");
+        };
+        assert_ne!(new_a_id, "step_a1");
+        assert_ne!(new_b_id, "step_b1");
+        assert_eq!(
+            pasted.raw_settings.get("icon_step").and_then(|v| v.as_str()),
+            Some(new_a_id.as_str())
+        );
+        assert_eq!(
+            pasted.raw_settings.get("icon_step_b").and_then(|v| v.as_str()),
+            Some(new_b_id.as_str())
+        );
+    }
+
+    #[test]
+    fn copy_and_materialize_deep_clones_multipage_nested_folder_tree_across_devices_and_prunes() {
+        let mut src_prof = Profile::new_for_device("SD+", DeviceKind::StreamDeckPlus);
+
+        // Build Root Folder (2 pages, swipe-to-exit enabled) containing a nested Sub-Folder on Page 2
+        let mut root_key = KeyAction::new(
+            crate::native_sdk::BALLISTA_CORE_PLUGIN_ID,
+            crate::native_sdk::BALLISTA_CORE_PLUGIN_NAME,
+            "ballista.folder",
+            "Folder",
+        );
+        root_key
+            .raw_settings
+            .insert("folder_id".into(), serde_json::json!("root-f"));
+        root_key
+            .raw_settings
+            .insert("folder_name".into(), serde_json::json!("Streaming"));
+        root_key
+            .raw_settings
+            .insert("slide_to_exit".into(), serde_json::json!(true));
+        src_prof.pages[0].keys.insert(2, root_key.clone());
+
+        src_prof.enter_folder("root-f", "Streaming");
+        src_prof.set_folder_swipe_exit("root-f", true);
+        let mut leaf = KeyAction::new("com_oparada_BallistaOBS", "OBS", "Scene", "Gaming");
+        leaf.appearance.title = "Gaming".into();
+        let orig_leaf_uuid = leaf.uuid.clone();
+        src_prof.current_page_mut().unwrap().keys.insert(0, leaf);
+
+        // Add Page 2 inside root folder with a nested sub-folder key
+        assert_eq!(src_prof.add_page(), Some(1));
+        src_prof.rename_current_page("Audio");
+        let mut sub_key = KeyAction::new(
+            crate::native_sdk::BALLISTA_CORE_PLUGIN_ID,
+            crate::native_sdk::BALLISTA_CORE_PLUGIN_NAME,
+            "ballista.folder",
+            "Folder",
+        );
+        sub_key
+            .raw_settings
+            .insert("folder_id".into(), serde_json::json!("sub-f"));
+        sub_key
+            .raw_settings
+            .insert("folder_name".into(), serde_json::json!("SFX"));
+        src_prof.current_page_mut().unwrap().keys.insert(3, sub_key);
+
+        // Populate nested sub-folder
+        src_prof.enter_folder("sub-f", "SFX");
+        let sfx = KeyAction::new("test", "Test", "play", "Airhorn");
+        let orig_sfx_uuid = sfx.uuid.clone();
+        src_prof.current_page_mut().unwrap().keys.insert(1, sfx);
+        src_prof.exit_folder();
+        src_prof.exit_folder();
+
+        let entry = src_prof.copy_slot_action(&root_key, crate::native_sdk::TargetCaps::KEYS_ONLY);
+        assert!(entry.folder_tree.is_some());
+        assert_eq!(entry.folder_tree.as_ref().unwrap().folders.len(), 2);
+
+        // 1. Paste onto non-touchscreen Stream Deck XL: must deep-clone all pages + nested folder
+        // AND restore Back key non-destructively since XL has no touch strip!
+        let mut xl_prof = Profile::new_for_device("XL", DeviceKind::StreamDeckXL);
+        let pasted_xl = xl_prof.materialize_clipboard_action(&entry);
+        let xl_root_fid = action_folder_id(&pasted_xl).expect("fresh root folder_id");
+        assert_ne!(xl_root_fid, "root-f");
+        assert_eq!(
+            pasted_xl.raw_settings.get("slide_to_exit").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert!(!xl_prof.is_folder_swipe_exit(&xl_root_fid));
+        xl_prof.pages[0].keys.insert(5, pasted_xl);
+
+        xl_prof.enter_folder(&xl_root_fid, "Streaming");
+        assert_eq!(xl_prof.active_pages_len(), 2);
+        let xl_pg0 = xl_prof.current_page().unwrap();
+        // Original user action at Key 0 preserved; Back key restored non-destructively at Key 1
+        assert_eq!(xl_pg0.keys.get(&0).map(|a| a.appearance.title.as_str()), Some("Gaming"));
+        assert_ne!(xl_pg0.keys.get(&0).unwrap().uuid, orig_leaf_uuid);
+        assert_eq!(
+            xl_pg0.keys.get(&1).map(|a| a.action_id.as_str()),
+            Some("ballista.folder_back")
+        );
+
+        assert!(xl_prof.set_active_page(1));
+        assert_eq!(xl_prof.active_page_display_name(1), "Audio");
+        let xl_sub_key = xl_prof.current_page().unwrap().keys.get(&3).unwrap().clone();
+        let xl_sub_fid = action_folder_id(&xl_sub_key).expect("fresh nested folder_id");
+        assert_ne!(xl_sub_fid, "sub-f");
+
+        xl_prof.enter_folder(&xl_sub_fid, "SFX");
+        let xl_sfx = xl_prof.current_page().unwrap().keys.get(&1).unwrap();
+        assert_eq!(xl_sfx.action_name, "Airhorn");
+        assert_ne!(xl_sfx.uuid, orig_sfx_uuid);
+        xl_prof.exit_folder();
+        xl_prof.exit_folder();
+
+        // 2. Paste the same clipboard entry onto touchscreen Stream Deck + XL: swipe_exit stays enabled!
+        let mut plus_xl_prof = Profile::new_for_device("+ XL", DeviceKind::StreamDeckPlusXL);
+        let pasted_pxl = plus_xl_prof.materialize_clipboard_action(&entry);
+        let pxl_root_fid = action_folder_id(&pasted_pxl).unwrap();
+        assert_ne!(pxl_root_fid, "root-f");
+        assert_ne!(pxl_root_fid, xl_root_fid);
+        assert!(plus_xl_prof.is_folder_swipe_exit(&pxl_root_fid));
+
+        // 3. Overwriting/removing the folder key on XL & pruning cleans up both root & nested folders
+        xl_prof.pages[0].keys.remove(&5);
+        xl_prof.prune_folder_tree_if_unreferenced(&xl_root_fid);
+        assert!(!xl_prof.folders.contains_key(&xl_root_fid));
+        assert!(!xl_prof.folders.contains_key(&xl_sub_fid));
+        assert!(!xl_prof.folder_extra_pages.contains_key(&xl_root_fid));
     }
 }

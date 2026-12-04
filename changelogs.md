@@ -1,5 +1,10 @@
 # Changelogs
 
+## 0.1.12
+- Added cross-device **Copy & Paste** for Keys and Dials via both right-click context menus (`Copy`, `Paste`, `Delete` on keys, touch-strip segments, and rotary dials) and keyboard shortcuts (`Ctrl+C` / `Ctrl+V`, safely ignored while typing in text inputs).
+- Copies persist across any connected Stream Deck, profile, page, or folder, work on both empty and occupied slots with clean runtime rebinding & toast feedback, regenerate isolated Multi-Action step IDs (`icon_step` / `icon_step_b` preserved), and **deep-clone full multi-page & nested Folder trees** with automatic Back-key restoration when pasting touchscreen folders onto non-touchscreen decks.
+- Enforces Page Lock, Folder Back protection, hardware slot bounds, and `TargetCaps` surface compatibility across both built-in and external plugins, and cleanly prunes unreferenced folder trees when a folder key is overwritten or deleted.
+
 ## 0.1.11
 - Fixed live `SetFrame` plugin keys and touch-strip dials (such as OBS Studio audio sliders, active scenes, and live gauges) reverting to stale resting icons when locking/unlocking a page, renaming a page, resizing panes, or receiving state updates on a sibling slot.
 

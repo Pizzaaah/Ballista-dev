@@ -538,6 +538,22 @@ pub fn create_drag_chip_texture(icon_path: Option<&str>, icon_name: Option<&str>
 
 const SLOT_MOVE_PREFIX: &str = "ballista-slot-move:";
 
+#[derive(Debug, Clone, Default)]
+pub struct SlotContextMenuInfo {
+    pub can_copy: bool,
+    pub can_paste: bool,
+    pub paste_label: String,
+    pub paste_tooltip: Option<String>,
+    pub can_delete: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotContextCommand {
+    Copy,
+    Paste,
+    Delete,
+}
+
 #[derive(Clone, Default)]
 pub struct SlotDragMeta {
     pub has_action: bool,
@@ -772,6 +788,9 @@ pub struct Canvas {
     pub on_touch_capsule_clicked: Rc<RefCell<Option<std::boxed::Box<dyn Fn()>>>>,
     pub on_action_dropped: Rc<RefCell<Option<std::boxed::Box<dyn Fn(crate::ui::inspector::InspectorTarget, crate::ui::sidebar::SelectedAction)>>>>,
     pub on_slot_moved: Rc<RefCell<Option<std::boxed::Box<dyn Fn(crate::ui::inspector::InspectorTarget, crate::ui::inspector::InspectorTarget)>>>>,
+    pub slot_context_popover: gtk::Popover,
+    pub on_slot_context_query: Rc<RefCell<Option<std::boxed::Box<dyn Fn(crate::ui::inspector::InspectorTarget) -> SlotContextMenuInfo>>>>,
+    pub on_slot_context_command: Rc<RefCell<Option<std::boxed::Box<dyn Fn(crate::ui::inspector::InspectorTarget, SlotContextCommand)>>>>,
     pub key_drag_meta: Rc<RefCell<Vec<SlotDragMeta>>>,
     pub dial_drag_meta: Rc<RefCell<Vec<SlotDragMeta>>>,
     pub dragging_source: Rc<RefCell<Option<crate::ui::inspector::InspectorTarget>>>,
@@ -893,6 +912,18 @@ impl Canvas {
 
         let is_page_locked = Rc::new(Cell::new(false));
 
+        let slot_context_popover = gtk::Popover::new();
+        slot_context_popover.set_has_arrow(true);
+        slot_context_popover.set_autohide(true);
+        slot_context_popover.add_css_class("menu");
+        slot_context_popover.set_parent(&container);
+        let pop_cleanup = slot_context_popover.downgrade();
+        container.connect_destroy(move |_| {
+            if let Some(p) = pop_cleanup.upgrade() {
+                p.unparent();
+            }
+        });
+
         let css_provider = gtk::CssProvider::new();
         if let Some(display) = gtk::gdk::Display::default() {
             gtk::style_context_add_provider_for_display(
@@ -938,6 +969,9 @@ impl Canvas {
             on_touch_capsule_clicked: Rc::new(RefCell::new(None)),
             on_action_dropped: Rc::new(RefCell::new(None)),
             on_slot_moved: Rc::new(RefCell::new(None)),
+            slot_context_popover,
+            on_slot_context_query: Rc::new(RefCell::new(None)),
+            on_slot_context_command: Rc::new(RefCell::new(None)),
             key_drag_meta: Rc::new(RefCell::new(Vec::new())),
             dial_drag_meta: Rc::new(RefCell::new(Vec::new())),
             dragging_source: Rc::new(RefCell::new(None)),
@@ -1045,8 +1079,165 @@ impl Canvas {
         *self.on_slot_moved.borrow_mut() = Some(std::boxed::Box::new(f));
     }
 
+    pub fn set_slot_context_callbacks<Q, C>(&self, query: Q, command: C)
+    where
+        Q: Fn(crate::ui::inspector::InspectorTarget) -> SlotContextMenuInfo + 'static,
+        C: Fn(crate::ui::inspector::InspectorTarget, SlotContextCommand) + 'static,
+    {
+        *self.on_slot_context_query.borrow_mut() = Some(std::boxed::Box::new(query));
+        *self.on_slot_context_command.borrow_mut() = Some(std::boxed::Box::new(command));
+    }
+
+    fn attach_slot_context_menu<W: IsA<gtk::Widget>>(
+        &self,
+        widget: &W,
+        target: crate::ui::inspector::InspectorTarget,
+    ) {
+        let right_click = gtk::GestureClick::new();
+        right_click.set_button(3);
+        right_click.set_propagation_phase(gtk::PropagationPhase::Capture);
+
+        let container_ref = self.container.clone();
+        let popover_ref = self.slot_context_popover.clone();
+        let query_ref = self.on_slot_context_query.clone();
+        let cmd_ref = self.on_slot_context_command.clone();
+        let widget_weak = widget.upcast_ref::<gtk::Widget>().downgrade();
+
+        right_click.connect_pressed(move |gesture, _n_press, x, y| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+
+            let info = query_ref
+                .borrow()
+                .as_ref()
+                .map(|cb| cb(target))
+                .unwrap_or_default();
+
+            let pop_box = Box::new(Orientation::Vertical, 2);
+            pop_box.set_margin_top(4);
+            pop_box.set_margin_bottom(4);
+            pop_box.set_margin_start(4);
+            pop_box.set_margin_end(4);
+            pop_box.set_size_request(196, -1);
+
+            let make_row = |icon_name: &str,
+                            label_text: &str,
+                            shortcut_text: &str,
+                            sensitive: bool,
+                            tooltip: Option<&str>,
+                            destructive: bool,
+                            cmd: SlotContextCommand|
+             -> Button {
+                let row_btn = Button::new();
+                row_btn.add_css_class("flat");
+                row_btn.set_sensitive(sensitive);
+                if let Some(tip) = tooltip {
+                    row_btn.set_tooltip_text(Some(tip));
+                }
+
+                let inner = Box::new(Orientation::Horizontal, 8);
+                inner.set_margin_start(4);
+                inner.set_margin_end(4);
+
+                let icon = gtk::Image::from_icon_name(icon_name);
+                icon.set_pixel_size(14);
+                if destructive && sensitive {
+                    icon.add_css_class("error");
+                }
+
+                let title_lbl = Label::new(Some(label_text));
+                title_lbl.set_xalign(0.0);
+                title_lbl.set_hexpand(true);
+                title_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                title_lbl.set_max_width_chars(26);
+                if destructive && sensitive {
+                    title_lbl.add_css_class("error");
+                }
+
+                let key_lbl = Label::new(Some(shortcut_text));
+                key_lbl.add_css_class("dim-label");
+                key_lbl.add_css_class("caption");
+                key_lbl.set_margin_start(12);
+
+                inner.append(&icon);
+                inner.append(&title_lbl);
+                inner.append(&key_lbl);
+                row_btn.set_child(Some(&inner));
+
+                let pop_weak = popover_ref.downgrade();
+                let cmd_cb = cmd_ref.clone();
+                row_btn.connect_clicked(move |_| {
+                    if let Some(p) = pop_weak.upgrade() {
+                        p.popdown();
+                    }
+                    if let Some(ref cb) = *cmd_cb.borrow() {
+                        cb(target, cmd);
+                    }
+                });
+                row_btn
+            };
+
+            let paste_lbl = if info.paste_label.is_empty() {
+                "Paste".to_string()
+            } else {
+                info.paste_label.clone()
+            };
+
+            pop_box.append(&make_row(
+                "edit-copy-symbolic",
+                "Copy",
+                "Ctrl+C",
+                info.can_copy,
+                None,
+                false,
+                SlotContextCommand::Copy,
+            ));
+            pop_box.append(&make_row(
+                "edit-paste-symbolic",
+                &paste_lbl,
+                "Ctrl+V",
+                info.can_paste,
+                info.paste_tooltip.as_deref(),
+                false,
+                SlotContextCommand::Paste,
+            ));
+
+            let sep = gtk::Separator::new(Orientation::Horizontal);
+            sep.set_margin_top(2);
+            sep.set_margin_bottom(2);
+            pop_box.append(&sep);
+
+            pop_box.append(&make_row(
+                "user-trash-symbolic",
+                "Delete",
+                "Del",
+                info.can_delete,
+                None,
+                true,
+                SlotContextCommand::Delete,
+            ));
+
+            popover_ref.set_child(Some(&pop_box));
+
+            let pt = widget_weak
+                .upgrade()
+                .and_then(|w| {
+                    w.compute_point(
+                        &container_ref,
+                        &gtk::graphene::Point::new(x as f32, y as f32),
+                    )
+                })
+                .unwrap_or_else(|| gtk::graphene::Point::new(x as f32, y as f32));
+            let rect = gtk::gdk::Rectangle::new(pt.x().round() as i32, pt.y().round() as i32, 1, 1);
+            popover_ref.set_pointing_to(Some(&rect));
+            popover_ref.popup();
+        });
+
+        widget.add_controller(right_click);
+    }
+
     /// Rebuilds the hardware canvas layout using a single unified Grid
     pub fn build_hardware_layout(&self, kind: DeviceKind) {
+        self.slot_context_popover.popdown();
         *self.current_kind.borrow_mut() = kind;
 
         // Clear existing widgets
@@ -1501,6 +1692,7 @@ impl Canvas {
                     false
                 });
                 btn.add_controller(drop_target);
+                self.attach_slot_context_menu(&btn, crate::ui::inspector::InspectorTarget::Key(idx));
 
                 // Direct Cairo vector canvas for Ballista-native Rust actions (System Metrics, Clock, Media, etc.)
                 let native_da = DrawingArea::new();
@@ -1907,6 +2099,7 @@ impl Canvas {
                     false
                 });
                 slot_box.add_controller(drop_target);
+                self.attach_slot_context_menu(&slot_box, crate::ui::inspector::InspectorTarget::Dial(slot_idx));
 
                 touch_capsule.append(&slot_box);
                 touch_segments.push(slot_box);
@@ -2317,6 +2510,7 @@ impl Canvas {
                     }
                 });
                 da.add_controller(click);
+                self.attach_slot_context_menu(&da, crate::ui::inspector::InspectorTarget::Dial(d_idx));
 
                 // Mouse Drag Gesture (Rotates Dial)
                 let drag = gtk::GestureDrag::new();

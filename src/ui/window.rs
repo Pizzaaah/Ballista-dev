@@ -1,4 +1,4 @@
-use super::canvas::Canvas;
+use super::canvas::{Canvas, SlotContextCommand, SlotContextMenuInfo};
 use super::header::Header;
 use super::inspector::{rgba_to_hex, InspectorTarget, PropertyInspector};
 use super::settings::create_settings_window;
@@ -11,8 +11,8 @@ use crate::core::{
     TrayCommand, TrayController,
 };
 use crate::models::{
-    CloseBehavior, DeviceKind, KeyAction, KeyAppearance, Profile, ProfileStore, TextVerticalAlign,
-    WindowState,
+    action_display_label, action_folder_id, CloseBehavior, DeviceKind, KeyAction, KeyAppearance,
+    Profile, ProfileStore, SlotClipboardEntry, TextVerticalAlign, WindowState,
 };
 use crate::native_sdk::{
     BrightnessOp, ConfigChange, HostCommand, LabelPos, MultiActionStep, NativePluginHost, PageNav,
@@ -667,8 +667,20 @@ impl MainWindow {
             }
         });
 
-        toolbar_view.set_content(Some(&paned));
+        let toast_overlay = adw::ToastOverlay::new();
+        toast_overlay.set_child(Some(&paned));
+        toolbar_view.set_content(Some(&toast_overlay));
         window.set_content(Some(&toolbar_view));
+
+        let show_toast: Rc<dyn Fn(&str)> = {
+            let toast_ref = toast_overlay.clone();
+            Rc::new(move |msg: &str| {
+                let toast = adw::Toast::new(msg);
+                toast.set_timeout(2);
+                toast_ref.add_toast(toast);
+            })
+        };
+        let slot_clipboard: Rc<RefCell<Option<SlotClipboardEntry>>> = Rc::new(RefCell::new(None));
 
         // Share live Rc<RefCell<PluginManager>> with Inspector (zero deep cloning on refresh!)
         *inspector.plugin_manager.borrow_mut() = Some(plugin_manager.clone());
@@ -5837,16 +5849,19 @@ impl MainWindow {
                 m.borrow_mut()
                     .retain(|k, _| k != &scoped_slot && !k.starts_with(&stamp_prefix));
             });
-            {
+            let deleted_folder_id = {
                 let pm = pm_del_key.borrow();
+                let mut old_fid = None;
                 if let Some(old_act) = get_target_ref(&prof_del_key.borrow(), target) {
                     if old_act.action_id == "ballista.multi_action" {
                         destroy_multi_action_virtual_slots(&dkey, &slot, old_act, &pm);
                     }
+                    old_fid = action_folder_id(old_act);
                 }
                 pm.bridge.destroy_action(&scoped_slot);
                 pm.clear_live_config_rows(&scoped_slot);
-            }
+                old_fid
+            };
             {
                 let mut prof = prof_del_key.borrow_mut();
                 if let Some(page) = prof.current_page_mut() {
@@ -5855,6 +5870,9 @@ impl MainWindow {
                         InspectorTarget::Dial(d) => { page.dial_actions.remove(&d); },
                         InspectorTarget::Touchscreen => { page.touchscreen_action = None; },
                     }
+                }
+                if let Some(ref fid) = deleted_folder_id {
+                    prof.prune_folder_tree_if_unreferenced(fid);
                 }
             }
             persist_del();
@@ -5865,18 +5883,295 @@ impl MainWindow {
             Self::sync_hardware(&devs_del, *act_del.borrow(), &hw_del, &prof_del_key.borrow());
         });
 
-        // Keyboard Shortcut: Delete / BackSpace clears the highlighted Key or Dial action
+        // Cross-device Copy & Paste helpers for Keys and Dials (supports full folder trees & Multi-Actions)
+        let copy_target_slot: Rc<dyn Fn(InspectorTarget) -> bool> = {
+            let prof_cp = profile.clone();
+            let nh_cp = native_host.clone();
+            let pm_cp = plugin_manager.clone();
+            let clip_cp = slot_clipboard.clone();
+            let toast_cp = show_toast.clone();
+            Rc::new(move |target: InspectorTarget| {
+                let prof = prof_cp.borrow();
+                let act = get_target_ref(&prof, target);
+                if !can_copy_target(target, act) {
+                    return false;
+                }
+                let act = act.unwrap();
+                let caps = resolve_action_caps(&act.plugin_id, &act.action_id, &nh_cp, &pm_cp.borrow());
+                let entry = prof.copy_slot_action(act, caps);
+                let label = action_display_label(act);
+                let is_folder = act.action_id == "ballista.folder";
+                *clip_cp.borrow_mut() = Some(entry);
+                if is_folder {
+                    toast_cp(&format!("Copied folder \"{label}\""));
+                } else {
+                    toast_cp(&format!("Copied \"{label}\""));
+                }
+                true
+            })
+        };
+
+        let paste_target_slot: Rc<dyn Fn(InspectorTarget) -> bool> = {
+            let prof_ps = profile.clone();
+            let canvas_ps = canvas.clone();
+            let insp_ps = inspector.clone();
+            let hw_ps = hardware_manager.clone();
+            let devs_ps = connected_devices.clone();
+            let act_ps = active_device_idx.clone();
+            let pm_ps = plugin_manager.clone();
+            let nh_ps = native_host.clone();
+            let disp_ps = dispatch_native.clone();
+            let persist_ps = persist_profiles.clone();
+            let clip_ps = slot_clipboard.clone();
+            let toast_ps = show_toast.clone();
+
+            Rc::new(move |target: InspectorTarget| {
+                let Some(entry) = clip_ps.borrow().clone() else {
+                    return false;
+                };
+
+                let dev_kind = devs_ps
+                    .borrow()
+                    .get(*act_ps.borrow())
+                    .map(|d| d.kind)
+                    .unwrap_or_else(|| prof_ps.borrow().device_kind);
+
+                let check = {
+                    let prof = prof_ps.borrow();
+                    can_paste_target(
+                        target,
+                        dev_kind,
+                        get_target_ref(&prof, target),
+                        prof.is_current_page_locked(),
+                        Some(&entry),
+                    )
+                };
+                if let Err(reason) = check {
+                    toast_ps(reason);
+                    return false;
+                }
+
+                // 1. Cleanly tear down any existing action currently occupying the destination slot
+                let dkey = active_device_key_for(&devs_ps, &act_ps, dev_kind);
+                let slot = format_target_slot(target);
+                let scoped_slot = scoped_bridge_slot(&dkey, &slot);
+                nh_ps.destroy_slot(&dkey, &slot);
+                let stamp_prefix = format!("{scoped_slot}#s");
+                BRIDGE_MEDIA_STAMPS.with(|m| {
+                    m.borrow_mut()
+                        .retain(|k, _| k != &scoped_slot && !k.starts_with(&stamp_prefix));
+                });
+
+                let (old_folder_id, old_was_gif) = {
+                    let pm = pm_ps.borrow();
+                    let prof = prof_ps.borrow();
+                    let old_act = get_target_ref(&prof, target);
+                    let mut old_fid = None;
+                    let mut was_gif = false;
+                    if let Some(old) = old_act {
+                        if old.action_id == "ballista.multi_action" {
+                            destroy_multi_action_virtual_slots(&dkey, &slot, old, &pm);
+                        }
+                        old_fid = action_folder_id(old);
+                        was_gif = old
+                            .active_appearance()
+                            .icon_path
+                            .as_deref()
+                            .map(|p| p.to_lowercase().ends_with(".gif"))
+                            .unwrap_or(false);
+                    }
+                    pm.bridge.destroy_action(&scoped_slot);
+                    pm.clear_live_config_rows(&scoped_slot);
+                    (old_fid, was_gif)
+                };
+
+                // 2. Materialize cloned action (fresh UUID, fresh Multi-Action step IDs, deep-cloned folder tree)
+                let pasted_clone = {
+                    let mut prof = prof_ps.borrow_mut();
+                    let pasted = prof.materialize_clipboard_action(&entry);
+                    let clone_for_rebind = pasted.clone();
+                    if let Some(page) = prof.current_page_mut() {
+                        match target {
+                            InspectorTarget::Key(k) => {
+                                page.keys.insert(k, pasted);
+                            }
+                            InspectorTarget::Dial(d) => {
+                                page.dial_actions.insert(d, pasted);
+                            }
+                            InspectorTarget::Touchscreen => {}
+                        }
+                    }
+                    if let Some(ref old_fid) = old_folder_id {
+                        prof.prune_folder_tree_if_unreferenced(old_fid);
+                    }
+                    clone_for_rebind
+                };
+
+                // 3. Rebind live native or external plugin runtime on the destination device
+                if nh_ps.is_native_plugin(&pasted_clone.plugin_id) {
+                    let emitted = {
+                        let prof = prof_ps.borrow();
+                        prof.current_page()
+                            .map(|pg| nh_ps.sync_page(&dkey, pg))
+                            .unwrap_or_default()
+                    };
+                    for (s, cmds) in emitted {
+                        let upd = nh_ps.get_slot_settings(&dkey, &s);
+                        disp_ps(dkey.clone(), s, cmds, upd);
+                    }
+                    if pasted_clone.action_id == "ballista.multi_action" {
+                        sync_multi_action_virtual_slots(&dkey, &slot, &pasted_clone, &pm_ps.borrow());
+                    }
+                } else if !pasted_clone.plugin_id.is_empty() && pasted_clone.plugin_id != "system" {
+                    pm_ps.borrow().bridge.create_action(
+                        &scoped_slot,
+                        &pasted_clone.plugin_id,
+                        &pasted_clone.action_id,
+                        pasted_clone.merged_settings_json(),
+                    );
+                }
+
+                // 4. Select destination slot, refresh UI, persist profiles.json, and push to hardware
+                insp_ps.set_target(target);
+                match target {
+                    InspectorTarget::Key(k) => canvas_ps.select_key(k),
+                    InspectorTarget::Dial(d) => canvas_ps.select_dial_and_touch(d),
+                    InspectorTarget::Touchscreen => canvas_ps.select_touchscreen_panoramic(),
+                }
+                let prof = prof_ps.borrow();
+                canvas_ps.render_profile_page(&prof);
+                insp_ps.set_key_action(get_target_ref(&prof, target));
+                drop(prof);
+                persist_ps();
+                if old_was_gif {
+                    Self::sync_hardware(&devs_ps, *act_ps.borrow(), &hw_ps, &prof_ps.borrow());
+                } else {
+                    Self::sync_hardware_target(
+                        &devs_ps,
+                        *act_ps.borrow(),
+                        &hw_ps,
+                        &prof_ps.borrow(),
+                        target,
+                    );
+                }
+
+                let label = action_display_label(&pasted_clone);
+                if pasted_clone.action_id == "ballista.folder" {
+                    toast_ps(&format!("Pasted folder \"{label}\""));
+                } else {
+                    toast_ps(&format!("Pasted \"{label}\""));
+                }
+                true
+            })
+        };
+
+        // Wire Right-Click Context Menu on Canvas Keys, Touch Strip Segments, and Rotary Dials
+        {
+            let prof_ctx = profile.clone();
+            let canvas_ctx = canvas.clone();
+            let insp_ctx = inspector.clone();
+            let devs_ctx = connected_devices.clone();
+            let act_ctx = active_device_idx.clone();
+            let clip_ctx = slot_clipboard.clone();
+
+            let copy_ctx = copy_target_slot.clone();
+            let paste_ctx = paste_target_slot.clone();
+            let insp_ctx_cmd = inspector.clone();
+
+            canvas.set_slot_context_callbacks(
+                move |target| {
+                    // Highlight & inspect the right-clicked slot cleanly so context target is unmistakable
+                    let prev_target = *insp_ctx.current_target.borrow();
+                    canvas_ctx.container.grab_focus();
+                    if prev_target != target {
+                        insp_ctx.set_target(target);
+                        match target {
+                            InspectorTarget::Key(k) => canvas_ctx.select_key(k),
+                            InspectorTarget::Dial(d) => canvas_ctx.select_dial_and_touch(d),
+                            InspectorTarget::Touchscreen => canvas_ctx.select_touchscreen_panoramic(),
+                        }
+                    }
+
+                    let dev_kind = devs_ctx
+                        .borrow()
+                        .get(*act_ctx.borrow())
+                        .map(|d| d.kind)
+                        .unwrap_or_else(|| prof_ctx.borrow().device_kind);
+                    let prof = prof_ctx.borrow();
+                    let dest_act = get_target_ref(&prof, target);
+                    if prev_target != target {
+                        insp_ctx.set_key_action(dest_act);
+                    }
+
+                    let locked = prof.is_current_page_locked();
+                    let clip_b = clip_ctx.borrow();
+                    let paste_check =
+                        can_paste_target(target, dev_kind, dest_act, locked, clip_b.as_ref());
+                    let paste_label = match clip_b.as_ref() {
+                        Some(entry) => {
+                            format!("Paste \"{}\"", action_display_label(&entry.action))
+                        }
+                        None => "Paste".to_string(),
+                    };
+                    let paste_tooltip = match (&paste_check, clip_b.as_ref()) {
+                        (Err(reason), Some(_)) => Some((*reason).to_string()),
+                        _ => None,
+                    };
+
+                    SlotContextMenuInfo {
+                        can_copy: can_copy_target(target, dest_act),
+                        can_paste: paste_check.is_ok(),
+                        paste_label,
+                        paste_tooltip,
+                        can_delete: !locked && can_keyboard_delete_target(target, dest_act),
+                    }
+                },
+                move |target, cmd| match cmd {
+                    SlotContextCommand::Copy => {
+                        copy_ctx(target);
+                    }
+                    SlotContextCommand::Paste => {
+                        paste_ctx(target);
+                    }
+                    SlotContextCommand::Delete => {
+                        insp_ctx_cmd.set_target(target);
+                        if insp_ctx_cmd.delete_button.is_sensitive() {
+                            insp_ctx_cmd.delete_button.emit_clicked();
+                        }
+                    }
+                },
+            );
+        }
+
+        // Keyboard Shortcuts: Ctrl+C Copy, Ctrl+V Paste, and Delete / BackSpace for the highlighted Key or Dial
         // (safely ignored whenever any text entry / spinbox / search field has keyboard focus)
         {
             let key_ctrl = gtk::EventControllerKey::new();
             let win_kb = window.clone();
             let insp_kb = inspector.clone();
             let prof_kb = profile.clone();
+            let copy_kb = copy_target_slot.clone();
+            let paste_kb = paste_target_slot.clone();
             key_ctrl.connect_key_pressed(move |_ctrl, keyval, _keycode, state| {
-                if !is_delete_shortcut(keyval, state) || is_text_input_focused(&win_kb) {
+                if is_text_input_focused(&win_kb) {
                     return glib::Propagation::Proceed;
                 }
                 let target = *insp_kb.current_target.borrow();
+                if is_copy_shortcut(keyval, state) {
+                    if copy_kb(target) {
+                        return glib::Propagation::Stop;
+                    }
+                    return glib::Propagation::Proceed;
+                }
+                if is_paste_shortcut(keyval, state) {
+                    if paste_kb(target) {
+                        return glib::Propagation::Stop;
+                    }
+                    return glib::Propagation::Proceed;
+                }
+                if !is_delete_shortcut(keyval, state) {
+                    return glib::Propagation::Proceed;
+                }
                 let eligible = {
                     let prof = prof_kb.borrow();
                     !prof.is_current_page_locked()
@@ -6989,6 +7284,105 @@ pub fn resolve_possible_ellipsis_path(path_str: &str) -> String {
     path_str.to_string()
 }
 
+fn resolve_action_caps(
+    plugin_id: &str,
+    action_id: &str,
+    nh: &NativePluginHost,
+    pm: &PluginManager,
+) -> crate::native_sdk::TargetCaps {
+    if nh.is_native_plugin(plugin_id) {
+        return nh.action_caps(plugin_id, action_id);
+    }
+    pm.plugins
+        .get(plugin_id)
+        .and_then(|p| p.actions.iter().find(|a| a.id == action_id))
+        .and_then(|a| a.caps)
+        .unwrap_or(crate::native_sdk::TargetCaps::KEYS_AND_DIALS)
+}
+
+fn is_copy_shortcut(keyval: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
+    let blocked_mods = gtk::gdk::ModifierType::ALT_MASK
+        | gtk::gdk::ModifierType::SUPER_MASK
+        | gtk::gdk::ModifierType::META_MASK
+        | gtk::gdk::ModifierType::SHIFT_MASK;
+    state.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+        && !state.intersects(blocked_mods)
+        && matches!(keyval, gtk::gdk::Key::c | gtk::gdk::Key::C)
+}
+
+fn is_paste_shortcut(keyval: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
+    let blocked_mods = gtk::gdk::ModifierType::ALT_MASK
+        | gtk::gdk::ModifierType::SUPER_MASK
+        | gtk::gdk::ModifierType::META_MASK
+        | gtk::gdk::ModifierType::SHIFT_MASK;
+    state.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+        && !state.intersects(blocked_mods)
+        && matches!(keyval, gtk::gdk::Key::v | gtk::gdk::Key::V)
+}
+
+fn can_copy_target(target: InspectorTarget, action: Option<&KeyAction>) -> bool {
+    if !matches!(target, InspectorTarget::Key(_) | InspectorTarget::Dial(_)) {
+        return false;
+    }
+    match action {
+        Some(act) => act.action_id != "ballista.folder_back",
+        None => false,
+    }
+}
+
+fn can_paste_target(
+    target: InspectorTarget,
+    device_kind: DeviceKind,
+    dest_action: Option<&KeyAction>,
+    page_locked: bool,
+    clipboard: Option<&SlotClipboardEntry>,
+) -> Result<(), &'static str> {
+    let surface = match target {
+        InspectorTarget::Key(k) => {
+            if k >= device_kind.total_keys() {
+                return Err("Selected key is not available on this device");
+            }
+            crate::native_sdk::SlotSurface::Key
+        }
+        InspectorTarget::Dial(d) => {
+            if d >= device_kind.dial_count() {
+                return Err("Selected dial is not available on this device");
+            }
+            crate::native_sdk::SlotSurface::Dial
+        }
+        InspectorTarget::Touchscreen => {
+            return Err("Paste is only supported on keys and dials");
+        }
+    };
+
+    let Some(entry) = clipboard else {
+        return Err("Nothing copied yet");
+    };
+    if page_locked {
+        return Err("Page is locked");
+    }
+    if dest_action
+        .map(|a| a.action_id == "ballista.folder_back")
+        .unwrap_or(false)
+    {
+        return Err("Folder Back key cannot be overwritten");
+    }
+    if !entry.caps.supports(surface) {
+        return match surface {
+            crate::native_sdk::SlotSurface::Dial => {
+                Err("This action can only be placed on a Key")
+            }
+            crate::native_sdk::SlotSurface::Key => {
+                Err("This action can only be placed on a Dial")
+            }
+            crate::native_sdk::SlotSurface::Touchscreen => {
+                Err("This action is not supported on this surface")
+            }
+        };
+    }
+    Ok(())
+}
+
 fn is_delete_shortcut(keyval: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
     let blocked_mods = gtk::gdk::ModifierType::CONTROL_MASK
         | gtk::gdk::ModifierType::ALT_MASK
@@ -7087,5 +7481,138 @@ mod keyboard_delete_tests {
         // Live SetState(0) flips back to Unmuted
         vis.current_state = 0;
         assert_eq!(vis.active_media(), (Some("/tmp/unmuted.png".into()), Some(100)));
+    }
+
+    #[test]
+    fn copy_and_paste_shortcuts_respect_modifiers() {
+        let ctrl = gtk::gdk::ModifierType::CONTROL_MASK;
+        let none = gtk::gdk::ModifierType::empty();
+        assert!(is_copy_shortcut(gtk::gdk::Key::c, ctrl));
+        assert!(is_copy_shortcut(gtk::gdk::Key::C, ctrl));
+        assert!(!is_copy_shortcut(gtk::gdk::Key::c, none));
+        assert!(!is_copy_shortcut(
+            gtk::gdk::Key::c,
+            ctrl | gtk::gdk::ModifierType::SHIFT_MASK
+        ));
+        assert!(!is_copy_shortcut(
+            gtk::gdk::Key::c,
+            ctrl | gtk::gdk::ModifierType::ALT_MASK
+        ));
+
+        assert!(is_paste_shortcut(gtk::gdk::Key::v, ctrl));
+        assert!(is_paste_shortcut(gtk::gdk::Key::V, ctrl));
+        assert!(!is_paste_shortcut(gtk::gdk::Key::v, none));
+        assert!(!is_paste_shortcut(
+            gtk::gdk::Key::v,
+            ctrl | gtk::gdk::ModifierType::SHIFT_MASK
+        ));
+    }
+
+    #[test]
+    fn copy_and_paste_target_rules_support_occupied_and_empty_and_enforce_guards() {
+        let prof = Profile::new_for_device("Src", DeviceKind::StreamDeckXL);
+        let obs_scene = KeyAction::new(
+            "com_oparada_BallistaOBS",
+            "OBS Studio",
+            "com_oparada_BallistaOBS::SceneAction",
+            "Scene",
+        );
+        let folder_back = KeyAction::new("ballista", "Ballista", "ballista.folder_back", "Back");
+        let existing_key = KeyAction::new("test", "Test", "existing", "Old");
+
+        // Copy rules
+        assert!(can_copy_target(InspectorTarget::Key(0), Some(&obs_scene)));
+        assert!(can_copy_target(InspectorTarget::Dial(1), Some(&obs_scene)));
+        assert!(!can_copy_target(InspectorTarget::Key(0), None));
+        assert!(!can_copy_target(InspectorTarget::Key(0), Some(&folder_back)));
+        assert!(!can_copy_target(InspectorTarget::Touchscreen, Some(&obs_scene)));
+
+        let dual_clip = prof.copy_slot_action(&obs_scene, crate::native_sdk::TargetCaps::KEYS_AND_DIALS);
+        let key_only_clip = prof.copy_slot_action(&obs_scene, crate::native_sdk::TargetCaps::KEYS_ONLY);
+        let dial_only_clip = prof.copy_slot_action(&obs_scene, crate::native_sdk::TargetCaps::DIALS_ONLY);
+
+        // Paste succeeds on both EMPTY and OCCUPIED keys and dials across devices
+        assert!(can_paste_target(
+            InspectorTarget::Key(3),
+            DeviceKind::StreamDeckPlus,
+            None,
+            false,
+            Some(&dual_clip),
+        )
+        .is_ok());
+        assert!(can_paste_target(
+            InspectorTarget::Key(3),
+            DeviceKind::StreamDeckPlus,
+            Some(&existing_key),
+            false,
+            Some(&dual_clip),
+        )
+        .is_ok());
+        assert!(can_paste_target(
+            InspectorTarget::Dial(2),
+            DeviceKind::StreamDeckPlus,
+            Some(&existing_key),
+            false,
+            Some(&dual_clip),
+        )
+        .is_ok());
+
+        // Guards: locked page, folder_back, TargetCaps exclusivity, device bounds, empty clipboard
+        assert!(can_paste_target(
+            InspectorTarget::Key(0),
+            DeviceKind::StreamDeckPlus,
+            None,
+            true,
+            Some(&dual_clip),
+        )
+        .is_err());
+        assert!(can_paste_target(
+            InspectorTarget::Key(0),
+            DeviceKind::StreamDeckPlus,
+            Some(&folder_back),
+            false,
+            Some(&dual_clip),
+        )
+        .is_err());
+        assert!(can_paste_target(
+            InspectorTarget::Dial(0),
+            DeviceKind::StreamDeckPlus,
+            None,
+            false,
+            Some(&key_only_clip),
+        )
+        .is_err());
+        assert!(can_paste_target(
+            InspectorTarget::Key(0),
+            DeviceKind::StreamDeckPlus,
+            None,
+            false,
+            Some(&dial_only_clip),
+        )
+        .is_err());
+        assert!(can_paste_target(
+            InspectorTarget::Key(25),
+            DeviceKind::StreamDeckPlus,
+            None,
+            false,
+            Some(&dual_clip),
+        )
+        .is_err());
+        assert!(can_paste_target(
+            InspectorTarget::Dial(0),
+            DeviceKind::StreamDeckXL,
+            None,
+            false,
+            Some(&dual_clip),
+        )
+        .is_err());
+        assert!(can_paste_target(
+            InspectorTarget::Key(0),
+            DeviceKind::StreamDeckXL,
+            None,
+            false,
+            None,
+        )
+        .is_err());
     }
 }
