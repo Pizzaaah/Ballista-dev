@@ -1,5 +1,8 @@
 # Changelogs
 
+## 0.1.11
+- Fixed live `SetFrame` plugin keys and touch-strip dials (such as OBS Studio audio sliders, active scenes, and live gauges) reverting to stale resting icons when locking/unlocking a page, renaming a page, resizing panes, or receiving state updates on a sibling slot.
+
 ## 0.1.10
 - Fixed **Stream Deck + XL** partial touchscreen dial updates (`0x02 0x0C`) not rendering on hardware: removed the incorrect coordinate swap/inversion in the USB HID packet header so partial `200×100` dial updates send unrotated logical coordinates per Elgato's official Stream Deck + XL HID specification (while keeping the 90° CCW JPEG payload rotation).
 - Switched **Stream Deck + XL** full-strip (`1200×100`) touchscreen uploads to Elgato's dedicated `0x02 0x0B` (*Update Window Image*) command and added HID packet regression tests covering all 6 Plus XL dial segments, Plus XL full-strip updates, and Stream Deck + compatibility.

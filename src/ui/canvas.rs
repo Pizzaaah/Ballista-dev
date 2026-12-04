@@ -713,6 +713,29 @@ impl Default for KeyLabelSlotState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LiveFrameGuard {
+    action_uuid: String,
+    current_state: usize,
+    custom_icon_override: bool,
+    icon_path: Option<String>,
+    icon_stamp: Option<(u128, u64, u64)>,
+    icon_name: Option<String>,
+    icon_scale: u32,
+}
+
+fn should_preserve_live_frame(
+    same_page: bool,
+    current_sig: Option<&str>,
+    prev_guard: Option<&LiveFrameGuard>,
+    cur_guard: &LiveFrameGuard,
+) -> bool {
+    same_page
+        && current_sig == Some("__live_frame__")
+        && !cur_guard.custom_icon_override
+        && prev_guard == Some(cur_guard)
+}
+
 pub struct Canvas {
     pub container: Box,
     pub folder_bar_box: Box,
@@ -761,6 +784,9 @@ pub struct Canvas {
     pub last_css: Rc<RefCell<String>>,
     pub key_visual_sigs: Rc<RefCell<Vec<Option<String>>>>,
     pub touch_visual_sigs: Rc<RefCell<Vec<Option<String>>>>,
+    key_live_guards: Rc<RefCell<Vec<Option<LiveFrameGuard>>>>,
+    touch_live_guards: Rc<RefCell<Vec<Option<LiveFrameGuard>>>>,
+    last_rendered_page_key: Rc<RefCell<String>>,
     pub touch_wallpaper_sig: Rc<RefCell<Option<String>>>,
     pub page_pill_box: Box,
     pub page_chips_box: Box,
@@ -924,6 +950,9 @@ impl Canvas {
             last_css: Rc::new(RefCell::new(String::new())),
             key_visual_sigs: Rc::new(RefCell::new(Vec::new())),
             touch_visual_sigs: Rc::new(RefCell::new(Vec::new())),
+            key_live_guards: Rc::new(RefCell::new(Vec::new())),
+            touch_live_guards: Rc::new(RefCell::new(Vec::new())),
+            last_rendered_page_key: Rc::new(RefCell::new(String::new())),
             touch_wallpaper_sig: Rc::new(RefCell::new(None)),
             page_pill_box,
             page_chips_box,
@@ -1039,6 +1068,9 @@ impl Canvas {
         self.key_icons.borrow_mut().clear();
         self.key_visual_sigs.borrow_mut().clear();
         self.touch_visual_sigs.borrow_mut().clear();
+        self.key_live_guards.borrow_mut().clear();
+        self.touch_live_guards.borrow_mut().clear();
+        self.last_rendered_page_key.borrow_mut().clear();
         *self.touch_wallpaper_sig.borrow_mut() = None;
         self.last_css.borrow_mut().clear();
         for (_, src) in self.active_ui_animations.borrow_mut().drain() {
@@ -2867,7 +2899,21 @@ impl Canvas {
             if key_sigs.len() != keys.len() {
                 key_sigs.resize(keys.len(), None);
             }
+            let mut key_guards = self.key_live_guards.borrow_mut();
+            if key_guards.len() != keys.len() {
+                key_guards.resize(keys.len(), None);
+            }
             let active_dkey = self.active_device_key.borrow().clone();
+            let folder_ids: Vec<&str> = profile.folder_stack.iter().map(|(id, _)| id.as_str()).collect();
+            let page_key = format!("{}|{}|{}|{:?}", active_dkey, profile.id, cur_idx, folder_ids);
+            let same_page = {
+                let mut prev = self.last_rendered_page_key.borrow_mut();
+                let is_same = *prev == page_key;
+                if !is_same {
+                    *prev = page_key;
+                }
+                is_same
+            };
 
             // 1. Primary LCD Keys
             for (idx, _btn) in keys.iter().enumerate() {
@@ -2972,6 +3018,7 @@ impl Canvas {
 
                     if let Some(icon) = icons.get(idx) {
                         if show_native_canvas {
+                            key_guards[idx] = None;
                             if key_sigs[idx].as_deref() != Some("native") {
                                 if let Some(src) = self.active_ui_animations.borrow_mut().remove(&idx) {
                                     src.remove();
@@ -3010,111 +3057,133 @@ impl Canvas {
                                 }
                             }
 
-                            let desired_sig = if let Some(p) = icon_path {
-                                Some(format!("p:{p}:{:?}:{:?}:{icon_sz}:{pad}", file_content_stamp(p), icon_name))
-                            } else if let Some(n) = icon_name {
-                                Some(format!("n:{n}:{icon_sz}:{pad}"))
-                            } else {
-                                None
+                            let icon_stamp = icon_path.and_then(file_content_stamp);
+                            let cur_guard = LiveFrameGuard {
+                                action_uuid: action.uuid.clone(),
+                                current_state: action.current_state,
+                                custom_icon_override: app.custom_icon_override,
+                                icon_path: icon_path.map(|s| s.to_string()),
+                                icon_stamp,
+                                icon_name: icon_name.map(|s| s.to_string()),
+                                icon_scale: app.icon_scale,
                             };
 
-                            if key_sigs[idx] != desired_sig {
-                                if let Some(src) = self.active_ui_animations.borrow_mut().remove(&idx) {
-                                    src.remove();
-                                }
-                                icon.set_content_fit(gtk::ContentFit::Contain);
-                                icon.set_margin_start(pad);
-                                icon.set_margin_end(pad);
-                                icon.set_margin_top(pad);
-                                icon.set_margin_bottom(pad);
-                                icon.set_size_request(-1, -1);
+                            if should_preserve_live_frame(
+                                same_page,
+                                key_sigs[idx].as_deref(),
+                                key_guards[idx].as_ref(),
+                                &cur_guard,
+                            ) {
+                                // Keep active live SetFrame GPU texture intact across same-page redraws
+                                // (e.g. Lock/Unlock, page rename, pane resize, or sibling slot SetState).
+                            } else {
+                                let desired_sig = if let Some(p) = icon_path {
+                                    Some(format!("p:{p}:{:?}:{:?}:{icon_sz}:{pad}", icon_stamp, icon_name))
+                                } else if let Some(n) = icon_name {
+                                    Some(format!("n:{n}:{icon_sz}:{pad}"))
+                                } else {
+                                    None
+                                };
 
-                                if let Some(path) = icon_path {
-                                    if path.to_lowercase().ends_with(".gif") && std::path::Path::new(path).exists() {
-                                        // 1. Immediately show first frame with zero UI hitch
-                                        if let Some(texture) = create_rounded_texture(path, icon_sz, icon_sz, 11.0, true) {
-                                            icon.set_paintable(Some(&texture));
-                                            icon.set_visible(true);
-                                        }
+                                if key_sigs[idx] != desired_sig {
+                                    if let Some(src) = self.active_ui_animations.borrow_mut().remove(&idx) {
+                                        src.remove();
+                                    }
+                                    icon.set_content_fit(gtk::ContentFit::Contain);
+                                    icon.set_margin_start(pad);
+                                    icon.set_margin_end(pad);
+                                    icon.set_margin_top(pad);
+                                    icon.set_margin_bottom(pad);
+                                    icon.set_size_request(-1, -1);
 
-                                        // 2. Decode animation frames in background thread via async_channel
-                                        let (sender, receiver) = async_channel::bounded::<Vec<crate::core::animation::RawGifFrame>>(1);
-                                        let pic_clone = icon.clone();
-                                        let active_anims = self.active_ui_animations.clone();
-                                        let sigs_check = self.key_visual_sigs.clone();
-                                        let expected_sig = desired_sig.clone();
-                                        let key_idx = idx;
+                                    if let Some(path) = icon_path {
+                                        if path.to_lowercase().ends_with(".gif") && std::path::Path::new(path).exists() {
+                                            // 1. Immediately show first frame with zero UI hitch
+                                            if let Some(texture) = create_rounded_texture(path, icon_sz, icon_sz, 11.0, true) {
+                                                icon.set_paintable(Some(&texture));
+                                                icon.set_visible(true);
+                                            }
 
-                                        glib::spawn_future_local(async move {
-                                            if let Ok(raw_frames) = receiver.recv().await {
-                                                // Drop stale decode if user switched pages or reassigned this key
-                                                if sigs_check.borrow().get(key_idx) != Some(&expected_sig) {
-                                                    return;
-                                                }
-                                                if raw_frames.len() > 1 {
-                                                    use gtk::prelude::Cast;
-                                                    let mut textures: Vec<(gtk::gdk::Texture, u32)> = Vec::with_capacity(raw_frames.len());
-                                                    for f in raw_frames {
-                                                        let bytes = glib::Bytes::from_owned(f.rgba);
-                                                        let texture = gtk::gdk::MemoryTexture::new(
-                                                            f.width as i32,
-                                                            f.height as i32,
-                                                            gtk::gdk::MemoryFormat::R8g8b8a8,
-                                                            &bytes,
-                                                            (f.width * 4) as usize,
-                                                        );
-                                                        textures.push((texture.upcast(), f.delay_ms));
+                                            // 2. Decode animation frames in background thread via async_channel
+                                            let (sender, receiver) = async_channel::bounded::<Vec<crate::core::animation::RawGifFrame>>(1);
+                                            let pic_clone = icon.clone();
+                                            let active_anims = self.active_ui_animations.clone();
+                                            let sigs_check = self.key_visual_sigs.clone();
+                                            let expected_sig = desired_sig.clone();
+                                            let key_idx = idx;
+
+                                            glib::spawn_future_local(async move {
+                                                if let Ok(raw_frames) = receiver.recv().await {
+                                                    // Drop stale decode if user switched pages or reassigned this key
+                                                    if sigs_check.borrow().get(key_idx) != Some(&expected_sig) {
+                                                        return;
                                                     }
-
-                                                    let frames_rc = std::rc::Rc::new(textures);
-                                                    let frame_idx = std::rc::Rc::new(std::cell::Cell::new(0));
-                                                    let delay = frames_rc[0].1.max(50);
-
-                                                    let pic_anim = pic_clone.clone();
-                                                    let frames_anim = frames_rc.clone();
-                                                    let idx_anim = frame_idx.clone();
-
-                                                    let source_id = glib::timeout_add_local(
-                                                        std::time::Duration::from_millis(delay as u64),
-                                                        move || {
-                                                            // Zero GUI animations while minimized to tray / hidden
-                                                            if !pic_anim.is_mapped() {
-                                                                return glib::ControlFlow::Continue;
-                                                            }
-                                                            let next_i = (idx_anim.get() + 1) % frames_anim.len();
-                                                            idx_anim.set(next_i);
-                                                            pic_anim.set_paintable(Some(&frames_anim[next_i].0));
-                                                            glib::ControlFlow::Continue
+                                                    if raw_frames.len() > 1 {
+                                                        use gtk::prelude::Cast;
+                                                        let mut textures: Vec<(gtk::gdk::Texture, u32)> = Vec::with_capacity(raw_frames.len());
+                                                        for f in raw_frames {
+                                                            let bytes = glib::Bytes::from_owned(f.rgba);
+                                                            let texture = gtk::gdk::MemoryTexture::new(
+                                                                f.width as i32,
+                                                                f.height as i32,
+                                                                gtk::gdk::MemoryFormat::R8g8b8a8,
+                                                                &bytes,
+                                                                (f.width * 4) as usize,
+                                                            );
+                                                            textures.push((texture.upcast(), f.delay_ms));
                                                         }
-                                                    );
 
-                                                    if let Some(old) = active_anims.borrow_mut().insert(key_idx, source_id) {
-                                                        old.remove();
+                                                        let frames_rc = std::rc::Rc::new(textures);
+                                                        let frame_idx = std::rc::Rc::new(std::cell::Cell::new(0));
+                                                        let delay = frames_rc[0].1.max(50);
+
+                                                        let pic_anim = pic_clone.clone();
+                                                        let frames_anim = frames_rc.clone();
+                                                        let idx_anim = frame_idx.clone();
+
+                                                        let source_id = glib::timeout_add_local(
+                                                            std::time::Duration::from_millis(delay as u64),
+                                                            move || {
+                                                                // Zero GUI animations while minimized to tray / hidden
+                                                                if !pic_anim.is_mapped() {
+                                                                    return glib::ControlFlow::Continue;
+                                                                }
+                                                                let next_i = (idx_anim.get() + 1) % frames_anim.len();
+                                                                idx_anim.set(next_i);
+                                                                pic_anim.set_paintable(Some(&frames_anim[next_i].0));
+                                                                glib::ControlFlow::Continue
+                                                            }
+                                                        );
+
+                                                        if let Some(old) = active_anims.borrow_mut().insert(key_idx, source_id) {
+                                                            old.remove();
+                                                        }
                                                     }
                                                 }
-                                            }
-                                        });
+                                            });
 
-                                        let path_clone = path.to_string();
-                                        let dim = icon_sz as u32;
-                                        std::thread::spawn(move || {
-                                            if let Some(raw_frames) = crate::core::animation::GifAnimation::load_key_gif_raw(&path_clone, dim, 11.0) {
-                                                let _ = sender.send_blocking(raw_frames);
-                                            }
-                                        });
-                                    } else if let Some(paintable) = lookup_icon_paintable(Some(path), icon_name, icon_sz, 11.0) {
+                                            let path_clone = path.to_string();
+                                            let dim = icon_sz as u32;
+                                            std::thread::spawn(move || {
+                                                if let Some(raw_frames) = crate::core::animation::GifAnimation::load_key_gif_raw(&path_clone, dim, 11.0) {
+                                                    let _ = sender.send_blocking(raw_frames);
+                                                }
+                                            });
+                                        } else if let Some(paintable) = lookup_icon_paintable(Some(path), icon_name, icon_sz, 11.0) {
+                                            icon.set_paintable(Some(&paintable));
+                                            icon.set_visible(true);
+                                        } else {
+                                            icon.set_visible(false);
+                                        }
+                                    } else if let Some(paintable) = lookup_icon_paintable(None, icon_name, icon_sz, 11.0) {
                                         icon.set_paintable(Some(&paintable));
                                         icon.set_visible(true);
                                     } else {
                                         icon.set_visible(false);
                                     }
-                                } else if let Some(paintable) = lookup_icon_paintable(None, icon_name, icon_sz, 11.0) {
-                                    icon.set_paintable(Some(&paintable));
-                                    icon.set_visible(true);
-                                } else {
-                                    icon.set_visible(false);
+                                    key_sigs[idx] = desired_sig;
                                 }
-                                key_sigs[idx] = desired_sig;
+                                key_guards[idx] = Some(cur_guard);
                             }
                         }
                     }
@@ -3126,6 +3195,7 @@ impl Canvas {
                     ));
                 } else {
                     key_meta[idx] = SlotDragMeta::default();
+                    key_guards[idx] = None;
                     if key_sigs[idx].is_some() {
                         if let Some(src) = self.active_ui_animations.borrow_mut().remove(&idx) {
                             src.remove();
@@ -3255,6 +3325,10 @@ impl Canvas {
             if touch_sigs.len() != touch_segs.len() {
                 touch_sigs.resize(touch_segs.len(), None);
             }
+            let mut touch_guards = self.touch_live_guards.borrow_mut();
+            if touch_guards.len() != touch_segs.len() {
+                touch_guards.resize(touch_segs.len(), None);
+            }
 
             // Layer 2 (Top): Dial Actions ALWAYS render on top of the Touch Strip wallpaper/background
             {
@@ -3306,6 +3380,7 @@ impl Canvas {
 
                         if let Some(icon) = touch_icons.get(idx) {
                             if show_native_touch {
+                                touch_guards[idx] = None;
                                 touch_sigs[idx] = Some("native".to_string());
                                 icon.set_visible(false);
                             } else {
@@ -3323,41 +3398,62 @@ impl Canvas {
                                         _ => None,
                                     });
 
-                                let desired_touch_sig = if let Some(p) = icon_path {
-                                    Some(format!("p:{p}:{:?}:{:?}:{target_w}x{target_h}:{}", file_content_stamp(p), icon_name, app.icon_scale))
-                                } else if let Some(n) = icon_name {
-                                    Some(format!("n:{n}:{target_w}x{target_h}:{}", app.icon_scale))
-                                } else {
-                                    None
+                                let icon_stamp = icon_path.and_then(file_content_stamp);
+                                let cur_guard = LiveFrameGuard {
+                                    action_uuid: action.uuid.clone(),
+                                    current_state: action.current_state,
+                                    custom_icon_override: app.custom_icon_override,
+                                    icon_path: icon_path.map(|s| s.to_string()),
+                                    icon_stamp,
+                                    icon_name: icon_name.map(|s| s.to_string()),
+                                    icon_scale: app.icon_scale,
                                 };
 
-                                if touch_sigs[idx] != desired_touch_sig {
-                                    if let Some(paintable) = lookup_rect_paintable(icon_path, icon_name, target_w, target_h, 0.0) {
-                                        let aspect = paintable.intrinsic_aspect_ratio();
-                                        let is_dial_card = (1.80..=2.20).contains(&aspect);
-                                        icon.set_paintable(Some(&paintable));
-                                        if app.icon_scale < 100 {
-                                            icon.set_content_fit(gtk::ContentFit::Contain);
-                                            icon.set_halign(gtk::Align::Center);
-                                            icon.set_valign(gtk::Align::Center);
-                                            icon.set_size_request(target_w, target_h);
-                                        } else {
-                                            // True 2:1 dial cards fill edge-to-edge (eliminating sub-pixel rounding gaps);
-                                            // square icons preserve their natural aspect ratio cleanly.
-                                            icon.set_content_fit(if is_dial_card {
-                                                gtk::ContentFit::Fill
-                                            } else {
-                                                gtk::ContentFit::Contain
-                                            });
-                                            icon.set_halign(gtk::Align::Fill);
-                                            icon.set_valign(gtk::Align::Fill);
-                                            icon.set_size_request(-1, -1);
-                                        }
-                                        icon.set_visible(true);
+                                if should_preserve_live_frame(
+                                    same_page,
+                                    touch_sigs[idx].as_deref(),
+                                    touch_guards[idx].as_ref(),
+                                    &cur_guard,
+                                ) {
+                                    // Keep active live SetFrame touch-strip texture intact across same-page redraws
+                                } else {
+                                    let desired_touch_sig = if let Some(p) = icon_path {
+                                        Some(format!("p:{p}:{:?}:{:?}:{target_w}x{target_h}:{}", icon_stamp, icon_name, app.icon_scale))
+                                    } else if let Some(n) = icon_name {
+                                        Some(format!("n:{n}:{target_w}x{target_h}:{}", app.icon_scale))
                                     } else {
-                                        icon.set_visible(false);
+                                        None
+                                    };
+
+                                    if touch_sigs[idx] != desired_touch_sig {
+                                        if let Some(paintable) = lookup_rect_paintable(icon_path, icon_name, target_w, target_h, 0.0) {
+                                            let aspect = paintable.intrinsic_aspect_ratio();
+                                            let is_dial_card = (1.80..=2.20).contains(&aspect);
+                                            icon.set_paintable(Some(&paintable));
+                                            if app.icon_scale < 100 {
+                                                icon.set_content_fit(gtk::ContentFit::Contain);
+                                                icon.set_halign(gtk::Align::Center);
+                                                icon.set_valign(gtk::Align::Center);
+                                                icon.set_size_request(target_w, target_h);
+                                            } else {
+                                                // True 2:1 dial cards fill edge-to-edge (eliminating sub-pixel rounding gaps);
+                                                // square icons preserve their natural aspect ratio cleanly.
+                                                icon.set_content_fit(if is_dial_card {
+                                                    gtk::ContentFit::Fill
+                                                } else {
+                                                    gtk::ContentFit::Contain
+                                                });
+                                                icon.set_halign(gtk::Align::Fill);
+                                                icon.set_valign(gtk::Align::Fill);
+                                                icon.set_size_request(-1, -1);
+                                            }
+                                            icon.set_visible(true);
+                                        } else {
+                                            icon.set_visible(false);
+                                        }
+                                        touch_sigs[idx] = desired_touch_sig;
                                     }
-                                    touch_sigs[idx] = desired_touch_sig;
+                                    touch_guards[idx] = Some(cur_guard);
                                 }
                             }
                         }
@@ -3373,6 +3469,7 @@ impl Canvas {
                         ));
                     } else {
                         touch_sigs[idx] = None;
+                        touch_guards[idx] = None;
                         if let Some(nda) = touch_native_canvases.get(idx) {
                             nda.set_visible(false);
                         }
@@ -3490,5 +3587,77 @@ impl Canvas {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_frame_guard_preserves_textures_across_same_page_redraws_only() {
+        let base = LiveFrameGuard {
+            action_uuid: "obs-dial-0".into(),
+            current_state: 0,
+            custom_icon_override: false,
+            icon_path: Some("/tmp/obs_dial_0.png".into()),
+            icon_stamp: Some((1000, 123, 1)),
+            icon_name: None,
+            icon_scale: 100,
+        };
+
+        // Same page, active live frame, identical action/resting PNG -> MUST preserve live texture
+        assert!(should_preserve_live_frame(
+            true,
+            Some("__live_frame__"),
+            Some(&base),
+            &base,
+        ));
+
+        // Page/folder/profile switch -> MUST NOT preserve (must paint new page)
+        assert!(!should_preserve_live_frame(
+            false,
+            Some("__live_frame__"),
+            Some(&base),
+            &base,
+        ));
+
+        // Not currently holding a live frame -> MUST render normally
+        assert!(!should_preserve_live_frame(
+            true,
+            Some("p:/tmp/obs_dial_0.png"),
+            Some(&base),
+            &base,
+        ));
+
+        // User set a custom icon override -> MUST replace live frame with custom icon
+        let mut custom = base.clone();
+        custom.custom_icon_override = true;
+        assert!(!should_preserve_live_frame(
+            true,
+            Some("__live_frame__"),
+            Some(&base),
+            &custom,
+        ));
+
+        // New SetMedia PNG arrived on disk (mtime/size stamp changed) -> MUST render new resting PNG
+        let mut updated_media = base.clone();
+        updated_media.icon_stamp = Some((1001, 456, 2));
+        assert!(!should_preserve_live_frame(
+            true,
+            Some("__live_frame__"),
+            Some(&base),
+            &updated_media,
+        ));
+
+        // Action reassigned / swapped (UUID changed) -> MUST NOT keep old live frame
+        let mut swapped = base.clone();
+        swapped.action_uuid = "other-action".into();
+        assert!(!should_preserve_live_frame(
+            true,
+            Some("__live_frame__"),
+            Some(&base),
+            &swapped,
+        ));
     }
 }
