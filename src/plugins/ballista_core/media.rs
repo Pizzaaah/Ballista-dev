@@ -1,6 +1,4 @@
-use crate::core::hardware::draw_single_line_key_label;
 use crate::core::plugin_bridge::BridgeConfigRow;
-use crate::models::TextVerticalAlign;
 use crate::native_sdk::plugin::{
     make_row, ActionContext, BallistaAction, ConfigChange, ConfigContext, HostCommand, LabelPos,
     SlotSurface,
@@ -9,8 +7,9 @@ use crate::plugins::ballista_core::system_metrics::{draw_cairo_text, parse_hex};
 use gio::prelude::*;
 use glib::VariantTy;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -174,7 +173,7 @@ impl MprisService {
                                 guard.art_in_flight.remove(&url);
                                 if let Some(art) = decoded {
                                     guard.art_failed_at.remove(&url);
-                                    if guard.art_cache.len() > 24 {
+                                    if guard.art_cache.len() > 16 {
                                         guard.art_cache.clear();
                                     }
                                     guard.art_cache.insert(url, art);
@@ -308,6 +307,178 @@ pub fn trigger_mpris_action(action_name: &str) {
     MprisService::global().invoke_transport("Auto (Active Player)", method);
 }
 
+static NEXT_MEDIA_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GridTileEntry {
+    instance_id: u64,
+    player_pref: String,
+    show_art: bool,
+    accent_color: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StitchedTileInfo {
+    pub master_key: usize,
+    pub tile_col: usize,
+    pub tile_row: usize,
+    pub span_cols: usize,
+    pub span_rows: usize,
+    pub is_master: bool,
+    pub master_player_pref: String,
+    pub master_show_art: bool,
+    pub master_accent_color: String,
+}
+
+#[derive(Default)]
+struct DeviceGridState {
+    grid_rows: usize,
+    grid_cols: usize,
+    tiles: HashMap<usize, GridTileEntry>,
+    computed: HashMap<usize, StitchedTileInfo>,
+    version: u64,
+}
+
+impl DeviceGridState {
+    fn recompute(&mut self) {
+        let mut next: HashMap<usize, StitchedTileInfo> = HashMap::new();
+        if self.grid_rows >= 2 && self.grid_cols >= 2 && self.tiles.len() >= 4 {
+            let mut claimed: HashSet<usize> = HashSet::new();
+            // Greedy largest-square detection (3x3 before 2x2), scanning top-left to bottom-right
+            for n in [3usize, 2usize] {
+                if n > self.grid_rows || n > self.grid_cols {
+                    continue;
+                }
+                for r in 0..=(self.grid_rows - n) {
+                    for c in 0..=(self.grid_cols - n) {
+                        let mut all_free = true;
+                        'check: for dr in 0..n {
+                            for dc in 0..n {
+                                let idx = (r + dr) * self.grid_cols + (c + dc);
+                                if !self.tiles.contains_key(&idx) || claimed.contains(&idx) {
+                                    all_free = false;
+                                    break 'check;
+                                }
+                            }
+                        }
+                        if all_free {
+                            let master_key = r * self.grid_cols + c;
+                            let master_entry = self.tiles[&master_key].clone();
+                            for dr in 0..n {
+                                for dc in 0..n {
+                                    let idx = (r + dr) * self.grid_cols + (c + dc);
+                                    claimed.insert(idx);
+                                    next.insert(
+                                        idx,
+                                        StitchedTileInfo {
+                                            master_key,
+                                            tile_col: dc,
+                                            tile_row: dr,
+                                            span_cols: n,
+                                            span_rows: n,
+                                            is_master: idx == master_key,
+                                            master_player_pref: master_entry.player_pref.clone(),
+                                            master_show_art: master_entry.show_art,
+                                            master_accent_color: master_entry.accent_color.clone(),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self.computed != next {
+            self.computed = next;
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+}
+
+/// Process-wide per-device registry of active `Track Info` Media keys that opt into auto-stitching.
+/// Detects adjacent 2x2 and 3x3 key squares automatically and lets the top-left master key
+/// govern player selection, album art visibility, and accent color for all stitched tiles.
+struct TrackInfoGridRegistry {
+    devices: Mutex<HashMap<String, DeviceGridState>>,
+}
+
+static TRACK_INFO_GRID_REGISTRY: OnceLock<TrackInfoGridRegistry> = OnceLock::new();
+
+fn grid_registry() -> &'static TrackInfoGridRegistry {
+    TRACK_INFO_GRID_REGISTRY.get_or_init(|| TrackInfoGridRegistry {
+        devices: Mutex::new(HashMap::new()),
+    })
+}
+
+impl TrackInfoGridRegistry {
+    fn upsert(
+        &self,
+        device_key: &str,
+        key_idx: usize,
+        grid_rows: usize,
+        grid_cols: usize,
+        entry: GridTileEntry,
+    ) {
+        if device_key.is_empty() {
+            return;
+        }
+        let mut guard = self.devices.lock().unwrap();
+        let dev = guard.entry(device_key.to_string()).or_default();
+        let dims_changed = dev.grid_rows != grid_rows || dev.grid_cols != grid_cols;
+        let entry_changed = dev.tiles.get(&key_idx) != Some(&entry);
+        if dims_changed || entry_changed {
+            dev.grid_rows = grid_rows;
+            dev.grid_cols = grid_cols;
+            dev.tiles.insert(key_idx, entry);
+            dev.recompute();
+            // Always bump version when an active tile changes so master-setting edits propagate in <=250ms
+            dev.version = dev.version.wrapping_add(1);
+        }
+    }
+
+    fn remove(&self, device_key: &str, key_idx: usize, instance_id: u64) {
+        if device_key.is_empty() {
+            return;
+        }
+        let mut guard = self.devices.lock().unwrap();
+        let Some(dev) = guard.get_mut(device_key) else {
+            return;
+        };
+        if dev.tiles.get(&key_idx).map(|e| e.instance_id) == Some(instance_id) {
+            dev.tiles.remove(&key_idx);
+            dev.recompute();
+            dev.version = dev.version.wrapping_add(1);
+            if dev.tiles.is_empty() {
+                guard.remove(device_key);
+            }
+        }
+    }
+
+    fn lookup(&self, device_key: &str, key_idx: usize) -> (Option<StitchedTileInfo>, u64) {
+        if device_key.is_empty() {
+            return (None, 0);
+        }
+        let guard = self.devices.lock().unwrap();
+        match guard.get(device_key) {
+            Some(dev) => (dev.computed.get(&key_idx).cloned(), dev.version),
+            None => (None, 0),
+        }
+    }
+
+    fn version(&self, device_key: &str) -> u64 {
+        if device_key.is_empty() {
+            return 0;
+        }
+        let guard = self.devices.lock().unwrap();
+        guard.get(device_key).map(|d| d.version).unwrap_or(0)
+    }
+}
+
+fn parse_key_slot_idx(slot: &str) -> Option<usize> {
+    slot.strip_prefix("key_")?.parse::<usize>().ok()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FlashControl {
     None,
@@ -317,14 +488,23 @@ enum FlashControl {
 }
 
 pub struct MediaAction {
+    instance_id: u64,
     surface: SlotSurface,
+    device_key: String,
+    slot_key: Option<usize>,
+    registered_device: String,
+    registered_key: Option<usize>,
     mode_idx: usize,
     dial_rotate_mode: usize, // 0 = Prev/Next Track, 1 = Volume, 2 = Seek ±5s
     dial_layout: usize,      // 0 = Full Art Backdrop, 1 = Split Cover
     show_progress: bool,
     player_pref: String,
     show_art_backdrop: bool,
+    show_track_info: bool,
+    auto_grid: bool,
     accent_color: String,
+    stitched_tile: Option<StitchedTileInfo>,
+    seen_layout_ver: u64,
     cached_player: Option<MprisPlayerInfo>,
     cached_art: Option<Arc<CachedArt>>,
     last_sig: String,
@@ -334,17 +514,34 @@ pub struct MediaAction {
     labels_cleared: bool,
 }
 
+impl Drop for MediaAction {
+    fn drop(&mut self) {
+        if let Some(k) = self.registered_key.take() {
+            grid_registry().remove(&self.registered_device, k, self.instance_id);
+        }
+    }
+}
+
 impl MediaAction {
     pub fn new() -> Self {
         Self {
+            instance_id: NEXT_MEDIA_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             surface: SlotSurface::Key,
+            device_key: String::new(),
+            slot_key: None,
+            registered_device: String::new(),
+            registered_key: None,
             mode_idx: 0,
             dial_rotate_mode: 0,
             dial_layout: 0,
             show_progress: true,
             player_pref: "Auto (Active Player)".to_string(),
             show_art_backdrop: true,
+            show_track_info: true,
+            auto_grid: true,
             accent_color: "#9146ff".to_string(),
+            stitched_tile: None,
+            seen_layout_ver: 0,
             cached_player: None,
             cached_art: None,
             last_sig: String::new(),
@@ -352,6 +549,83 @@ impl MediaAction {
             flash_control: FlashControl::None,
             flash_until: None,
             labels_cleared: false,
+        }
+    }
+
+    fn effective_player_pref(&self) -> &str {
+        if let Some(ref st) = self.stitched_tile {
+            &st.master_player_pref
+        } else {
+            &self.player_pref
+        }
+    }
+
+    fn effective_show_art(&self) -> bool {
+        if let Some(ref st) = self.stitched_tile {
+            st.master_show_art
+        } else {
+            self.show_art_backdrop
+        }
+    }
+
+    fn effective_accent_color(&self) -> &str {
+        if let Some(ref st) = self.stitched_tile {
+            &st.master_accent_color
+        } else {
+            &self.accent_color
+        }
+    }
+
+    fn sync_grid_registration(&mut self, ctx: &ActionContext) {
+        self.device_key = ctx.device_key.to_string();
+        self.slot_key = parse_key_slot_idx(ctx.slot);
+
+        let (grid_rows, grid_cols) = ctx
+            .available_decks
+            .iter()
+            .find(|d| d.device_key == ctx.device_key)
+            .map(|d| (d.grid_rows, d.grid_cols))
+            .unwrap_or((0, 0));
+
+        let eligible = self.surface == SlotSurface::Key
+            && self.mode_idx == 6
+            && self.auto_grid
+            && !self.device_key.is_empty()
+            && grid_rows >= 2
+            && grid_cols >= 2
+            && self.slot_key.is_some();
+
+        if eligible {
+            let k = self.slot_key.unwrap();
+            if let Some(prev_k) = self.registered_key {
+                if prev_k != k || self.registered_device != self.device_key {
+                    grid_registry().remove(&self.registered_device, prev_k, self.instance_id);
+                }
+            }
+            self.registered_device = self.device_key.clone();
+            self.registered_key = Some(k);
+            grid_registry().upsert(
+                &self.device_key,
+                k,
+                grid_rows,
+                grid_cols,
+                GridTileEntry {
+                    instance_id: self.instance_id,
+                    player_pref: self.player_pref.clone(),
+                    show_art: self.show_art_backdrop,
+                    accent_color: self.accent_color.clone(),
+                },
+            );
+            let (st, ver) = grid_registry().lookup(&self.device_key, k);
+            self.stitched_tile = st;
+            self.seen_layout_ver = ver;
+        } else {
+            if let Some(prev_k) = self.registered_key.take() {
+                grid_registry().remove(&self.registered_device, prev_k, self.instance_id);
+                self.registered_device.clear();
+            }
+            self.stitched_tile = None;
+            self.seen_layout_ver = grid_registry().version(&self.device_key);
         }
     }
 
@@ -367,7 +641,10 @@ impl MediaAction {
         self.show_progress = ctx.get_bool("show_progress", true);
         self.player_pref = ctx.get_str("player", "Auto (Active Player)");
         self.show_art_backdrop = ctx.get_bool("show_art", true);
+        self.show_track_info = ctx.get_bool("show_track_info", true);
+        self.auto_grid = ctx.get_bool("auto_grid", true);
         self.accent_color = ctx.get_str("accent_color", "#9146ff");
+        self.sync_grid_registration(ctx);
     }
 
     fn trigger_flash(&mut self, ctrl: FlashControl, ctx: &mut ActionContext) {
@@ -413,8 +690,27 @@ impl MediaAction {
 
     fn refresh_snapshot(&mut self, ctx: &mut ActionContext) {
         self.surface = ctx.surface;
+        let prev_stitched = self.stitched_tile.clone();
+        if self.surface == SlotSurface::Key && self.mode_idx == 6 && self.auto_grid {
+            if let Some(k) = self.slot_key.or_else(|| parse_key_slot_idx(ctx.slot)) {
+                let (st, ver) = grid_registry().lookup(&self.device_key, k);
+                self.stitched_tile = st;
+                self.seen_layout_ver = ver;
+            }
+        } else {
+            self.stitched_tile = None;
+            self.seen_layout_ver = grid_registry().version(&self.device_key);
+        }
+        if self.stitched_tile != prev_stitched {
+            ctx.push(HostCommand::RefreshConfigRows);
+        }
+
+        let eff_player = self.effective_player_pref().to_string();
+        let eff_show_art = self.effective_show_art();
+        let eff_accent = self.effective_accent_color().to_string();
+
         let svc = MprisService::global();
-        let resolved = svc.resolve_player(&self.player_pref);
+        let resolved = svc.resolve_player(&eff_player);
         let (p_opt, art_opt) = match resolved {
             Some((p, a)) => (Some(p), a),
             None => (None, None),
@@ -438,7 +734,7 @@ impl MediaAction {
         // On a Dial card, include elapsed second & flash state in signature so the progress bar ticks smoothly at 1Hz
         let sig = if self.surface == SlotSurface::Dial {
             format!(
-                "dial:{:?}:{:?}:{:?}:{:?}:{}:{}:{}:{:?}",
+                "dial:{:?}:{:?}:{:?}:{:?}:{}:{}:{}:{:?}:{}:{}:{}",
                 p_opt.as_ref().map(|p| &p.status),
                 p_opt.as_ref().map(|p| &p.title),
                 p_opt.as_ref().map(|p| &p.artist),
@@ -447,15 +743,23 @@ impl MediaAction {
                 pos_sec,
                 len_sec,
                 self.active_flash(),
+                self.dial_layout,
+                self.show_progress,
+                self.accent_color,
             )
         } else {
             format!(
-                "key:{:?}:{:?}:{:?}:{:?}:{}",
+                "key:{}:{:?}:{:?}:{:?}:{:?}:{}:{}:{}:{}:{:?}",
+                self.mode_idx,
                 p_opt.as_ref().map(|p| &p.status),
                 p_opt.as_ref().map(|p| &p.title),
                 p_opt.as_ref().map(|p| &p.artist),
                 p_opt.as_ref().map(|p| &p.art_url),
                 art_opt.is_some(),
+                eff_show_art,
+                self.show_track_info,
+                eff_accent,
+                self.stitched_tile,
             )
         };
 
@@ -464,7 +768,13 @@ impl MediaAction {
 
         if sig != self.last_sig || flash_expired {
             self.last_sig = sig;
-            if self.surface == SlotSurface::Key && self.mode_idx == 6 {
+            // Standalone 1x1 Track Info with `show_track_info = true` displays Artist (Top) & Track Name (Bottom).
+            // Stitched 2x2 / 3x3 grids always render pure unobstructed album art (zero text labels).
+            let want_labels = self.surface == SlotSurface::Key
+                && self.mode_idx == 6
+                && self.stitched_tile.is_none()
+                && self.show_track_info;
+            if want_labels {
                 self.labels_cleared = false;
                 let title = p_opt
                     .as_ref()
@@ -488,7 +798,7 @@ impl MediaAction {
                     color: Some("#ffffff".to_string()),
                 });
             } else if !self.labels_cleared {
-                // On Dial cards or non-TrackInfo keys, clear external label overlays once so custom Cairo artwork stays clean
+                // On Dial cards, non-TrackInfo keys, disabled Track Info, or stitched pure-art grids, clear label overlays cleanly
                 self.labels_cleared = true;
                 ctx.push(HostCommand::SetLabel {
                     position: LabelPos::Top,
@@ -762,7 +1072,8 @@ impl BallistaAction for MediaAction {
             5 => "Stop",
             _ => "PlayPause",
         };
-        MprisService::global().invoke_transport(&self.player_pref, method);
+        let eff_player = self.effective_player_pref().to_string();
+        MprisService::global().invoke_transport(&eff_player, method);
         if matches!(self.mode_idx, 0 | 6) {
             if let Some(ref mut p) = self.cached_player {
                 p.status = if p.status == "Playing" {
@@ -829,6 +1140,14 @@ impl BallistaAction for MediaAction {
     }
 
     fn tick_interval(&self) -> Option<Duration> {
+        if self.surface == SlotSurface::Key
+            && self.mode_idx == 6
+            && self.auto_grid
+            && !self.device_key.is_empty()
+            && grid_registry().version(&self.device_key) != self.seen_layout_ver
+        {
+            return Some(Duration::ZERO);
+        }
         Some(Duration::from_secs(1))
     }
 
@@ -894,26 +1213,100 @@ impl BallistaAction for MediaAction {
 
         // Key Mode Settings
         let mode = ctx.get_usize("mode", 0).min(MEDIA_MODES.len() - 1);
+        let auto_grid = ctx.get_bool("auto_grid", true);
+        let stitched = if mode == 6 && auto_grid {
+            parse_key_slot_idx(ctx.slot)
+                .and_then(|k| grid_registry().lookup(ctx.device_key, k).0)
+                .or_else(|| self.stitched_tile.clone())
+        } else {
+            None
+        };
+        let is_stitched = stitched.is_some();
+        let is_stitched_member = stitched.as_ref().map(|s| !s.is_master).unwrap_or(false);
+
+        let mut rows = Vec::new();
+
+        if let Some(ref st) = stitched {
+            let icon_name = if st.span_cols >= 3 {
+                "media-grid-3x3-symbolic"
+            } else {
+                "media-grid-2x2-symbolic"
+            };
+            let title = if st.is_master {
+                format!("{}×{} Album Art Grid · Master Key", st.span_cols, st.span_rows)
+            } else {
+                format!("{}×{} Album Art Grid", st.span_cols, st.span_rows)
+            };
+            let mut banner = make_row(10, "CalloutRow", &title);
+            banner.button_icon = icon_name.to_string();
+            if st.is_master {
+                banner.subtitle = format!(
+                    "Top-left master for {} stitched keys · Pure art mode.",
+                    st.span_cols * st.span_rows
+                );
+            } else {
+                banner.subtitle = format!(
+                    "Tile ({}, {}) · Manage art grid on the master key (Key {}, Top-Left).",
+                    st.tile_row + 1,
+                    st.tile_col + 1,
+                    st.master_key + 1
+                );
+                banner.button_label = "Select Master Key".to_string();
+            }
+            rows.push(banner);
+        }
 
         let mut r0 = make_row(0, "ComboRow", "Media Action");
         r0.options = MEDIA_MODES.iter().map(|s| s.to_string()).collect();
         r0.selected = mode;
+        rows.push(r0);
 
         let mut r1 = make_row(1, "ComboRow", "MPRIS Player");
         r1.options = players;
         r1.selected = player_sel;
+        r1.visible = !is_stitched_member;
+        rows.push(r1);
 
         let mut r2 = make_row(2, "SwitchRow", "Show Album Art");
         r2.active = ctx.get_bool("show_art", true);
-        r2.visible = matches!(mode, 0 | 6);
+        r2.visible = matches!(mode, 0 | 6) && !is_stitched_member;
+        rows.push(r2);
+
+        let mut r5 = make_row(5, "SwitchRow", "Show Track Info");
+        r5.active = ctx.get_bool("show_track_info", true);
+        r5.subtitle = "Display artist and track name on key".to_string();
+        r5.visible = mode == 6 && !is_stitched;
+        rows.push(r5);
+
+        let mut r6 = make_row(6, "SwitchRow", "Auto-Stitch Grid");
+        r6.active = auto_grid;
+        r6.subtitle = "Combine adjacent 2×2 or 3×3 Track Info keys into one cover".to_string();
+        r6.visible = mode == 6;
+        rows.push(r6);
 
         let mut r3 = make_row(3, "ColorRow", "Accent Color");
         r3.color = ctx.get_str("accent_color", "#9146ff");
+        r3.visible = !is_stitched_member;
+        rows.push(r3);
 
         let mut r4 = make_row(4, "ActionRow", "Live Status");
         r4.subtitle = status_summary;
+        rows.push(r4);
 
-        vec![r0, r1, r2, r3, r4]
+        rows
+    }
+
+    fn on_button_clicked(&mut self, ctx: &mut ActionContext, row_idx: usize) {
+        if ctx.surface == SlotSurface::Key && row_idx == 10 {
+            let st = parse_key_slot_idx(ctx.slot)
+                .and_then(|k| grid_registry().lookup(ctx.device_key, k).0)
+                .or_else(|| self.stitched_tile.clone());
+            if let Some(info) = st {
+                if !info.is_master {
+                    ctx.push(HostCommand::SelectSlot(format!("key_{}", info.master_key)));
+                }
+            }
+        }
     }
 
     fn on_config_changed(&mut self, ctx: &mut ActionContext, row_idx: usize, change: ConfigChange) {
@@ -974,6 +1367,16 @@ impl BallistaAction for MediaAction {
                         ctx.set_setting("accent_color", json!(col));
                     }
                 }
+                5 => {
+                    if let Some(act) = change.active {
+                        ctx.set_setting("show_track_info", json!(act));
+                    }
+                }
+                6 => {
+                    if let Some(act) = change.active {
+                        ctx.set_setting("auto_grid", json!(act));
+                    }
+                }
                 _ => {}
             }
         }
@@ -1005,35 +1408,89 @@ impl BallistaAction for MediaAction {
             return true;
         }
 
-        let (ar, ag, ab) = parse_hex(&self.accent_color).unwrap_or((0.569, 0.275, 1.0));
+        let (ar, ag, ab) = parse_hex(self.effective_accent_color()).unwrap_or((0.569, 0.275, 1.0));
         let is_playing = self
             .cached_player
             .as_ref()
             .map(|p| p.status == "Playing")
             .unwrap_or(false);
 
+        // Auto-Stitched 2x2 / 3x3 Track Info Grid: pure edge-to-edge album art (zero text, zero scrim)
+        if self.mode_idx == 6 {
+            if let Some(ref st) = self.stitched_tile {
+                let grid_w = w * st.span_cols as f64;
+                let grid_h = h * st.span_rows as f64;
+                let ox = -(st.tile_col as f64) * w;
+                let oy = -(st.tile_row as f64) * h;
+
+                let _ = cr.save();
+                cr.rectangle(0.0, 0.0, w, h);
+                cr.clip();
+                cr.translate(ox, oy);
+
+                if st.master_show_art {
+                    if let Some(ref art) = self.cached_art {
+                        paint_cached_art(cr, art, 0.0, 0.0, grid_w, grid_h, 0.0);
+                        let _ = cr.restore();
+                        return true;
+                    }
+                }
+
+                // Cohesive centered vinyl-inspired placeholder spanning the full 2x2 / 3x3 grid when idle or art unavailable
+                let gcx = grid_w / 2.0;
+                let gcy = grid_h / 2.0;
+                let min_gd = grid_w.min(grid_h);
+                let disc_r = min_gd * 0.34;
+                cr.set_source_rgba(ar, ag, ab, 0.20);
+                cr.arc(gcx, gcy, disc_r, 0.0, 2.0 * std::f64::consts::PI);
+                let _ = cr.fill();
+                cr.set_source_rgba(ar, ag, ab, 0.45);
+                cr.set_line_width((min_gd * 0.014).clamp(1.5, 4.0));
+                cr.arc(gcx, gcy, disc_r, 0.0, 2.0 * std::f64::consts::PI);
+                let _ = cr.stroke();
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
+                cr.set_line_width((min_gd * 0.010).clamp(1.0, 2.5));
+                cr.arc(gcx, gcy, disc_r * 0.68, 0.0, 2.0 * std::f64::consts::PI);
+                let _ = cr.stroke();
+                draw_transport_glyph(
+                    cr,
+                    gcx,
+                    gcy,
+                    min_gd * 0.12,
+                    0,
+                    is_playing,
+                    (0.94, 0.94, 1.0),
+                );
+                let _ = cr.restore();
+                return true;
+            }
+        }
+
         // Square Key Rendering (album art backdrop only when enabled and available)
         let want_art = matches!(self.mode_idx, 0 | 6) && self.show_art_backdrop;
         if want_art {
             if let Some(ref art) = self.cached_art {
                 paint_cached_art(cr, art, 0.0, 0.0, w, h, 0.0);
-                let scrim = cairo::LinearGradient::new(0.0, 0.0, 0.0, h);
-                if self.mode_idx == 6 {
-                    scrim.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.45);
-                    scrim.add_color_stop_rgba(0.45, 0.0, 0.0, 0.0, 0.10);
-                    scrim.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.78);
-                } else {
-                    scrim.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.48);
-                    scrim.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.62);
+                // Omit dark scrim on 1x1 Track Info when Track Info text is disabled so album art stays pure and bright
+                if self.mode_idx == 0 || self.show_track_info {
+                    let scrim = cairo::LinearGradient::new(0.0, 0.0, 0.0, h);
+                    if self.mode_idx == 6 {
+                        scrim.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.50);
+                        scrim.add_color_stop_rgba(0.45, 0.0, 0.0, 0.0, 0.10);
+                        scrim.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.78);
+                    } else {
+                        scrim.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.48);
+                        scrim.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.62);
+                    }
+                    let _ = cr.set_source(&scrim);
+                    cr.rectangle(0.0, 0.0, w, h);
+                    let _ = cr.fill();
                 }
-                let _ = cr.set_source(&scrim);
-                cr.rectangle(0.0, 0.0, w, h);
-                let _ = cr.fill();
             }
         }
 
         if self.mode_idx == 6 {
-            if self.cached_art.is_none() {
+            if !want_art || self.cached_art.is_none() {
                 let min_d = w.min(h);
                 cr.set_source_rgba(ar, ag, ab, 0.22);
                 cr.arc(w / 2.0, h / 2.0, min_d * 0.28, 0.0, 2.0 * std::f64::consts::PI);
@@ -1046,19 +1503,6 @@ impl BallistaAction for MediaAction {
                     0,
                     is_playing,
                     (0.92, 0.92, 0.98),
-                );
-            }
-            if self.cached_player.is_none() {
-                let _ = draw_single_line_key_label(
-                    cr,
-                    w,
-                    h,
-                    "No Media",
-                    TextVerticalAlign::Bottom,
-                    "Cantarell",
-                    11,
-                    "#a1a1aa",
-                    0.0,
                 );
             }
             return true;
@@ -1489,7 +1933,7 @@ fn prune_album_art_cache(dir: &std::path::Path, max_entries: usize) {
 }
 
 /// Fetches album art from `file://`, `http://` (e.g. local Music Assistant), or `https://`
-/// and decodes it to a crisp 200x200 premultiplied BGRA32 buffer for direct Cairo painting.
+/// and decodes it to a crisp 480x480 premultiplied BGRA32 buffer (supersampled for 1x1, 2x2, and 3x3 key grids).
 fn fetch_and_decode_art(url: &str) -> Option<CachedArt> {
     let bytes: Vec<u8> = if let Some(path_raw) = url.strip_prefix("file://") {
         let decoded_path = percent_decode(path_raw);
@@ -1520,7 +1964,7 @@ fn fetch_and_decode_art(url: &str) -> Option<CachedArt> {
     };
 
     let dyn_img = image::load_from_memory(&bytes).ok()?;
-    let resized = dyn_img.resize_to_fill(200, 200, image::imageops::FilterType::Lanczos3);
+    let resized = dyn_img.resize_to_fill(480, 480, image::imageops::FilterType::Lanczos3);
     let rgba = resized.to_rgba8();
     let (w, h) = rgba.dimensions();
     let mut bgra = Vec::with_capacity((w * h * 4) as usize);
@@ -1568,4 +2012,228 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_sdk::plugin::DeckDeviceInfo;
+
+    fn make_deck(key: &str, rows: usize, cols: usize) -> Vec<DeckDeviceInfo> {
+        vec![DeckDeviceInfo {
+            device_key: key.to_string(),
+            display_name: "Test Deck".to_string(),
+            page_names: vec!["Page 1".to_string()],
+            has_touchscreen: false,
+            grid_rows: rows,
+            grid_cols: cols,
+        }]
+    }
+
+    fn load_track_info(
+        act: &mut MediaAction,
+        dkey: &str,
+        slot: &str,
+        decks: &[DeckDeviceInfo],
+        settings: &mut HashMap<String, serde_json::Value>,
+    ) -> Vec<HostCommand> {
+        let profiles = vec!["Default".to_string()];
+        let mut ctx = ActionContext::with_decks(
+            slot,
+            settings,
+            &profiles,
+            "Default",
+            0,
+            1,
+            80,
+            dkey,
+            decks,
+        );
+        act.on_load(&mut ctx);
+        ctx.commands
+    }
+
+    #[test]
+    fn track_info_1x1_emits_and_toggles_labels_cleanly() {
+        let dkey = "test_media_1x1_labels";
+        let decks = make_deck(dkey, 3, 5);
+        let profiles = vec!["Default".to_string()];
+        let mut settings = HashMap::new();
+        settings.insert("mode".into(), json!(6));
+
+        let mut act = MediaAction::new();
+        let cmds = load_track_info(&mut act, dkey, "key_0", &decks, &mut settings);
+
+        // Default show_track_info=true emits Top & Bottom SetLabel commands
+        let has_top = cmds.iter().any(|c| matches!(c, HostCommand::SetLabel { position: LabelPos::Top, .. }));
+        let has_bot = cmds.iter().any(|c| matches!(c, HostCommand::SetLabel { position: LabelPos::Bottom, text, .. } if !text.is_empty()));
+        assert!(has_top, "Track Info should emit Top label when show_track_info is enabled");
+        assert!(has_bot, "Track Info should emit non-empty Bottom label when show_track_info is enabled");
+
+        // Disabling Show Track Info (row 5) clears both Top and Bottom labels
+        let mut ctx = ActionContext::with_decks("key_0", &mut settings, &profiles, "Default", 0, 1, 80, dkey, &decks);
+        act.on_config_changed(&mut ctx, 5, ConfigChange { active: Some(false), ..Default::default() });
+        let cleared_top = ctx.commands.iter().any(|c| matches!(c, HostCommand::SetLabel { position: LabelPos::Top, text, .. } if text.is_empty()));
+        let cleared_bot = ctx.commands.iter().any(|c| matches!(c, HostCommand::SetLabel { position: LabelPos::Bottom, text, .. } if text.is_empty()));
+        assert!(cleared_top && cleared_bot, "Disabling Show Track Info must clear Top and Bottom labels");
+        assert!(!act.show_track_info);
+    }
+
+    #[test]
+    fn auto_stitch_detects_2x2_grid_inherits_master_settings_and_jumps_to_master() {
+        let dkey = "test_media_auto_2x2";
+        let decks = make_deck(dkey, 2, 4); // Stream Deck + (2x4)
+        let profiles = vec!["Default".to_string()];
+
+        // Place 2x2 block at cols 1..=2, rows 0..=1 -> keys 1 (master), 2, 5, 6
+        let mut s1 = HashMap::from([
+            ("mode".into(), json!(6)),
+            ("player".into(), json!("Spotify")),
+            ("accent_color".into(), json!("#1db954")),
+        ]);
+        let mut s2 = HashMap::from([("mode".into(), json!(6))]);
+        let mut s5 = HashMap::from([("mode".into(), json!(6))]);
+        let mut s6 = HashMap::from([("mode".into(), json!(6))]);
+
+        let mut a1 = MediaAction::new();
+        let mut a2 = MediaAction::new();
+        let mut a5 = MediaAction::new();
+        let mut a6 = MediaAction::new();
+
+        load_track_info(&mut a1, dkey, "key_1", &decks, &mut s1);
+        load_track_info(&mut a2, dkey, "key_2", &decks, &mut s2);
+        load_track_info(&mut a5, dkey, "key_5", &decks, &mut s5);
+        // Only 3 keys so far -> must stay unstitched (1x1)
+        assert!(a5.stitched_tile.is_none());
+
+        // 4th key completes the 2x2 square -> stitches immediately!
+        let cmds6 = load_track_info(&mut a6, dkey, "key_6", &decks, &mut s6);
+        let st6 = a6.stitched_tile.as_ref().expect("Bottom-right key 6 must stitch into 2x2");
+        assert_eq!(st6.master_key, 1);
+        assert_eq!((st6.tile_col, st6.tile_row), (1, 1));
+        assert_eq!((st6.span_cols, st6.span_rows), (2, 2));
+        assert!(!st6.is_master);
+        assert_eq!(st6.master_player_pref, "Spotify");
+        assert_eq!(st6.master_accent_color, "#1db954");
+        // Pure art mode clears labels on stitched tiles
+        assert!(cmds6.iter().any(|c| matches!(c, HostCommand::SetLabel { position: LabelPos::Bottom, text, .. } if text.is_empty())));
+
+        // Earlier sibling (master a1) sees bumped layout version -> immediate tick_interval(ZERO)
+        assert_eq!(a1.tick_interval(), Some(Duration::ZERO));
+        {
+            let mut ctx1 = ActionContext::with_decks("key_1", &mut s1, &profiles, "Default", 0, 1, 80, dkey, &decks);
+            a1.on_tick(&mut ctx1);
+        }
+        let st1 = a1.stitched_tile.as_ref().expect("Master key 1 must stitch on tick");
+        assert!(st1.is_master);
+        assert_eq!((st1.tile_col, st1.tile_row), (0, 0));
+
+        // Member inspector shows CalloutRow with 2x2 symbolic icon + Select Master Key button and hides player/art/accent
+        let cfg6 = ConfigContext {
+            slot: "key_6",
+            surface: SlotSurface::Key,
+            settings: &s6,
+            available_profiles: &profiles,
+            active_profile_name: "Default",
+            current_page_idx: 0,
+            total_pages: 1,
+            current_brightness: 80,
+            device_key: dkey,
+            available_decks: &decks,
+        };
+        let rows6 = a6.config_rows(&cfg6);
+        let banner6 = rows6.iter().find(|r| r.row_type == "CalloutRow").expect("Member must have CalloutRow");
+        assert_eq!(banner6.button_icon, "media-grid-2x2-symbolic");
+        assert_eq!(banner6.button_label, "Select Master Key");
+        assert!(banner6.subtitle.contains("master key (Key 2, Top-Left)"));
+        assert!(!rows6.iter().find(|r| r.index == 1).unwrap().visible); // MPRIS Player hidden on member
+        assert!(!rows6.iter().find(|r| r.index == 5).unwrap().visible); // Show Track Info hidden when stitched
+
+        // Clicking Select Master Key (row 10) jumps directly to key_1
+        let mut ctx6_btn = ActionContext::with_decks("key_6", &mut s6, &profiles, "Default", 0, 1, 80, dkey, &decks);
+        a6.on_button_clicked(&mut ctx6_btn, 10);
+        assert!(ctx6_btn.commands.iter().any(|c| matches!(c, HostCommand::SelectSlot(s) if s == "key_1")));
+
+        // Master inspector shows Master Key CalloutRow without jump button and exposes MPRIS Player
+        let cfg1 = ConfigContext {
+            slot: "key_1",
+            surface: SlotSurface::Key,
+            settings: &s1,
+            available_profiles: &profiles,
+            active_profile_name: "Default",
+            current_page_idx: 0,
+            total_pages: 1,
+            current_brightness: 80,
+            device_key: dkey,
+            available_decks: &decks,
+        };
+        let rows1 = a1.config_rows(&cfg1);
+        let banner1 = rows1.iter().find(|r| r.row_type == "CalloutRow").expect("Master must have CalloutRow");
+        assert_eq!(banner1.button_icon, "media-grid-2x2-symbolic");
+        assert!(banner1.title.contains("Master Key"));
+        assert!(banner1.button_label.is_empty());
+        assert!(rows1.iter().find(|r| r.index == 1).unwrap().visible); // MPRIS Player visible on master
+
+        // Dropping bottom-right key un-stitches remaining siblings cleanly
+        drop(a6);
+        assert_eq!(a1.tick_interval(), Some(Duration::ZERO));
+        let mut ctx1_after = ActionContext::with_decks("key_1", &mut s1, &profiles, "Default", 0, 1, 80, dkey, &decks);
+        a1.on_tick(&mut ctx1_after);
+        assert!(a1.stitched_tile.is_none());
+    }
+
+    #[test]
+    fn auto_stitch_detects_3x3_grid_and_preserves_instance_on_slot_replacement() {
+        let dkey = "test_media_auto_3x3";
+        let decks = make_deck(dkey, 4, 8); // Stream Deck XL (4x8)
+        let profiles = vec!["Default".to_string()];
+
+        // 3x3 block at rows 0..=2, cols 2..=4
+        let mut actions = Vec::new();
+        let mut settings_list = Vec::new();
+        for r in 0..3 {
+            for c in 2..5 {
+                let k = r * 8 + c;
+                let mut s = HashMap::from([("mode".into(), json!(6))]);
+                let mut a = MediaAction::new();
+                load_track_info(&mut a, dkey, &format!("key_{k}"), &decks, &mut s);
+                actions.push((k, a));
+                settings_list.push(s);
+            }
+        }
+
+        // Last tile (row 2, col 4 -> key 20) should stitch as 3x3 with master key 2
+        let (last_k, ref last_a) = actions[8];
+        assert_eq!(last_k, 20);
+        let st = last_a.stitched_tile.as_ref().expect("9th key must stitch into 3x3");
+        assert_eq!(st.master_key, 2);
+        assert_eq!((st.tile_col, st.tile_row), (2, 2));
+        assert_eq!((st.span_cols, st.span_rows), (3, 3));
+
+        let cfg = ConfigContext {
+            slot: "key_20",
+            surface: SlotSurface::Key,
+            settings: &settings_list[8],
+            available_profiles: &profiles,
+            active_profile_name: "Default",
+            current_page_idx: 0,
+            total_pages: 1,
+            current_brightness: 80,
+            device_key: dkey,
+            available_decks: &decks,
+        };
+        let rows = last_a.config_rows(&cfg);
+        let banner = rows.iter().find(|r| r.row_type == "CalloutRow").unwrap();
+        assert_eq!(banner.button_icon, "media-grid-3x3-symbolic");
+
+        // Simulate sync_page slot replacement: load a NEW instance at key_2 BEFORE dropping OLD key_2
+        let mut replacement_settings = HashMap::from([("mode".into(), json!(6))]);
+        let mut replacement = MediaAction::new();
+        load_track_info(&mut replacement, dkey, "key_2", &decks, &mut replacement_settings);
+        let old_master = actions.remove(0);
+        drop(old_master); // Must NOT unregister `replacement` thanks to instance_id guard!
+
+        let (still_stitched, _) = grid_registry().lookup(dkey, 20);
+        assert!(still_stitched.is_some(), "Dropping replaced slot must not unregister new instance");
+    }
 }

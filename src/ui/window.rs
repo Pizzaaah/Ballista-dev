@@ -151,11 +151,14 @@ impl MainWindow {
                         let page_names = (0..prof.pages.len().max(1))
                             .map(|i| prof.page_display_name(i))
                             .collect();
+                        let (grid_rows, grid_cols) = d.kind.grid_dimensions();
                         crate::native_sdk::DeckDeviceInfo {
                             device_key: skey,
                             display_name,
                             page_names,
                             has_touchscreen: d.kind.has_touchscreen(),
+                            grid_rows,
+                            grid_cols,
                         }
                     })
                     .collect()
@@ -890,6 +893,7 @@ impl MainWindow {
                 let mut need_full_hw_sync = false;
                 let mut need_refresh_rows = false;
                 let mut need_sync_page = false;
+                let mut select_slot_after: Option<String> = None;
 
                 // Apply updated native settings back into KeyAction persistence model (persist only if changed)
                 if let Some(settings_map) = updated_settings {
@@ -931,6 +935,9 @@ impl MainWindow {
                         HostCommand::DirtyVisual => {
                             need_single_redraw = true;
                         }
+                        HostCommand::SelectSlot(sel_slot) => {
+                            select_slot_after = Some(sel_slot);
+                        }
                         HostCommand::RefreshConfigRows => {
                             need_refresh_rows = true;
                         }
@@ -940,6 +947,11 @@ impl MainWindow {
                             font_size,
                             color,
                         } => {
+                            let target_surface = match target {
+                                InspectorTarget::Key(_) => crate::native_sdk::SlotSurface::Key,
+                                InspectorTarget::Dial(_) => crate::native_sdk::SlotSurface::Dial,
+                                InspectorTarget::Touchscreen => crate::native_sdk::SlotSurface::Touchscreen,
+                            };
                             mutate_dev_profile(&mut |prof| {
                                 if let Some(page) = prof.current_page_mut() {
                                     if let Some(action) = match target {
@@ -947,6 +959,11 @@ impl MainWindow {
                                         InspectorTarget::Dial(d) => page.dial_actions.get_mut(&d),
                                         InspectorTarget::Touchscreen => page.touchscreen_action.as_mut(),
                                     } {
+                                        let title_editable = nh_nat.is_title_editable(
+                                            &action.plugin_id,
+                                            &action.action_id,
+                                            target_surface,
+                                        );
                                         let apply = |app: &mut KeyAppearance| -> bool {
                                             let opt = if text.is_empty() { None } else { Some(text.clone()) };
                                             let mut changed = false;
@@ -956,7 +973,16 @@ impl MainWindow {
                                                 LabelPos::Bottom => &mut app.bottom_label,
                                             };
                                             if *slot_ref != opt {
-                                                *slot_ref = opt;
+                                                *slot_ref = opt.clone();
+                                                changed = true;
+                                            }
+                                            if opt.is_some() {
+                                                if !app.show_title {
+                                                    app.show_title = true;
+                                                    changed = true;
+                                                }
+                                            } else if !title_editable && !app.has_plugin_labels() && app.show_title {
+                                                app.show_title = false;
                                                 changed = true;
                                             }
                                             if let Some(fs) = font_size {
@@ -1690,6 +1716,39 @@ impl MainWindow {
                             dev.kind,
                             &dev_prof,
                         );
+                    }
+                }
+
+                if let Some(sel_slot) = select_slot_after {
+                    if is_gui_deck && gui_window_open {
+                        let can_sel = canvas_nat.clone();
+                        let insp_sel = insp_nat.clone();
+                        let prof_sel = prof_nat.clone();
+                        glib::idle_add_local_once(move || {
+                            let next_target = if let Some(k) = sel_slot
+                                .strip_prefix("key_")
+                                .and_then(|s| s.parse::<usize>().ok())
+                            {
+                                Some(InspectorTarget::Key(k))
+                            } else if let Some(d) = sel_slot
+                                .strip_prefix("dial_")
+                                .and_then(|s| s.parse::<usize>().ok())
+                            {
+                                Some(InspectorTarget::Dial(d))
+                            } else if sel_slot == "touchscreen" {
+                                Some(InspectorTarget::Touchscreen)
+                            } else {
+                                None
+                            };
+                            if let Some(nt) = next_target {
+                                if let InspectorTarget::Key(k) = nt {
+                                    can_sel.select_key(k);
+                                }
+                                insp_sel.set_target(nt);
+                                let prof = prof_sel.borrow();
+                                insp_sel.set_key_action(get_target_ref(&prof, nt));
+                            }
+                        });
                     }
                 }
             })
@@ -6978,11 +7037,14 @@ fn sync_available_decks_snapshot(
                 .collect(),
             _ => vec!["Page 1".to_string()],
         };
+        let (grid_rows, grid_cols) = d.kind.grid_dimensions();
         infos.push(crate::native_sdk::DeckDeviceInfo {
             device_key: skey,
             display_name,
             page_names,
             has_touchscreen: d.kind.has_touchscreen(),
+            grid_rows,
+            grid_cols,
         });
     }
     native_host.set_available_decks(infos);

@@ -644,12 +644,16 @@ mod tests {
                 display_name: "Stream Deck +".into(),
                 page_names: vec!["Page 1".into(), "Page 2".into()],
                 has_touchscreen: true,
+                grid_rows: 2,
+                grid_cols: 4,
             },
             DeckDeviceInfo {
                 device_key: "DECK_XL".into(),
                 display_name: "Stream Deck XL".into(),
                 page_names: vec!["Page 1".into(), "Page 2".into(), "Page 3".into()],
                 has_touchscreen: false,
+                grid_rows: 4,
+                grid_cols: 8,
             },
         ];
         let profiles = vec!["Default".to_string()];

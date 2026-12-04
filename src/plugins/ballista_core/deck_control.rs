@@ -933,6 +933,8 @@ mod tests {
             display_name: "Stream Deck +".into(),
             page_names: vec!["SD+ Home".into(), "SD+ OBS".into()],
             has_touchscreen: true,
+            grid_rows: 2,
+            grid_cols: 4,
         }];
         let profiles = vec!["Default Profile".to_string()];
 
@@ -991,6 +993,8 @@ mod tests {
             display_name: "Stream Deck +".into(),
             page_names: vec!["SD+ Home".into(), "Studio Live".into()],
             has_touchscreen: true,
+            grid_rows: 2,
+            grid_cols: 4,
         }];
         {
             let mut ctx = ActionContext::with_decks(

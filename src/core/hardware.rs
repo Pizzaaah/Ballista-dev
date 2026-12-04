@@ -2038,7 +2038,23 @@ impl HardwareManager {
         Some((w, h, stride, data))
     }
 
-    /// Renders single-line (and optionally scrolling marquee) labels onto a pre-rendered base buffer
+    fn hash_base_pixels_fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let chunks = bytes.chunks_exact(8);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let word = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h ^= word;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    for &b in rem {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Renders single-line (and optionally scrolling marquee) labels onto a pre-rendered base buffer
     /// and encodes the final frame for the target Stream Deck hardware.
     fn composite_key_frame(
         kind: DeviceKind,
@@ -2919,8 +2935,9 @@ impl HardwareManager {
 
                 if overflows {
                     if let Some(app) = appearance {
+                        let base_hash = Self::hash_base_pixels_fnv1a(&base_data);
                         let marquee_sig = format!(
-                            "marquee:{:?}:{:?}:{:?}:{}:{}:{}:{}:{}:{:?}:{:?}:{}",
+                            "marquee:{:?}:{:?}:{:?}:{}:{}:{}:{}:{}:{:?}:{:?}:{}:{:016x}",
                             app.top_label,
                             app.center_label,
                             app.bottom_label,
@@ -2931,7 +2948,8 @@ impl HardwareManager {
                             app.text_color,
                             app.bg_color,
                             app.icon_path,
-                            app.icon_scale
+                            app.icon_scale,
+                            base_hash
                         );
                         let stop_flag_opt = {
                             let mut anim_lock = self.active_animations.lock().unwrap();
@@ -3717,8 +3735,9 @@ impl HardwareManager {
                 let mut anim_lock = self.active_animations.lock().unwrap();
                 if overflows {
                     if let Some(app) = appearance {
+                        let base_hash = Self::hash_base_pixels_fnv1a(&base_data);
                         let marquee_sig = format!(
-                            "marquee:{:?}:{:?}:{:?}:{}:{}:{}:{}:{}:{:?}:{:?}:{}",
+                            "marquee:{:?}:{:?}:{:?}:{}:{}:{}:{}:{}:{:?}:{:?}:{}:{:016x}",
                             app.top_label,
                             app.center_label,
                             app.bottom_label,
@@ -3729,7 +3748,8 @@ impl HardwareManager {
                             app.text_color,
                             app.bg_color,
                             app.icon_path,
-                            app.icon_scale
+                            app.icon_scale,
+                            base_hash
                         );
                         let already_running = anim_lock
                             .get(&key_anim_id)

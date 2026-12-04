@@ -1999,7 +1999,15 @@ impl PropertyInspector {
         let has_interactive = visible_rows.iter().any(|r| {
             matches!(
                 r.row_type.as_str(),
-                "ComboRow" | "SwitchRow" | "EntryRow" | "PasswordRow" | "SpinRow" | "ScaleRow" | "ColorRow" | "ButtonRow"
+                "ComboRow"
+                    | "SwitchRow"
+                    | "EntryRow"
+                    | "PasswordRow"
+                    | "SpinRow"
+                    | "ScaleRow"
+                    | "ColorRow"
+                    | "ButtonRow"
+                    | "CalloutRow"
             )
         });
 
@@ -2033,7 +2041,11 @@ impl PropertyInspector {
                 && prev_rows.len() == visible_rows.len()
                 && prev_widgets.len() == visible_rows.len()
                 && prev_rows.iter().zip(visible_rows.iter()).all(|(a, b)| {
-                    a.index == b.index && a.row_type == b.row_type && a.title == b.title
+                    a.index == b.index
+                        && a.row_type == b.row_type
+                        && a.title == b.title
+                        && (a.row_type != "CalloutRow"
+                            || (a.button_icon == b.button_icon && a.button_label == b.button_label))
                 })
         };
 
@@ -2116,6 +2128,13 @@ impl PropertyInspector {
                             patch_row_subtitle(widget, &row.subtitle);
                         }
                     }
+                    "CalloutRow" => {
+                        if let Some(lbl) = widget.downcast_ref::<Label>() {
+                            if lbl.text().as_str() != row.subtitle {
+                                lbl.set_text(&row.subtitle);
+                            }
+                        }
+                    }
                     _ => {
                         if let Some(lbl) = widget.downcast_ref::<Label>() {
                             if lbl.text().as_str() != row.subtitle {
@@ -2143,6 +2162,72 @@ impl PropertyInspector {
         self.is_live_syncing.set(true);
 
         for row in &visible_rows {
+            let slot_clone = slot.to_string();
+            let row_idx = row.index;
+
+            if row.row_type == "CalloutRow" {
+                let card = Box::new(Orientation::Horizontal, 12);
+                card.add_css_class("inspector-callout-card");
+                card.set_hexpand(true);
+                card.set_valign(gtk::Align::Center);
+
+                if !row.button_icon.is_empty() {
+                    let ico_wrap = Box::new(Orientation::Horizontal, 0);
+                    ico_wrap.add_css_class("inspector-callout-icon-box");
+                    ico_wrap.set_valign(gtk::Align::Center);
+                    let ico = gtk::Image::from_icon_name(&row.button_icon);
+                    ico.set_pixel_size(32);
+                    ico.set_valign(gtk::Align::Center);
+                    ico.set_halign(gtk::Align::Center);
+                    ico_wrap.append(&ico);
+                    card.append(&ico_wrap);
+                }
+
+                let text_col = Box::new(Orientation::Vertical, 2);
+                text_col.set_hexpand(true);
+                text_col.set_valign(gtk::Align::Center);
+
+                let title_lbl = Label::new(Some(&row.title));
+                title_lbl.add_css_class("inspector-callout-title");
+                title_lbl.set_xalign(0.0);
+                title_lbl.set_wrap(true);
+                title_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+                text_col.append(&title_lbl);
+
+                let sub_lbl = Label::new(Some(&row.subtitle));
+                sub_lbl.add_css_class("inspector-callout-subtitle");
+                sub_lbl.set_xalign(0.0);
+                sub_lbl.set_wrap(true);
+                sub_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+                sub_lbl.set_max_width_chars(38);
+                sub_lbl.set_visible(!row.subtitle.is_empty());
+                text_col.append(&sub_lbl);
+
+                card.append(&text_col);
+
+                if !row.button_label.is_empty() {
+                    let btn = Button::with_label(&row.button_label);
+                    btn.set_valign(gtk::Align::Center);
+                    btn.set_sensitive(row.sensitive);
+                    if row.suggested {
+                        btn.add_css_class("suggested-action");
+                    } else {
+                        btn.add_css_class("inspector-callout-btn");
+                    }
+                    let on_btn = self.on_config_button_clicked.clone();
+                    btn.connect_clicked(move |_| {
+                        if let Some(ref cb) = *on_btn.borrow() {
+                            cb(slot_clone.clone(), row_idx);
+                        }
+                    });
+                    card.append(&btn);
+                }
+
+                self.dynamic_settings_box.append(&card);
+                self.rendered_live_widgets.borrow_mut().push(sub_lbl.upcast());
+                continue;
+            }
+
             let row_box = Box::new(Orientation::Horizontal, 10);
             let mut subtitle_below: Option<Label> = None;
 
@@ -2159,8 +2244,6 @@ impl PropertyInspector {
             caption.set_max_width_chars(18);
             row_box.append(&caption);
 
-            let slot_clone = slot.to_string();
-            let row_idx = row.index;
             let sync_flag = self.is_live_syncing.clone();
 
             match row.row_type.as_str() {

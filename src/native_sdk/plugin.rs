@@ -267,6 +267,8 @@ pub struct DeckDeviceInfo {
     pub display_name: String,
     pub page_names: Vec<String>,
     pub has_touchscreen: bool,
+    pub grid_rows: usize,
+    pub grid_cols: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -317,6 +319,9 @@ pub enum HostCommand {
     OpenFilePicker {
         directories_only: bool,
     },
+    /// Programmatically moves GUI selection & Inspector focus to another slot on the same deck
+    /// (e.g. `"key_0"` when jumping from an auto-stitched Media grid member to its top-left master key).
+    SelectSlot(String),
     RefreshConfigRows,
     DirtyVisual,
     PersistSettings,

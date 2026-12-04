@@ -1320,6 +1320,14 @@ fn install_user_artifacts(
                 "store-badge-symbolic.svg".to_string(),
                 "store-badge-symbolic.svg".to_string(),
             ),
+            (
+                "hicolor/scalable/apps/media-grid-2x2-symbolic.svg".to_string(),
+                "media-grid-2x2-symbolic.svg".to_string(),
+            ),
+            (
+                "hicolor/scalable/apps/media-grid-3x3-symbolic.svg".to_string(),
+                "media-grid-3x3-symbolic.svg".to_string(),
+            ),
         ] {
             let from = src_icons.join(&rel);
             if from.is_file() {

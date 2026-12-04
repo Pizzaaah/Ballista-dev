@@ -1,5 +1,10 @@
 # Changelogs
 
+## 0.1.13
+- Fixed **Ballista → Media (`Track Info`)** Artist and Track Name overlays not displaying on keys (updating `HostCommand::SetLabel` label visibility and hashing rendered base pixels into hardware marquee signatures so scrolling track titles immediately refresh when async album art finishes loading), and added a **`Show Track Info`** toggle (`true` by default; disables both text and dark scrim when off).
+- Added smart **Auto-Stitching `2×2` and `3×3` Pure Album Art Grids** for **Media (`Track Info`)** keys: placing adjacent Track Info keys in a `2×2` or `3×3` square automatically combines them into one crisp, edge-to-edge album cover (upgraded to `480×480` supersampled art decoding) governed by the top-left **Master Key**, with an **`Auto-Stitch Grid`** per-key toggle to opt out anytime.
+- Added custom monochrome symbolic vinyl-grid icons (`media-grid-2x2-symbolic` and `media-grid-3x3-symbolic`) and an Inspector **`CalloutRow`** banner highlighting the top-left Master Key with a one-click **`Select Master Key`** jump button on member tiles.
+
 ## 0.1.12
 - Added cross-device **Copy & Paste** for Keys and Dials via both right-click context menus (`Copy`, `Paste`, `Delete` on keys, touch-strip segments, and rotary dials) and keyboard shortcuts (`Ctrl+C` / `Ctrl+V`, safely ignored while typing in text inputs).
 - Copies persist across any connected Stream Deck, profile, page, or folder, work on both empty and occupied slots with clean runtime rebinding & toast feedback, regenerate isolated Multi-Action step IDs (`icon_step` / `icon_step_b` preserved), and **deep-clone full multi-page & nested Folder trees** with automatic Back-key restoration when pasting touchscreen folders onto non-touchscreen decks.

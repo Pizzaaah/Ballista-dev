@@ -1421,3 +1421,46 @@ progressbar.updater-progress > trough > progress {
     border-radius: 999px;
     background-color: @accent_bg_color;
 }
+
+/* Inspector Callout Banner (e.g. Auto-Stitched Media Album Art Grid indicator) */
+.inspector-callout-card {
+    background-color: @ballista_subtle_bg;
+    border: 1px solid @ballista_border_strong;
+    border-radius: 10px;
+    padding: 10px 12px;
+    margin-bottom: 4px;
+}
+
+.inspector-callout-icon-box {
+    background-color: @ballista_action_ico_bg;
+    border: 1px solid @ballista_border_subtle;
+    border-radius: 8px;
+    padding: 6px;
+    color: @ballista_fg_strong;
+}
+
+.inspector-callout-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: @ballista_fg_strong;
+}
+
+.inspector-callout-subtitle {
+    font-size: 11.5px;
+    color: @ballista_fg_muted;
+}
+
+button.inspector-callout-btn {
+    background-color: @ballista_elevated_bg;
+    border: 1px solid @ballista_border_strong;
+    border-radius: 7px;
+    padding: 5px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    color: @ballista_fg_strong;
+}
+
+button.inspector-callout-btn:hover {
+    background-color: alpha(@accent_bg_color, 0.16);
+    border-color: @accent_bg_color;
+}
