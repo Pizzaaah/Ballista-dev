@@ -142,7 +142,7 @@ fn draw_key_appearance_labels(
     draw_key_appearance_labels_filtered(cr, w, h, app, elapsed_sec, true)
 }
 
-fn draw_key_appearance_labels_filtered(
+pub(crate) fn draw_key_appearance_labels_filtered(
     cr: &Context,
     w: f64,
     h: f64,
@@ -150,67 +150,34 @@ fn draw_key_appearance_labels_filtered(
     elapsed_sec: f64,
     allow_custom_title: bool,
 ) -> bool {
-    if !app.show_title {
+    if !allow_custom_title && !app.has_plugin_labels() {
         return false;
     }
     let mut overflows = false;
-    if app.has_plugin_labels() {
-        if let Some(ref t) = app.top_label {
+    for pos in [
+        TextVerticalAlign::Top,
+        TextVerticalAlign::Center,
+        TextVerticalAlign::Bottom,
+    ] {
+        let slot = app.resolved_slot(pos);
+        if slot.is_drawn() {
             overflows |= draw_single_line_key_label(
                 cr,
                 w,
                 h,
-                t,
-                TextVerticalAlign::Top,
-                &app.font_family,
-                app.font_size,
-                &app.text_color,
+                &slot.text,
+                pos,
+                &slot.font_family,
+                slot.font_size,
+                &slot.text_color,
                 elapsed_sec,
             );
         }
-        if let Some(ref c) = app.center_label {
-            overflows |= draw_single_line_key_label(
-                cr,
-                w,
-                h,
-                c,
-                TextVerticalAlign::Center,
-                &app.font_family,
-                app.font_size,
-                &app.text_color,
-                elapsed_sec,
-            );
-        }
-        if let Some(ref b) = app.bottom_label {
-            overflows |= draw_single_line_key_label(
-                cr,
-                w,
-                h,
-                b,
-                TextVerticalAlign::Bottom,
-                &app.font_family,
-                app.font_size,
-                &app.text_color,
-                elapsed_sec,
-            );
-        }
-    } else if allow_custom_title && app.show_title && !app.title.is_empty() {
-        overflows |= draw_single_line_key_label(
-            cr,
-            w,
-            h,
-            &app.title,
-            app.vertical_align,
-            &app.font_family,
-            app.font_size,
-            &app.text_color,
-            elapsed_sec,
-        );
     }
     overflows
 }
 
-/// Draws active dial / Touch Strip slot labels (top, center, bottom or single title) for a KeyAppearance.
+/// Draws active dial / Touch Strip slot labels (top, center, bottom with per-slot styling) for a KeyAppearance.
 fn draw_dial_appearance_labels(
     cr: &Context,
     slot_x: f64,
@@ -218,12 +185,7 @@ fn draw_dial_appearance_labels(
     app: &KeyAppearance,
     has_card_icon: bool,
 ) {
-    if !app.show_title {
-        return;
-    }
-    let summary_title = app.combined_display_summary();
-    let title = summary_title.as_str();
-    let draw_dial_label = |text: &str, y_pos: f64| {
+    let draw_dial_label = |text: &str, font_family: &str, font_size: u32, text_color: &str, y_pos: f64| {
         let clean: String = text
             .replace('\r', "")
             .split('\n')
@@ -236,12 +198,12 @@ fn draw_dial_appearance_labels(
         }
         let layout = pc::create_layout(cr);
         let mut font_desc = pango::FontDescription::new();
-        font_desc.set_family(if app.font_family.is_empty() {
+        font_desc.set_family(if font_family.is_empty() {
             "Cantarell"
         } else {
-            &app.font_family
+            font_family
         });
-        font_desc.set_absolute_size((app.font_size.max(8) as f64) * pango::SCALE as f64);
+        font_desc.set_absolute_size((font_size.max(8) as f64) * pango::SCALE as f64);
         font_desc.set_weight(pango::Weight::Bold);
         layout.set_font_description(Some(&font_desc));
         layout.set_single_paragraph_mode(true);
@@ -254,35 +216,28 @@ fn draw_dial_appearance_labels(
         cr.move_to(slot_x + 4.0 + 1.0, y_pos + 1.0);
         pc::show_layout(cr, &layout);
 
-        let (fg_r, fg_g, fg_b) = parse_hex_color(&app.text_color).unwrap_or((1.0, 1.0, 1.0));
+        let (fg_r, fg_g, fg_b) = parse_hex_color(text_color).unwrap_or((1.0, 1.0, 1.0));
         cr.set_source_rgb(fg_r, fg_g, fg_b);
         cr.move_to(slot_x + 4.0, y_pos);
         pc::show_layout(cr, &layout);
     };
 
-    if app.has_plugin_labels() {
-        if let Some(ref t) = app.top_label {
-            draw_dial_label(t, 6.0);
+    let center_y = if has_card_icon { 42.0 } else { 38.0 };
+    for (pos, y_pos) in [
+        (TextVerticalAlign::Top, 6.0),
+        (TextVerticalAlign::Center, center_y),
+        (TextVerticalAlign::Bottom, 72.0),
+    ] {
+        let slot = app.resolved_slot(pos);
+        if slot.is_drawn() {
+            draw_dial_label(
+                &slot.text,
+                &slot.font_family,
+                slot.font_size,
+                &slot.text_color,
+                y_pos,
+            );
         }
-        if let Some(ref c) = app.center_label {
-            draw_dial_label(c, 38.0);
-        }
-        if let Some(ref b) = app.bottom_label {
-            draw_dial_label(b, 72.0);
-        }
-    } else if !title.is_empty() {
-        let title_y = match app.vertical_align {
-            TextVerticalAlign::Top => 12.0,
-            TextVerticalAlign::Center => {
-                if has_card_icon {
-                    44.0
-                } else {
-                    36.0
-                }
-            }
-            TextVerticalAlign::Bottom => 64.0,
-        };
-        draw_dial_label(title, title_y);
     }
 }
 
@@ -2937,15 +2892,10 @@ impl HardwareManager {
                     if let Some(app) = appearance {
                         let base_hash = Self::hash_base_pixels_fnv1a(&base_data);
                         let marquee_sig = format!(
-                            "marquee:{:?}:{:?}:{:?}:{}:{}:{}:{}:{}:{:?}:{:?}:{}:{:016x}",
-                            app.top_label,
-                            app.center_label,
-                            app.bottom_label,
-                            app.show_title,
-                            app.title,
-                            app.font_family,
-                            app.font_size,
-                            app.text_color,
+                            "marquee:{:?}:{:?}:{:?}:{:?}:{:?}:{}:{:016x}",
+                            app.resolved_slot(TextVerticalAlign::Top),
+                            app.resolved_slot(TextVerticalAlign::Center),
+                            app.resolved_slot(TextVerticalAlign::Bottom),
                             app.bg_color,
                             app.icon_path,
                             app.icon_scale,
@@ -3311,25 +3261,17 @@ impl HardwareManager {
     }
 
     /// Computes a deterministic cache key for a slot's persistent label overlay, or returns `None`
-    /// when labels are disabled or completely empty (zero-overhead fast path).
+    /// when all three positions are hidden or completely empty (zero-overhead fast path).
     fn appearance_label_sig(w: u32, h: u32, app: &KeyAppearance) -> Option<String> {
-        if !app.show_title {
+        if !app.has_any_visible_label() {
             return None;
         }
-        let has_plugin = app.has_plugin_labels();
-        if !has_plugin && app.title.trim().is_empty() {
-            return None;
-        }
+        let top = app.resolved_slot(TextVerticalAlign::Top);
+        let cen = app.resolved_slot(TextVerticalAlign::Center);
+        let bot = app.resolved_slot(TextVerticalAlign::Bottom);
         Some(format!(
-            "{w}x{h}|{:?}|{:?}|{:?}|{}|{:?}|{}|{}|{}",
-            app.top_label,
-            app.center_label,
-            app.bottom_label,
-            app.title,
-            app.vertical_align,
-            app.font_family,
-            app.font_size,
-            app.text_color,
+            "{w}x{h}|{:?}|{:?}|{:?}",
+            top, cen, bot
         ))
     }
 
@@ -3737,15 +3679,10 @@ impl HardwareManager {
                     if let Some(app) = appearance {
                         let base_hash = Self::hash_base_pixels_fnv1a(&base_data);
                         let marquee_sig = format!(
-                            "marquee:{:?}:{:?}:{:?}:{}:{}:{}:{}:{}:{:?}:{:?}:{}:{:016x}",
-                            app.top_label,
-                            app.center_label,
-                            app.bottom_label,
-                            app.show_title,
-                            app.title,
-                            app.font_family,
-                            app.font_size,
-                            app.text_color,
+                            "marquee:{:?}:{:?}:{:?}:{:?}:{:?}:{}:{:016x}",
+                            app.resolved_slot(TextVerticalAlign::Top),
+                            app.resolved_slot(TextVerticalAlign::Center),
+                            app.resolved_slot(TextVerticalAlign::Bottom),
                             app.bg_color,
                             app.icon_path,
                             app.icon_scale,
@@ -4362,6 +4299,42 @@ mod tests {
             !Arc::ptr_eq(&first, &third),
             "Label change must invalidate cached live key JPEG"
         );
+
+        // Changing independent per-slot color or hiding a single slot must also invalidate cache
+        app.set_slot_text(TextVerticalAlign::Top, "Mic".into(), true);
+        app.set_slot_text_color(TextVerticalAlign::Top, "#ff5555".into());
+        let fourth = hw
+            .get_or_encode_live_key_frame(
+                dev_path,
+                DeviceKind::StreamDeckMK2,
+                0,
+                72,
+                72,
+                &rgba,
+                72,
+                72,
+                None,
+                Some(&app),
+            )
+            .expect("re-encoded after top slot change");
+        assert!(!Arc::ptr_eq(&third, &fourth));
+
+        app.set_slot_visible(TextVerticalAlign::Top, false);
+        let fifth = hw
+            .get_or_encode_live_key_frame(
+                dev_path,
+                DeviceKind::StreamDeckMK2,
+                0,
+                72,
+                72,
+                &rgba,
+                72,
+                72,
+                None,
+                Some(&app),
+            )
+            .expect("re-encoded after hiding top slot");
+        assert!(!Arc::ptr_eq(&fourth, &fifth));
     }
 
     #[test]

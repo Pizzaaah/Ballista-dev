@@ -1,5 +1,9 @@
 # Changelogs
 
+## 0.1.14
+- Reworked button and dial **Label** appearance editing into three independent position slots (**Top**, **Center**, **Bottom**): renamed `Title:` → **`Label:`** (blank input with no placeholder text) with plain **`Top`**, **`Center`**, and **`Bottom`** selector buttons tucked directly underneath, and consolidated **`Font:`** (`Font`, `Size`, and `Text Color` swatch) onto a single row.
+- Made label text, visibility eye toggle (`👁`), font family, font size, text color, and plugin custom-override protection completely independent per position across single- and multi-state keys, Stream Deck + dial cards, live preview tiles, marquee animations, and hardware LCD/touchstrip rendering, while transparently preserving legacy single-title profiles.
+
 ## 0.1.13
 - Fixed **Ballista → Media (`Track Info`)** Artist and Track Name overlays not displaying on keys (updating `HostCommand::SetLabel` label visibility and hashing rendered base pixels into hardware marquee signatures so scrolling track titles immediately refresh when async album art finishes loading), and added a **`Show Track Info`** toggle (`true` by default; disables both text and dark scrim when off).
 - Added smart **Auto-Stitching `2×2` and `3×3` Pure Album Art Grids** for **Media (`Track Info`)** keys: placing adjacent Track Info keys in a `2×2` or `3×3` square automatically combines them into one crisp, edge-to-edge album cover (upgraded to `480×480` supersampled art decoding) governed by the top-left **Master Key**, with an **`Auto-Stitch Grid`** per-key toggle to opt out anytime.

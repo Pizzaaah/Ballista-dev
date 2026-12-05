@@ -952,6 +952,11 @@ impl MainWindow {
                                 InspectorTarget::Dial(_) => crate::native_sdk::SlotSurface::Dial,
                                 InspectorTarget::Touchscreen => crate::native_sdk::SlotSurface::Touchscreen,
                             };
+                            let align_pos = match position {
+                                LabelPos::Top => TextVerticalAlign::Top,
+                                LabelPos::Center => TextVerticalAlign::Center,
+                                LabelPos::Bottom => TextVerticalAlign::Bottom,
+                            };
                             mutate_dev_profile(&mut |prof| {
                                 if let Some(page) = prof.current_page_mut() {
                                     if let Some(action) = match target {
@@ -965,39 +970,39 @@ impl MainWindow {
                                             target_surface,
                                         );
                                         let apply = |app: &mut KeyAppearance| -> bool {
-                                            let opt = if text.is_empty() { None } else { Some(text.clone()) };
-                                            let mut changed = false;
-                                            let slot_ref = match position {
-                                                LabelPos::Top => &mut app.top_label,
-                                                LabelPos::Center => &mut app.center_label,
-                                                LabelPos::Bottom => &mut app.bottom_label,
-                                            };
-                                            if *slot_ref != opt {
-                                                *slot_ref = opt.clone();
-                                                changed = true;
+                                            if title_editable && app.is_slot_custom_override(align_pos) {
+                                                return false;
                                             }
+                                            let prev_resolved = app.resolved_slot(align_pos);
+                                            let prev_show = app.show_title;
+                                            let opt = if text.is_empty() { None } else { Some(text.clone()) };
+                                            app.promote_legacy_title_to_slots();
+                                            app.materialize_all_slot_styles();
+                                            match align_pos {
+                                                TextVerticalAlign::Top => app.top_label = opt.clone(),
+                                                TextVerticalAlign::Center => app.center_label = opt.clone(),
+                                                TextVerticalAlign::Bottom => app.bottom_label = opt.clone(),
+                                            }
+                                            let has_any_labels = app.has_plugin_labels();
+                                            let st = app.ensure_slot_style_mut(align_pos);
                                             if opt.is_some() {
-                                                if !app.show_title {
-                                                    app.show_title = true;
-                                                    changed = true;
-                                                }
-                                            } else if !title_editable && !app.has_plugin_labels() && app.show_title {
-                                                app.show_title = false;
-                                                changed = true;
+                                                st.visible = true;
+                                            } else if !title_editable && !has_any_labels {
+                                                st.visible = false;
                                             }
                                             if let Some(fs) = font_size {
-                                                if app.font_size != fs {
-                                                    app.font_size = fs;
-                                                    changed = true;
+                                                if fs > 0 {
+                                                    st.font_size = fs.max(6);
                                                 }
                                             }
                                             if let Some(ref c) = color {
-                                                if app.text_color != *c {
-                                                    app.text_color = c.clone();
-                                                    changed = true;
+                                                if !c.is_empty() {
+                                                    st.text_color = c.clone();
                                                 }
                                             }
-                                            changed
+                                            app.sync_legacy_summary();
+                                            app.resolved_slot(align_pos) != prev_resolved
+                                                || app.show_title != prev_show
                                         };
                                         let mut any_changed = apply(&mut action.appearance);
                                         let st_i = action.current_state;
@@ -1015,6 +1020,10 @@ impl MainWindow {
                             });
                         }
                         HostCommand::SetTitle(new_title) => {
+                            let default_pos = match target {
+                                InspectorTarget::Dial(_) => TextVerticalAlign::Center,
+                                _ => TextVerticalAlign::Bottom,
+                            };
                             mutate_dev_profile(&mut |prof| {
                                 if let Some(page) = prof.current_page_mut() {
                                     if let Some(action) = match target {
@@ -1022,19 +1031,20 @@ impl MainWindow {
                                         InspectorTarget::Dial(d) => page.dial_actions.get_mut(&d),
                                         InspectorTarget::Touchscreen => page.touchscreen_action.as_mut(),
                                     } {
-                                        let was_empty = action.appearance.title.is_empty();
-                                        let next_show = if new_title.is_empty() {
-                                            false
-                                        } else if was_empty {
-                                            true
-                                        } else {
-                                            action.appearance.show_title
+                                        let apply = |app: &mut KeyAppearance| {
+                                            let pos = if app.raw_slot_text(app.vertical_align).is_some() {
+                                                app.vertical_align
+                                            } else {
+                                                default_pos
+                                            };
+                                            app.set_slot_text(pos, new_title.clone(), false);
+                                            if new_title.is_empty() {
+                                                app.set_slot_visible(pos, false);
+                                            }
                                         };
-                                        action.appearance.title = new_title.clone();
-                                        action.appearance.show_title = next_show;
+                                        apply(&mut action.appearance);
                                         for st in action.states.iter_mut() {
-                                            st.title = new_title.clone();
-                                            st.show_title = next_show;
+                                            apply(st);
                                         }
                                         need_persist = true;
                                         need_full_render = true;
@@ -1044,6 +1054,10 @@ impl MainWindow {
                             });
                         }
                         HostCommand::SetAutoTitle(new_title) => {
+                            let auto_pos = match target {
+                                InspectorTarget::Dial(_) => TextVerticalAlign::Center,
+                                _ => TextVerticalAlign::Bottom,
+                            };
                             mutate_dev_profile(&mut |prof| {
                                 if let Some(page) = prof.current_page_mut() {
                                     if let Some(action) = match target {
@@ -1051,34 +1065,48 @@ impl MainWindow {
                                         InspectorTarget::Dial(d) => page.dial_actions.get_mut(&d),
                                         InspectorTarget::Touchscreen => page.touchscreen_action.as_mut(),
                                     } {
-                                        if action.appearance.custom_title_override {
-                                            return;
-                                        }
-                                        let was_empty = action.appearance.title.is_empty()
-                                            && !action.appearance.has_plugin_labels();
-                                        let next_show = if new_title.is_empty() {
-                                            false
-                                        } else if was_empty {
-                                            true
-                                        } else {
-                                            action.appearance.show_title
-                                        };
-                                        if action.appearance.title != new_title
-                                            || action.appearance.show_title != next_show
-                                            || action.appearance.has_plugin_labels()
-                                        {
-                                            action.appearance.title = new_title.clone();
-                                            action.appearance.show_title = next_show;
-                                            action.appearance.top_label = None;
-                                            action.appearance.center_label = None;
-                                            action.appearance.bottom_label = None;
-                                            for st in action.states.iter_mut() {
-                                                st.title = new_title.clone();
-                                                st.show_title = next_show;
-                                                st.top_label = None;
-                                                st.center_label = None;
-                                                st.bottom_label = None;
+                                        let apply = |app: &mut KeyAppearance| -> bool {
+                                            let before_top = app.resolved_slot(TextVerticalAlign::Top);
+                                            let before_cen = app.resolved_slot(TextVerticalAlign::Center);
+                                            let before_bot = app.resolved_slot(TextVerticalAlign::Bottom);
+
+                                            app.promote_legacy_title_to_slots();
+                                            app.materialize_all_slot_styles();
+
+                                            for pos in [
+                                                TextVerticalAlign::Top,
+                                                TextVerticalAlign::Center,
+                                                TextVerticalAlign::Bottom,
+                                            ] {
+                                                if app.is_slot_custom_override(pos) {
+                                                    continue;
+                                                }
+                                                let desired = if pos == auto_pos && !new_title.is_empty() {
+                                                    Some(new_title.clone())
+                                                } else {
+                                                    None
+                                                };
+                                                let was_empty = app.raw_slot_text(pos).is_none();
+                                                match pos {
+                                                    TextVerticalAlign::Top => app.top_label = desired.clone(),
+                                                    TextVerticalAlign::Center => app.center_label = desired.clone(),
+                                                    TextVerticalAlign::Bottom => app.bottom_label = desired.clone(),
+                                                }
+                                                if desired.is_some() && was_empty {
+                                                    app.ensure_slot_style_mut(pos).visible = true;
+                                                }
                                             }
+                                            app.sync_legacy_summary();
+
+                                            app.resolved_slot(TextVerticalAlign::Top) != before_top
+                                                || app.resolved_slot(TextVerticalAlign::Center) != before_cen
+                                                || app.resolved_slot(TextVerticalAlign::Bottom) != before_bot
+                                        };
+                                        let mut changed = apply(&mut action.appearance);
+                                        for st in action.states.iter_mut() {
+                                            changed |= apply(st);
+                                        }
+                                        if changed {
                                             need_persist = true;
                                             need_full_render = true;
                                             need_single_redraw = true;
@@ -1087,7 +1115,7 @@ impl MainWindow {
                                 }
                             });
                         }
-                        HostCommand::SetAutoLabels { top, bottom, title } => {
+                        HostCommand::SetAutoLabels { top, bottom, title: _ } => {
                             mutate_dev_profile(&mut |prof| {
                                 if let Some(page) = prof.current_page_mut() {
                                     if let Some(action) = match target {
@@ -1095,41 +1123,44 @@ impl MainWindow {
                                         InspectorTarget::Dial(d) => page.dial_actions.get_mut(&d),
                                         InspectorTarget::Touchscreen => page.touchscreen_action.as_mut(),
                                     } {
-                                        if action.appearance.custom_title_override {
-                                            return;
-                                        }
                                         let top_clean = top.clone().filter(|s| !s.is_empty());
                                         let bot_clean = bottom.clone().filter(|s| !s.is_empty());
-                                        let was_empty = action.appearance.title.is_empty()
-                                            && !action.appearance.has_plugin_labels();
-                                        let has_any = top_clean.is_some()
-                                            || bot_clean.is_some()
-                                            || !title.is_empty();
-                                        let next_show = if !has_any {
-                                            false
-                                        } else if was_empty {
-                                            true
-                                        } else {
-                                            action.appearance.show_title
-                                        };
-                                        if action.appearance.top_label != top_clean
-                                            || action.appearance.center_label.is_some()
-                                            || action.appearance.bottom_label != bot_clean
-                                            || action.appearance.title != title
-                                            || action.appearance.show_title != next_show
-                                        {
-                                            action.appearance.top_label = top_clean.clone();
-                                            action.appearance.center_label = None;
-                                            action.appearance.bottom_label = bot_clean.clone();
-                                            action.appearance.title = title.clone();
-                                            action.appearance.show_title = next_show;
-                                            for st in action.states.iter_mut() {
-                                                st.top_label = top_clean.clone();
-                                                st.center_label = None;
-                                                st.bottom_label = bot_clean.clone();
-                                                st.title = title.clone();
-                                                st.show_title = next_show;
+                                        let apply = |app: &mut KeyAppearance| -> bool {
+                                            let before_top = app.resolved_slot(TextVerticalAlign::Top);
+                                            let before_cen = app.resolved_slot(TextVerticalAlign::Center);
+                                            let before_bot = app.resolved_slot(TextVerticalAlign::Bottom);
+
+                                            app.promote_legacy_title_to_slots();
+                                            app.materialize_all_slot_styles();
+
+                                            if !app.is_slot_custom_override(TextVerticalAlign::Top) {
+                                                let was_empty = app.top_label.as_deref().map_or(true, str::is_empty);
+                                                app.top_label = top_clean.clone();
+                                                if top_clean.is_some() && was_empty {
+                                                    app.ensure_slot_style_mut(TextVerticalAlign::Top).visible = true;
+                                                }
                                             }
+                                            if !app.is_slot_custom_override(TextVerticalAlign::Center) {
+                                                app.center_label = None;
+                                            }
+                                            if !app.is_slot_custom_override(TextVerticalAlign::Bottom) {
+                                                let was_empty = app.bottom_label.as_deref().map_or(true, str::is_empty);
+                                                app.bottom_label = bot_clean.clone();
+                                                if bot_clean.is_some() && was_empty {
+                                                    app.ensure_slot_style_mut(TextVerticalAlign::Bottom).visible = true;
+                                                }
+                                            }
+                                            app.sync_legacy_summary();
+
+                                            app.resolved_slot(TextVerticalAlign::Top) != before_top
+                                                || app.resolved_slot(TextVerticalAlign::Center) != before_cen
+                                                || app.resolved_slot(TextVerticalAlign::Bottom) != before_bot
+                                        };
+                                        let mut changed = apply(&mut action.appearance);
+                                        for st in action.states.iter_mut() {
+                                            changed |= apply(st);
+                                        }
+                                        if changed {
                                             need_persist = true;
                                             need_full_render = true;
                                             need_single_redraw = true;
@@ -3095,56 +3126,46 @@ impl MainWindow {
                             font_family,
                         } => {
                             let parsed_color = color.as_ref().and_then(parse_bridge_color);
-                            let pos = position.as_deref().unwrap_or("bottom").to_string();
+                            let align_pos = match position.as_deref().unwrap_or("bottom") {
+                                "top" => TextVerticalAlign::Top,
+                                "center" => TextVerticalAlign::Center,
+                                _ => TextVerticalAlign::Bottom,
+                            };
                             let label_val = if text.is_empty() { None } else { Some(text.clone()) };
                             apply_bridge_slot_update(
                                 &slot,
                                 &mut |action| {
                                     let apply_label = |app: &mut KeyAppearance| -> bool {
-                                        if app.custom_title_override {
+                                        if app.is_slot_custom_override(align_pos) {
                                             return false;
                                         }
-                                        let old_top = app.top_label.clone();
-                                        let old_center = app.center_label.clone();
-                                        let old_bottom = app.bottom_label.clone();
+                                        let before = app.resolved_slot(align_pos);
                                         let old_title = app.title.clone();
-                                        let old_color = app.text_color.clone();
-                                        let old_fs = app.font_size;
-                                        let old_ff = app.font_family.clone();
 
-                                        match pos.as_str() {
-                                            "top" => app.top_label = label_val.clone(),
-                                            "center" => app.center_label = label_val.clone(),
-                                            _ => app.bottom_label = label_val.clone(),
+                                        app.promote_legacy_title_to_slots();
+                                        app.materialize_all_slot_styles();
+
+                                        match align_pos {
+                                            TextVerticalAlign::Top => app.top_label = label_val.clone(),
+                                            TextVerticalAlign::Center => app.center_label = label_val.clone(),
+                                            TextVerticalAlign::Bottom => app.bottom_label = label_val.clone(),
                                         }
-                                        let summary = app.combined_display_summary();
-                                        if !summary.is_empty() {
-                                            app.title = summary;
-                                        } else if !text.is_empty() {
-                                            app.title = text.clone();
-                                        } else if !app.has_plugin_labels() {
-                                            app.title.clear();
-                                        }
+                                        let st = app.ensure_slot_style_mut(align_pos);
                                         if let Some(ref c) = parsed_color {
-                                            app.text_color = c.clone();
+                                            st.text_color = c.clone();
                                         }
                                         if let Some(fs) = font_size {
                                             if fs > 0 {
-                                                app.font_size = fs;
+                                                st.font_size = fs.max(6);
                                             }
                                         }
                                         if let Some(ref ff) = font_family {
                                             if !ff.is_empty() {
-                                                app.font_family = ff.clone();
+                                                st.font_family = ff.clone();
                                             }
                                         }
-                                        app.top_label != old_top
-                                            || app.center_label != old_center
-                                            || app.bottom_label != old_bottom
-                                            || app.title != old_title
-                                            || app.text_color != old_color
-                                            || app.font_size != old_fs
-                                            || app.font_family != old_ff
+                                        app.sync_legacy_summary();
+                                        app.resolved_slot(align_pos) != before || app.title != old_title
                                     };
                                     let mut changed = apply_label(&mut action.appearance);
                                     let cur_st = action.current_state;
@@ -5118,24 +5139,16 @@ impl MainWindow {
             let target = *insp_target_title.borrow();
             let text = entry.text().to_string();
             let st = insp_ui_title.selected_state_idx.get();
-            let mut show_now = true;
-            let mut align_now = TextVerticalAlign::Bottom;
+            let pos = insp_ui_title.selected_label_pos.get();
+            let mut updated_app: Option<KeyAppearance> = None;
             let mut folder_sync: Option<String> = None;
             {
                 let mut prof = prof_title.borrow_mut();
                 if let Some(page) = prof.current_page_mut() {
                     mutate_target_appearance(page, target, st, |app| {
-                        let was_empty = app.title.is_empty();
-                        app.title = text.clone();
-                        app.top_label = None;
-                        app.center_label = None;
-                        app.bottom_label = None;
-                        app.custom_title_override = true;
-                        if was_empty && !app.show_title && !text.is_empty() {
-                            app.show_title = true;
-                        }
-                        show_now = app.show_title;
-                        align_now = app.vertical_align;
+                        app.vertical_align = pos;
+                        app.set_slot_text(pos, text.clone(), true);
+                        updated_app = Some(app.clone());
                     });
                     if let Some(act) = match target {
                         InspectorTarget::Key(k) => page.keys.get_mut(&k),
@@ -5143,10 +5156,11 @@ impl MainWindow {
                         InspectorTarget::Touchscreen => page.touchscreen_action.as_mut(),
                     } {
                         if act.action_id == "ballista.folder" {
-                            let clean = if text.trim().is_empty() {
+                            let summary = act.active_appearance().title.trim().to_string();
+                            let clean = if summary.is_empty() {
                                 "Folder".to_string()
                             } else {
-                                text.clone()
+                                summary
                             };
                             act.raw_settings
                                 .insert("folder_name".into(), serde_json::json!(clean));
@@ -5164,31 +5178,11 @@ impl MainWindow {
                 let _ = nh_title.update_slot_settings(&dkey, &slot, upd);
             }
             persist_title();
-            insp_ui_title.title_toggle_btn.set_icon_name(if show_now {
-                "view-reveal-symbolic"
-            } else {
-                "view-conceal-symbolic"
-            });
-            insp_ui_title.title_toggle_btn.set_tooltip_text(Some(if show_now {
-                "Hide Title on Key"
-            } else {
-                "Show Title on Key"
-            }));
-            insp_ui_title.preview_top_label.set_text("");
-            insp_ui_title.preview_top_label.set_visible(false);
-            insp_ui_title.preview_center_label.set_text("");
-            insp_ui_title.preview_center_label.set_visible(false);
-            if show_now && !text.is_empty() {
-                insp_ui_title.preview_inner_label.set_text(&text);
-                insp_ui_title.preview_inner_label.set_visible(true);
-            } else {
-                insp_ui_title.preview_inner_label.set_text("");
-                insp_ui_title.preview_inner_label.set_visible(false);
-            }
-            match align_now {
-                TextVerticalAlign::Top => insp_ui_title.preview_inner_label.set_valign(gtk::Align::Start),
-                TextVerticalAlign::Center => insp_ui_title.preview_inner_label.set_valign(gtk::Align::Center),
-                TextVerticalAlign::Bottom => insp_ui_title.preview_inner_label.set_valign(gtk::Align::End),
+            if let Some(ref app_snap) = updated_app {
+                insp_ui_title.is_updating.set(true);
+                insp_ui_title.sync_label_controls(app_snap, false);
+                insp_ui_title.is_updating.set(false);
+                insp_ui_title.refresh_preview_labels(Some(app_snap), true);
             }
             if !text.is_empty() {
                 insp_ui_title.mark_assigned();
@@ -5212,7 +5206,7 @@ impl MainWindow {
             *title_hw_timer.borrow_mut() = Some(src);
         });
 
-        // 1b. Title Visibility Toggle (Hide / Show Title on Key)
+        // 1b. Per-Position Label Visibility Toggle (Hide / Show selected position's label)
         let prof_title_toggle = profile.clone();
         let canvas_title_toggle = canvas.clone();
         let insp_title_toggle = inspector.clone();
@@ -5221,38 +5215,37 @@ impl MainWindow {
         let act_title_toggle = active_device_idx.clone();
         let persist_title_toggle = persist_profiles.clone();
 
-        inspector.title_toggle_btn.connect_clicked(move |btn| {
+        inspector.title_toggle_btn.connect_clicked(move |_btn| {
             let target = *insp_title_toggle.current_target.borrow();
             let st = insp_title_toggle.selected_state_idx.get();
-            let mut is_shown = true;
+            let pos = insp_title_toggle.selected_label_pos.get();
+            let mut updated_app: Option<KeyAppearance> = None;
             {
                 let mut prof = prof_title_toggle.borrow_mut();
                 if let Some(page) = prof.current_page_mut() {
                     mutate_target_appearance(page, target, st, |app| {
-                        app.show_title = !app.show_title;
-                        is_shown = app.show_title;
+                        let next_vis = !app.resolved_slot(pos).visible;
+                        app.set_slot_visible(pos, next_vis);
+                        updated_app = Some(app.clone());
                     });
                 }
             }
             persist_title_toggle();
-            btn.set_icon_name(if is_shown { "view-reveal-symbolic" } else { "view-conceal-symbolic" });
-            btn.set_tooltip_text(Some(if is_shown { "Hide Title on Key" } else { "Show Title on Key" }));
+
+            if let Some(ref app_snap) = updated_app {
+                insp_title_toggle.is_updating.set(true);
+                insp_title_toggle.sync_label_controls(app_snap, false);
+                insp_title_toggle.is_updating.set(false);
+                insp_title_toggle.refresh_preview_labels(Some(app_snap), true);
+            }
 
             let prof = prof_title_toggle.borrow();
             canvas_title_toggle.render_profile_page(&prof);
-            let act_opt = match target {
-                InspectorTarget::Key(k) => prof.current_page().and_then(|p| p.keys.get(&k)),
-                InspectorTarget::Dial(d) => prof.current_page().and_then(|p| p.dial_actions.get(&d)),
-                InspectorTarget::Touchscreen => prof.current_page().and_then(|p| p.touchscreen_action.as_ref()),
-            };
-            if let Some(act) = act_opt {
-                insp_title_toggle.update_preview_only(act);
-            }
             drop(prof);
             Self::sync_hardware_target(&devs_title_toggle, *act_title_toggle.borrow(), &hw_title_toggle, &prof_title_toggle.borrow(), target);
         });
 
-        // 2. Font Dialog Button (Typography)
+        // 2. Font Dialog Button (Per-Position Typography)
         let prof_font = profile.clone();
         let canvas_font = canvas.clone();
         let insp_font = inspector.clone();
@@ -5267,22 +5260,33 @@ impl MainWindow {
             }
             let target = *insp_font.current_target.borrow();
             let st = insp_font.selected_state_idx.get();
+            let pos = insp_font.selected_label_pos.get();
             if let Some(desc) = fdb.font_desc() {
                 let fam = desc.family().map(|s| s.to_string()).unwrap_or_else(|| "Cantarell".into());
-                let sz = (desc.size() / pango::SCALE).max(6) as u32;
+                let raw_sz = desc.size() / pango::SCALE;
+                let mut updated_app: Option<KeyAppearance> = None;
+                let mut final_sz = 11u32;
                 {
                     let mut prof = prof_font.borrow_mut();
                     if let Some(page) = prof.current_page_mut() {
                         mutate_target_appearance(page, target, st, |app| {
-                            app.font_family = fam;
-                            app.font_size = sz;
+                            final_sz = if raw_sz >= 6 {
+                                raw_sz as u32
+                            } else {
+                                app.resolved_slot(pos).font_size
+                            };
+                            app.set_slot_font(pos, fam.clone(), final_sz);
+                            updated_app = Some(app.clone());
                         });
                     }
                 }
                 persist_font();
                 insp_font.is_updating.set(true);
-                insp_font.font_size_spin.set_value(sz as f64);
+                insp_font.font_size_spin.set_value(final_sz as f64);
                 insp_font.is_updating.set(false);
+                if let Some(ref app_snap) = updated_app {
+                    insp_font.refresh_preview_labels(Some(app_snap), true);
+                }
 
                 let prof = prof_font.borrow();
                 canvas_font.render_profile_page(&prof);
@@ -5291,7 +5295,7 @@ impl MainWindow {
             }
         });
 
-        // 3. Font Size Stepper
+        // 3. Font Size Stepper (Per-Position)
         let prof_spin = profile.clone();
         let canvas_spin = canvas.clone();
         let insp_spin = inspector.clone();
@@ -5306,14 +5310,22 @@ impl MainWindow {
             }
             let target = *insp_spin.current_target.borrow();
             let st = insp_spin.selected_state_idx.get();
+            let pos = insp_spin.selected_label_pos.get();
             let sz = spin.value() as u32;
+            let mut updated_app: Option<KeyAppearance> = None;
             {
                 let mut prof = prof_spin.borrow_mut();
                 if let Some(page) = prof.current_page_mut() {
-                    mutate_target_appearance(page, target, st, |app| app.font_size = sz);
+                    mutate_target_appearance(page, target, st, |app| {
+                        app.set_slot_font_size(pos, sz);
+                        updated_app = Some(app.clone());
+                    });
                 }
             }
             persist_spin();
+            if let Some(ref app_snap) = updated_app {
+                insp_spin.refresh_preview_labels(Some(app_snap), true);
+            }
             let prof = prof_spin.borrow();
             canvas_spin.render_profile_page(&prof);
             drop(prof);
@@ -5399,14 +5411,22 @@ impl MainWindow {
             }
             let target = *insp_target_fg.borrow();
             let st = insp_fg_state.selected_state_idx.get();
+            let pos = insp_fg_state.selected_label_pos.get();
             let hex = rgba_to_hex(&cp.rgba());
+            let mut updated_app: Option<KeyAppearance> = None;
             {
                 let mut prof = prof_fg.borrow_mut();
                 if let Some(page) = prof.current_page_mut() {
-                    mutate_target_appearance(page, target, st, |app| app.text_color = hex);
+                    mutate_target_appearance(page, target, st, |app| {
+                        app.set_slot_text_color(pos, hex.clone());
+                        updated_app = Some(app.clone());
+                    });
                 }
             }
             persist_fg();
+            if let Some(ref app_snap) = updated_app {
+                insp_fg_state.refresh_preview_labels(Some(app_snap), true);
+            }
             let prof = prof_fg.borrow();
             canvas_fg.render_profile_page(&prof);
             drop(prof);
@@ -5636,62 +5656,57 @@ impl MainWindow {
         let connect_pos = |btn: &gtk::Button,
                            pos: TextVerticalAlign,
                            prof: Rc<RefCell<Profile>>,
-                           can: Rc<Canvas>,
                            target_ref: Rc<RefCell<InspectorTarget>>,
                            insp: Rc<PropertyInspector>,
-                           hw: Rc<RefCell<HardwareManager>>,
-                           devs: Rc<RefCell<Vec<ConnectedDevice>>>,
-                           act: Rc<RefCell<usize>>,
                            persist: Rc<dyn Fn()>| {
             btn.connect_clicked(move |_| {
                 let target = *target_ref.borrow();
                 let st = insp.selected_state_idx.get();
+                insp.selected_label_pos.set(pos);
+                let mut snapshot: Option<KeyAppearance> = None;
+                let mut changed_existing = false;
                 {
                     let mut p = prof.borrow_mut();
                     if let Some(page) = p.current_page_mut() {
-                        mutate_target_appearance(page, target, st, |app| {
-                            app.vertical_align = pos;
-                            if app.has_plugin_labels() {
-                                let promoted = app.combined_display_summary();
-                                if !promoted.is_empty() && app.title.is_empty() {
-                                    app.title = promoted;
-                                }
-                                app.top_label = None;
-                                app.center_label = None;
-                                app.bottom_label = None;
+                        let existing = match target {
+                            InspectorTarget::Key(k) => page.keys.get_mut(&k),
+                            InspectorTarget::Dial(d) => page.dial_actions.get_mut(&d),
+                            InspectorTarget::Touchscreen => page.touchscreen_action.as_mut(),
+                        };
+                        if let Some(act) = existing {
+                            let apply = |app: &mut KeyAppearance| {
+                                app.promote_legacy_title_to_slots();
+                                app.vertical_align = pos;
+                            };
+                            if act.states.is_empty() {
+                                act.states.push(act.appearance.clone());
                             }
-                        });
+                            let idx = st.min(act.states.len() - 1);
+                            apply(&mut act.states[idx]);
+                            if idx == act.current_state {
+                                apply(&mut act.appearance);
+                            }
+                            snapshot = Some(act.states[idx].clone());
+                            changed_existing = true;
+                        }
                     }
                 }
-                persist();
-                let p = prof.borrow();
-                can.render_profile_page(&p);
-
-                insp.pos_top_btn.remove_css_class("suggested-action");
-                insp.pos_mid_btn.remove_css_class("suggested-action");
-                insp.pos_bot_btn.remove_css_class("suggested-action");
-                match pos {
-                    TextVerticalAlign::Top => {
-                        insp.pos_top_btn.add_css_class("suggested-action");
-                        insp.preview_inner_label.set_valign(gtk::Align::Start);
-                    }
-                    TextVerticalAlign::Center => {
-                        insp.pos_mid_btn.add_css_class("suggested-action");
-                        insp.preview_inner_label.set_valign(gtk::Align::Center);
-                    }
-                    TextVerticalAlign::Bottom => {
-                        insp.pos_bot_btn.add_css_class("suggested-action");
-                        insp.preview_inner_label.set_valign(gtk::Align::End);
-                    }
+                if changed_existing {
+                    persist();
                 }
-                drop(p);
-                Self::sync_hardware_target(&devs, *act.borrow(), &hw, &prof.borrow(), target);
+                let app_view = snapshot.unwrap_or_else(|| KeyAppearance {
+                    vertical_align: pos,
+                    ..Default::default()
+                });
+                insp.is_updating.set(true);
+                insp.sync_label_controls(&app_view, true);
+                insp.is_updating.set(false);
             });
         };
 
-        connect_pos(&inspector.pos_top_btn, TextVerticalAlign::Top, profile.clone(), canvas.clone(), inspector.current_target.clone(), inspector.clone(), hardware_manager.clone(), connected_devices.clone(), active_device_idx.clone(), persist_profiles.clone());
-        connect_pos(&inspector.pos_mid_btn, TextVerticalAlign::Center, profile.clone(), canvas.clone(), inspector.current_target.clone(), inspector.clone(), hardware_manager.clone(), connected_devices.clone(), active_device_idx.clone(), persist_profiles.clone());
-        connect_pos(&inspector.pos_bot_btn, TextVerticalAlign::Bottom, profile.clone(), canvas.clone(), inspector.current_target.clone(), inspector.clone(), hardware_manager.clone(), connected_devices.clone(), active_device_idx.clone(), persist_profiles.clone());
+        connect_pos(&inspector.pos_top_btn, TextVerticalAlign::Top, profile.clone(), inspector.current_target.clone(), inspector.clone(), persist_profiles.clone());
+        connect_pos(&inspector.pos_mid_btn, TextVerticalAlign::Center, profile.clone(), inspector.current_target.clone(), inspector.clone(), persist_profiles.clone());
+        connect_pos(&inspector.pos_bot_btn, TextVerticalAlign::Bottom, profile.clone(), inspector.current_target.clone(), inspector.clone(), persist_profiles.clone());
 
         // 10. Multi-State Selector Radio Buttons (State 0 / State 1)
         let prof_state = profile.clone();
@@ -5793,13 +5808,17 @@ impl MainWindow {
                             action.parameters.remove("icon_path");
                         }
 
-                        // Update action.appearance to the chosen app's title and icon
-                        action.appearance.title = app_name.clone();
+                        // Update action.appearance to the chosen app's label and icon
+                        let label_pos = match target {
+                            InspectorTarget::Dial(_) => TextVerticalAlign::Center,
+                            _ => TextVerticalAlign::Bottom,
+                        };
+                        action.appearance.set_slot_text(label_pos, app_name.clone(), false);
                         action.appearance.icon_path = resolved_icon.clone();
 
-                        // Synchronize all states so active_appearance() immediately displays the app icon & title
+                        // Synchronize all states so active_appearance() immediately displays the app icon & label
                         for state in action.states.iter_mut() {
-                            state.title = app_name.clone();
+                            state.set_slot_text(label_pos, app_name.clone(), false);
                             state.icon_path = resolved_icon.clone();
                         }
                         if action.states.is_empty() {
@@ -7057,7 +7076,7 @@ fn sync_go_to_page_labels_in_page(
 ) -> bool {
     let mut changed = false;
     for action in page.keys.values_mut() {
-        if action.action_id != "ballista.deck_control" || action.appearance.custom_title_override {
+        if action.action_id != "ballista.deck_control" {
             continue;
         }
         let merged = action.merged_settings_json();
@@ -7101,26 +7120,36 @@ fn sync_go_to_page_labels_in_page(
             .cloned()
             .unwrap_or_else(|| format!("Page {target_page}"));
         let dev_label = deck_info.display_name.clone();
-        let combined_title = format!("{dev_label} · {page_label}");
         let top_opt = Some(dev_label);
         let bot_opt = Some(page_label);
 
-        if action.appearance.top_label != top_opt
-            || action.appearance.center_label.is_some()
-            || action.appearance.bottom_label != bot_opt
-            || action.appearance.title != combined_title
-        {
-            action.appearance.top_label = top_opt.clone();
-            action.appearance.center_label = None;
-            action.appearance.bottom_label = bot_opt.clone();
-            action.appearance.title = combined_title.clone();
-            for st in action.states.iter_mut() {
-                st.top_label = top_opt.clone();
-                st.center_label = None;
-                st.bottom_label = bot_opt.clone();
-                st.title = combined_title.clone();
+        let sync_one = |app: &mut KeyAppearance| -> bool {
+            let before_top = app.top_label.clone();
+            let before_cen = app.center_label.clone();
+            let before_bot = app.bottom_label.clone();
+            let before_title = app.title.clone();
+            if !app.is_slot_custom_override(TextVerticalAlign::Top) {
+                app.top_label = top_opt.clone();
             }
+            if !app.is_slot_custom_override(TextVerticalAlign::Center) {
+                app.center_label = None;
+            }
+            if !app.is_slot_custom_override(TextVerticalAlign::Bottom) {
+                app.bottom_label = bot_opt.clone();
+            }
+            app.sync_legacy_summary();
+            app.top_label != before_top
+                || app.center_label != before_cen
+                || app.bottom_label != before_bot
+                || app.title != before_title
+        };
+        if sync_one(&mut action.appearance) {
             changed = true;
+        }
+        for st in action.states.iter_mut() {
+            if sync_one(st) {
+                changed = true;
+            }
         }
     }
     changed

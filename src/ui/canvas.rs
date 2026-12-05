@@ -702,14 +702,40 @@ fn touch_strip_dimensions(kind: DeviceKind, btn_size: i32, spacing: u32) -> (i32
     (strip_w, strip_h, slot_w, inner_h as i32)
 }
 
-#[derive(Clone)]
-pub struct KeyLabelSlotState {
-    pub top: String,
-    pub center: String,
-    pub bottom: String,
+#[derive(Clone, PartialEq, Eq)]
+pub struct SingleLabelVisual {
+    pub text: String,
     pub font_family: String,
     pub font_size: u32,
     pub text_color: String,
+}
+
+impl Default for SingleLabelVisual {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            font_family: "Cantarell".to_string(),
+            font_size: 11,
+            text_color: "#ffffff".to_string(),
+        }
+    }
+}
+
+impl SingleLabelVisual {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+    }
+}
+
+#[derive(Clone)]
+pub struct KeyLabelSlotState {
+    pub top: SingleLabelVisual,
+    pub center: SingleLabelVisual,
+    pub bottom: SingleLabelVisual,
     pub marquee_start: std::time::Instant,
     pub needs_scroll: Rc<Cell<bool>>,
 }
@@ -717,12 +743,9 @@ pub struct KeyLabelSlotState {
 impl Default for KeyLabelSlotState {
     fn default() -> Self {
         Self {
-            top: String::new(),
-            center: String::new(),
-            bottom: String::new(),
-            font_family: "Cantarell".to_string(),
-            font_size: 11,
-            text_color: "#ffffff".to_string(),
+            top: SingleLabelVisual::default(),
+            center: SingleLabelVisual::default(),
+            bottom: SingleLabelVisual::default(),
             marquee_start: std::time::Instant::now(),
             needs_scroll: Rc::new(Cell::new(false)),
         }
@@ -770,7 +793,8 @@ pub struct Canvas {
     pub key_icons: Rc<RefCell<Vec<Picture>>>,
     pub touch_segments: Rc<RefCell<Vec<Box>>>,
     pub touch_native_canvases: Rc<RefCell<Vec<DrawingArea>>>,
-    pub touch_labels: Rc<RefCell<Vec<Label>>>,
+    pub touch_labels: Rc<RefCell<Vec<DrawingArea>>>,
+    pub touch_label_states: Rc<RefCell<Vec<Rc<RefCell<Option<(crate::models::KeyAppearance, bool)>>>>>>,
     pub touch_icons: Rc<RefCell<Vec<Picture>>>,
     pub touch_capsule: Rc<RefCell<Option<Box>>>,
     pub touch_overlay: Rc<RefCell<Option<Overlay>>>,
@@ -952,6 +976,7 @@ impl Canvas {
             touch_segments: Rc::new(RefCell::new(Vec::new())),
             touch_native_canvases: Rc::new(RefCell::new(Vec::new())),
             touch_labels: Rc::new(RefCell::new(Vec::new())),
+            touch_label_states: Rc::new(RefCell::new(Vec::new())),
             touch_icons: Rc::new(RefCell::new(Vec::new())),
             touch_capsule: Rc::new(RefCell::new(None)),
             touch_overlay: Rc::new(RefCell::new(None)),
@@ -1270,6 +1295,7 @@ impl Canvas {
         self.touch_segments.borrow_mut().clear();
         self.touch_native_canvases.borrow_mut().clear();
         self.touch_labels.borrow_mut().clear();
+        self.touch_label_states.borrow_mut().clear();
         self.touch_icons.borrow_mut().clear();
         *self.touch_capsule.borrow_mut() = None;
         *self.touch_overlay.borrow_mut() = None;
@@ -1395,11 +1421,11 @@ impl Canvas {
                             cr,
                             w,
                             h,
-                            &st.top,
+                            &st.top.text,
                             TextVerticalAlign::Top,
-                            &st.font_family,
-                            st.font_size,
-                            &st.text_color,
+                            &st.top.font_family,
+                            st.top.font_size,
+                            &st.top.text_color,
                             elapsed,
                         );
                     }
@@ -1408,11 +1434,11 @@ impl Canvas {
                             cr,
                             w,
                             h,
-                            &st.center,
+                            &st.center.text,
                             TextVerticalAlign::Center,
-                            &st.font_family,
-                            st.font_size,
-                            &st.text_color,
+                            &st.center.font_family,
+                            st.center.font_size,
+                            &st.center.text_color,
                             elapsed,
                         );
                     }
@@ -1421,11 +1447,11 @@ impl Canvas {
                             cr,
                             w,
                             h,
-                            &st.bottom,
+                            &st.bottom.text,
                             TextVerticalAlign::Bottom,
-                            &st.font_family,
-                            st.font_size,
-                            &st.text_color,
+                            &st.bottom.font_family,
+                            st.bottom.font_size,
+                            &st.bottom.text_color,
                             elapsed,
                         );
                     }
@@ -1800,6 +1826,7 @@ impl Canvas {
             let mut touch_segments = Vec::new();
             let mut touch_native_canvases = Vec::new();
             let mut touch_labels = Vec::new();
+            let mut touch_label_states = Vec::new();
             let mut touch_icons = Vec::new();
 
             for slot_idx in 0..dial_count {
@@ -1830,11 +1857,33 @@ impl Canvas {
                 slot_icon.set_visible(false);
                 slot_icon.set_can_target(false);
 
-                let slot_label = Label::new(None);
-                slot_label.add_css_class("deck-touch-slot-label");
-                slot_label.set_halign(gtk::Align::Center);
-                slot_label.set_valign(gtk::Align::Center);
+                let slot_label_state: Rc<RefCell<Option<(crate::models::KeyAppearance, bool)>>> =
+                    Rc::new(RefCell::new(None));
+                let slot_label = DrawingArea::new();
+                slot_label.set_hexpand(true);
+                slot_label.set_vexpand(true);
+                slot_label.set_halign(gtk::Align::Fill);
+                slot_label.set_valign(gtk::Align::Fill);
+                slot_label.set_visible(false);
                 slot_label.set_can_target(false);
+                {
+                    let state_draw = slot_label_state.clone();
+                    slot_label.set_draw_func(move |_area, cr, width, height| {
+                        if width <= 0 || height <= 0 {
+                            return;
+                        }
+                        if let Some((ref app, allow_custom)) = *state_draw.borrow() {
+                            crate::core::hardware::draw_key_appearance_labels_filtered(
+                                cr,
+                                width as f64,
+                                height as f64,
+                                app,
+                                0.0,
+                                allow_custom,
+                            );
+                        }
+                    });
+                }
 
                 let slot_drop_veil = Box::new(Orientation::Vertical, 0);
                 slot_drop_veil.add_css_class("deck-touch-drop-veil");
@@ -2105,6 +2154,7 @@ impl Canvas {
                 touch_segments.push(slot_box);
                 touch_native_canvases.push(slot_native_da);
                 touch_labels.push(slot_label);
+                touch_label_states.push(slot_label_state);
                 touch_icons.push(slot_icon);
                 touch_drop_veils.push(slot_drop_veil);
                 touch_drop_icons.push(slot_drop_plus);
@@ -2155,6 +2205,7 @@ impl Canvas {
             *self.touch_segments.borrow_mut() = touch_segments;
             *self.touch_native_canvases.borrow_mut() = touch_native_canvases;
             *self.touch_labels.borrow_mut() = touch_labels;
+            *self.touch_label_states.borrow_mut() = touch_label_states;
             *self.touch_icons.borrow_mut() = touch_icons;
             *self.touch_capsule.borrow_mut() = Some(touch_capsule);
             *self.touch_overlay.borrow_mut() = Some(touch_overlay);
@@ -3140,46 +3191,47 @@ impl Canvas {
                         })
                         .unwrap_or(true);
 
-                    let (new_top, new_center, new_bottom) = if !app.show_title {
-                        (String::new(), String::new(), String::new())
-                    } else if app.has_plugin_labels() {
-                        (
-                            app.top_label.clone().unwrap_or_default(),
-                            app.center_label.clone().unwrap_or_default(),
-                            app.bottom_label.clone().unwrap_or_default(),
-                        )
-                    } else if title_editable {
-                        let title = if app.title.is_empty() {
-                            String::new()
-                        } else {
-                            app.title.clone()
-                        };
-                        match app.vertical_align {
-                            TextVerticalAlign::Top => (title, String::new(), String::new()),
-                            TextVerticalAlign::Center => (String::new(), title, String::new()),
-                            TextVerticalAlign::Bottom => (String::new(), String::new(), title),
+                    let allow_any_labels = title_editable || app.has_plugin_labels();
+                    let to_visual = |pos: TextVerticalAlign| -> SingleLabelVisual {
+                        if !allow_any_labels {
+                            return SingleLabelVisual::default();
                         }
-                    } else {
-                        (String::new(), String::new(), String::new())
+                        let slot = app.resolved_slot(pos);
+                        if slot.is_drawn() {
+                            SingleLabelVisual {
+                                text: slot.text,
+                                font_family: slot.font_family,
+                                font_size: slot.font_size,
+                                text_color: slot.text_color,
+                            }
+                        } else {
+                            SingleLabelVisual::default()
+                        }
                     };
+                    let new_top = to_visual(TextVerticalAlign::Top);
+                    let new_center = to_visual(TextVerticalAlign::Center);
+                    let new_bottom = to_visual(TextVerticalAlign::Bottom);
 
                     let mut label_dirty = false;
                     if let Some(st_rc) = label_states.get(idx) {
                         let mut st = st_rc.borrow_mut();
-                        let text_changed = st.top != new_top
-                            || st.center != new_center
-                            || st.bottom != new_bottom
-                            || st.font_family != app.font_family
-                            || st.font_size != app.font_size;
-                        let color_changed = st.text_color != app.text_color;
-                        if text_changed || color_changed {
+                        let text_or_metrics_changed = st.top.text != new_top.text
+                            || st.top.font_family != new_top.font_family
+                            || st.top.font_size != new_top.font_size
+                            || st.center.text != new_center.text
+                            || st.center.font_family != new_center.font_family
+                            || st.center.font_size != new_center.font_size
+                            || st.bottom.text != new_bottom.text
+                            || st.bottom.font_family != new_bottom.font_family
+                            || st.bottom.font_size != new_bottom.font_size;
+                        let color_changed = st.top.text_color != new_top.text_color
+                            || st.center.text_color != new_center.text_color
+                            || st.bottom.text_color != new_bottom.text_color;
+                        if text_or_metrics_changed || color_changed {
                             st.top = new_top;
                             st.center = new_center;
                             st.bottom = new_bottom;
-                            st.font_family = app.font_family.clone();
-                            st.font_size = app.font_size;
-                            st.text_color = app.text_color.clone();
-                            if text_changed {
+                            if text_or_metrics_changed {
                                 st.marquee_start = std::time::Instant::now();
                             }
                             label_dirty = true;
@@ -3429,6 +3481,7 @@ impl Canvas {
             drop(key_sigs);
             drop(key_meta);
             let touch_labels = self.touch_labels.borrow();
+            let touch_label_states = self.touch_label_states.borrow();
             let touch_icons = self.touch_icons.borrow();
             let touch_segs = self.touch_segments.borrow();
             let touch_native_canvases = self.touch_native_canvases.borrow();
@@ -3538,7 +3591,6 @@ impl Canvas {
                 for (idx, _seg) in touch_segs.iter().enumerate() {
                     if let Some(action) = page.dial_actions.get(&idx) {
                         let app = action.active_appearance();
-                        let display_title = app.combined_display_summary();
 
                         let has_custom_path = app
                             .icon_path
@@ -3558,16 +3610,35 @@ impl Canvas {
                             }
                         }
 
-                        if let Some(label) = touch_labels.get(idx) {
+                        let dial_title_editable = native_host_opt
+                            .as_ref()
+                            .map(|h| {
+                                h.is_title_editable(
+                                    &action.plugin_id,
+                                    &action.action_id,
+                                    crate::native_sdk::SlotSurface::Dial,
+                                )
+                            })
+                            .unwrap_or(true);
+                        if let Some(label_da) = touch_labels.get(idx) {
                             if show_native_touch {
-                                label.set_visible(false);
+                                if let Some(st_rc) = touch_label_states.get(idx) {
+                                    *st_rc.borrow_mut() = None;
+                                }
+                                label_da.set_visible(false);
                             } else {
-                                label.set_text(&display_title);
-                                label.set_visible(!display_title.is_empty());
-                                match app.vertical_align {
-                                    TextVerticalAlign::Top => label.set_valign(gtk::Align::Start),
-                                    TextVerticalAlign::Center => label.set_valign(gtk::Align::Center),
-                                    TextVerticalAlign::Bottom => label.set_valign(gtk::Align::End),
+                                let show_lbl = (dial_title_editable || app.has_plugin_labels())
+                                    && app.has_any_visible_label();
+                                if let Some(st_rc) = touch_label_states.get(idx) {
+                                    *st_rc.borrow_mut() = if show_lbl {
+                                        Some((app.clone(), dial_title_editable))
+                                    } else {
+                                        None
+                                    };
+                                }
+                                label_da.set_visible(show_lbl);
+                                if show_lbl {
+                                    label_da.queue_draw();
                                 }
                             }
                         }
@@ -3653,13 +3724,9 @@ impl Canvas {
                         }
 
                         let bg = app.bg_color.as_deref().unwrap_or("transparent");
-                        let fg = &app.text_color;
-                        let font = &app.font_family;
-                        let size = app.font_size;
                         css.push_str(&format!(
-                            ".deck-touch-slot.deck-touch-slot-{} {{ background-color: {}; }}\n\
-                             .deck-touch-slot.deck-touch-slot-{} label {{ color: {}; font-family: '{}'; font-size: {}pt; font-weight: bold; }}\n",
-                            idx, bg, idx, fg, font, size
+                            ".deck-touch-slot.deck-touch-slot-{} {{ background-color: {}; }}\n",
+                            idx, bg
                         ));
                     } else {
                         touch_sigs[idx] = None;
@@ -3667,8 +3734,10 @@ impl Canvas {
                         if let Some(nda) = touch_native_canvases.get(idx) {
                             nda.set_visible(false);
                         }
+                        if let Some(st_rc) = touch_label_states.get(idx) {
+                            *st_rc.borrow_mut() = None;
+                        }
                         if let Some(label) = touch_labels.get(idx) {
-                            label.set_text("");
                             label.set_visible(false);
                         }
                         if let Some(icon) = touch_icons.get(idx) {

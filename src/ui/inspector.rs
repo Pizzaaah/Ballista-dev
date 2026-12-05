@@ -107,11 +107,10 @@ pub struct PropertyInspector {
     pub title_row: Box,
     pub font_row: Box,
     pub btn_color_row: Box,
-    pub text_color_row: Box,
-    pub pos_row: Box,
     pub icon_row: Box,
     pub scale_row: Box,
     pub scale_caption: Label,
+    pub selected_label_pos: Rc<Cell<TextVerticalAlign>>,
     pub app_row: Box,
     pub args_row: Box,
     pub args_entry: Entry,
@@ -139,9 +138,8 @@ pub struct PropertyInspector {
     pub preview_tile: Overlay,
     pub preview_sizer: Box,
     pub preview_native_da: gtk::DrawingArea,
-    pub preview_inner_label: Label,
-    pub preview_top_label: Label,
-    pub preview_center_label: Label,
+    pub preview_label_da: gtk::DrawingArea,
+    pub preview_label_state: Rc<RefCell<Option<(crate::models::KeyAppearance, bool)>>>,
     pub preview_icon: Picture,
     pub left_preview_col: Box,
     pub state_dots_box: Box,
@@ -507,33 +505,38 @@ impl PropertyInspector {
         preview_icon.set_visible(false);
         preview_icon.set_can_target(false);
 
-        let make_prev_label = |valign: gtk::Align| {
-            let lbl = Label::new(Some(""));
-            lbl.set_valign(valign);
-            lbl.set_halign(gtk::Align::Fill);
-            lbl.set_xalign(0.5);
-            lbl.set_wrap(false);
-            lbl.set_single_line_mode(true);
-            lbl.set_ellipsize(pango::EllipsizeMode::End);
-            lbl.set_margin_start(4);
-            lbl.set_margin_end(4);
-            lbl.set_margin_top(3);
-            lbl.set_margin_bottom(3);
-            lbl.add_css_class("deck-key-label");
-            lbl.set_visible(false);
-            lbl
-        };
-
-        let preview_inner_label = make_prev_label(gtk::Align::End);
-        let preview_top_label = make_prev_label(gtk::Align::Start);
-        let preview_center_label = make_prev_label(gtk::Align::Center);
+        let preview_label_state: Rc<RefCell<Option<(crate::models::KeyAppearance, bool)>>> =
+            Rc::new(RefCell::new(None));
+        let preview_label_da = gtk::DrawingArea::new();
+        preview_label_da.set_hexpand(true);
+        preview_label_da.set_vexpand(true);
+        preview_label_da.set_halign(gtk::Align::Fill);
+        preview_label_da.set_valign(gtk::Align::Fill);
+        preview_label_da.set_visible(false);
+        preview_label_da.set_can_target(false);
+        {
+            let state_draw = preview_label_state.clone();
+            preview_label_da.set_draw_func(move |_area, cr, width, height| {
+                if width <= 0 || height <= 0 {
+                    return;
+                }
+                if let Some((ref app, allow_custom)) = *state_draw.borrow() {
+                    crate::core::hardware::draw_key_appearance_labels_filtered(
+                        cr,
+                        width as f64,
+                        height as f64,
+                        app,
+                        0.0,
+                        allow_custom,
+                    );
+                }
+            });
+        }
 
         preview_tile.set_child(Some(&preview_sizer));
         preview_tile.add_overlay(&preview_native_da);
         preview_tile.add_overlay(&preview_icon);
-        preview_tile.add_overlay(&preview_top_label);
-        preview_tile.add_overlay(&preview_center_label);
-        preview_tile.add_overlay(&preview_inner_label);
+        preview_tile.add_overlay(&preview_label_da);
 
         // State dots
         let state_dots_box = Box::new(Orientation::Horizontal, 6);
@@ -561,42 +564,74 @@ impl PropertyInspector {
         let appearance_box = Box::new(Orientation::Vertical, 8);
         appearance_box.set_halign(gtk::Align::Start);
 
-        // 1. Title row
+        // 1. Label row: text entry + per-position visibility eye + Top / Center / Bottom selector
         let title_row = Box::new(Orientation::Horizontal, 10);
-        let title_caption = Label::new(Some("Title:"));
+        title_row.set_margin_bottom(4);
+        let title_caption = Label::new(Some("Label:"));
         title_caption.set_size_request(100, -1);
         title_caption.set_xalign(0.0);
+        title_caption.set_valign(gtk::Align::Start);
+        title_caption.set_margin_top(7);
 
+        let label_controls_col = Box::new(Orientation::Vertical, 6);
+
+        let label_input_row = Box::new(Orientation::Horizontal, 8);
         let title_entry = Entry::new();
-        title_entry.set_placeholder_text(Some("Key title text..."));
+        title_entry.set_placeholder_text(None);
         title_entry.set_size_request(240, -1);
 
         let title_toggle_btn = Button::from_icon_name("view-reveal-symbolic");
         title_toggle_btn.add_css_class("flat");
-        title_toggle_btn.set_tooltip_text(Some("Hide Title on Key"));
+        title_toggle_btn.set_tooltip_text(Some("Hide Bottom Label"));
+
+        label_input_row.append(&title_entry);
+        label_input_row.append(&title_toggle_btn);
+
+        let pos_btns_row = Box::new(Orientation::Horizontal, 8);
+        let pos_top_btn = Button::with_label("Top");
+        let pos_mid_btn = Button::with_label("Center");
+        let pos_bot_btn = Button::with_label("Bottom");
+        pos_bot_btn.add_css_class("suggested-action");
+
+        pos_btns_row.append(&pos_top_btn);
+        pos_btns_row.append(&pos_mid_btn);
+        pos_btns_row.append(&pos_bot_btn);
+
+        label_controls_col.append(&label_input_row);
+        label_controls_col.append(&pos_btns_row);
 
         title_row.append(&title_caption);
-        title_row.append(&title_entry);
-        title_row.append(&title_toggle_btn);
+        title_row.append(&label_controls_col);
         appearance_box.append(&title_row);
 
-        // 2. Typography Row: Font family & Font size
+        // 2. Font Row: per-position Font family, Font size, and Text color
         let font_row = Box::new(Orientation::Horizontal, 10);
-        let font_caption = Label::new(Some("Font & Size:"));
+        let font_caption = Label::new(Some("Font:"));
         font_caption.set_size_request(100, -1);
         font_caption.set_xalign(0.0);
 
+        let font_controls_box = Box::new(Orientation::Horizontal, 6);
+
         let font_dialog = FontDialog::builder().title("Select Key Font").build();
         let font_dialog_button = FontDialogButton::new(Some(font_dialog));
-        font_dialog_button.set_size_request(190, -1);
+        font_dialog_button.set_level(gtk::FontLevel::Face);
+        font_dialog_button.set_size_request(158, -1);
 
         let font_size_spin = SpinButton::with_range(6.0, 48.0, 1.0);
         font_size_spin.set_value(11.0);
         font_size_spin.set_tooltip_text(Some("Font Size in pt"));
 
+        let fg_dialog = ColorDialog::builder().with_alpha(false).build();
+        let text_color_picker = ColorDialogButton::new(Some(fg_dialog));
+        text_color_picker.set_rgba(&RGBA::new(1.0, 1.0, 1.0, 1.0));
+        text_color_picker.set_tooltip_text(Some("Text Color"));
+
+        font_controls_box.append(&font_dialog_button);
+        font_controls_box.append(&font_size_spin);
+        font_controls_box.append(&text_color_picker);
+
         font_row.append(&font_caption);
-        font_row.append(&font_dialog_button);
-        font_row.append(&font_size_spin);
+        font_row.append(&font_controls_box);
         appearance_box.append(&font_row);
 
         // 3. Button Color Row (Pre-configured chips removed per user request)
@@ -617,36 +652,6 @@ impl PropertyInspector {
         btn_color_row.append(&btn_color_picker);
         btn_color_row.append(&btn_color_reset);
         appearance_box.append(&btn_color_row);
-
-        // 4. Text Color Row
-        let text_color_row = Box::new(Orientation::Horizontal, 10);
-        let text_color_caption = Label::new(Some("Text Color:"));
-        text_color_caption.set_size_request(100, -1);
-        text_color_caption.set_xalign(0.0);
-
-        let fg_dialog = ColorDialog::builder().with_alpha(false).build();
-        let text_color_picker = ColorDialogButton::new(Some(fg_dialog));
-        text_color_picker.set_rgba(&RGBA::new(1.0, 1.0, 1.0, 1.0));
-
-        text_color_row.append(&text_color_caption);
-        text_color_row.append(&text_color_picker);
-        appearance_box.append(&text_color_row);
-
-        // 5. Position Row
-        let pos_row = Box::new(Orientation::Horizontal, 10);
-        let pos_caption = Label::new(Some("Position:"));
-        pos_caption.set_size_request(100, -1);
-        pos_caption.set_xalign(0.0);
-        let pos_top_btn = Button::with_label("Top");
-        let pos_mid_btn = Button::with_label("Center");
-        let pos_bot_btn = Button::with_label("Bottom");
-        pos_bot_btn.add_css_class("suggested-action");
-
-        pos_row.append(&pos_caption);
-        pos_row.append(&pos_top_btn);
-        pos_row.append(&pos_mid_btn);
-        pos_row.append(&pos_bot_btn);
-        appearance_box.append(&pos_row);
 
         // 6. Icon Row
         let icon_row = Box::new(Orientation::Horizontal, 10);
@@ -903,11 +908,10 @@ impl PropertyInspector {
             title_row,
             font_row,
             btn_color_row,
-            text_color_row,
-            pos_row,
             icon_row,
             scale_row,
             scale_caption,
+            selected_label_pos: Rc::new(Cell::new(TextVerticalAlign::Bottom)),
             app_row,
             args_row,
             args_entry,
@@ -927,9 +931,8 @@ impl PropertyInspector {
             preview_tile,
             preview_sizer,
             preview_native_da,
-            preview_inner_label,
-            preview_top_label,
-            preview_center_label,
+            preview_label_da,
+            preview_label_state,
             preview_icon,
             left_preview_col,
             state_dots_box,
@@ -969,6 +972,78 @@ impl PropertyInspector {
         if *prev != css {
             self.preview_css_provider.load_from_data(&css);
             *prev = css;
+        }
+    }
+
+    /// Synchronizes the `Label:` text box, per-position visibility eye icon, `Top`/`Center`/`Bottom`
+    /// selector, and `Font:` controls (`Font`, `Size`, `Color`) to the currently selected position.
+    pub fn sync_label_controls(&self, app: &crate::models::KeyAppearance, force_entry: bool) {
+        let pos = self.selected_label_pos.get();
+        let slot = app.resolved_slot(pos);
+
+        self.pos_top_btn.remove_css_class("suggested-action");
+        self.pos_mid_btn.remove_css_class("suggested-action");
+        self.pos_bot_btn.remove_css_class("suggested-action");
+        match pos {
+            TextVerticalAlign::Top => self.pos_top_btn.add_css_class("suggested-action"),
+            TextVerticalAlign::Center => self.pos_mid_btn.add_css_class("suggested-action"),
+            TextVerticalAlign::Bottom => self.pos_bot_btn.add_css_class("suggested-action"),
+        }
+
+        if (force_entry || !self.title_entry.has_focus())
+            && self.title_entry.text().as_str() != slot.text
+        {
+            self.title_entry.set_text(&slot.text);
+        }
+
+        let pos_name = match pos {
+            TextVerticalAlign::Top => "Top",
+            TextVerticalAlign::Center => "Center",
+            TextVerticalAlign::Bottom => "Bottom",
+        };
+        if slot.visible {
+            self.title_toggle_btn.set_icon_name("view-reveal-symbolic");
+            self.title_toggle_btn
+                .set_tooltip_text(Some(&format!("Hide {pos_name} Label")));
+        } else {
+            self.title_toggle_btn.set_icon_name("view-conceal-symbolic");
+            self.title_toggle_btn
+                .set_tooltip_text(Some(&format!("Show {pos_name} Label")));
+        }
+
+        let fam = if slot.font_family.is_empty() {
+            "Cantarell"
+        } else {
+            slot.font_family.as_str()
+        };
+        let font_desc_str = format!("{fam} {}", slot.font_size.max(6));
+        self.font_dialog_button
+            .set_font_desc(&pango::FontDescription::from_string(&font_desc_str));
+        self.font_size_spin.set_value(slot.font_size.max(6) as f64);
+        self.text_color_picker
+            .set_rgba(&hex_to_rgba(&slot.text_color));
+    }
+
+    /// Updates the Inspector preview tile's Cairo 3-slot label overlay.
+    pub fn refresh_preview_labels(
+        &self,
+        app: Option<&crate::models::KeyAppearance>,
+        allow_custom_title: bool,
+    ) {
+        let should_show = match app {
+            Some(a) => {
+                if allow_custom_title {
+                    a.has_any_visible_label()
+                } else {
+                    a.has_plugin_labels() && a.has_any_visible_label()
+                }
+            }
+            None => false,
+        };
+        *self.preview_label_state.borrow_mut() = app.cloned().map(|a| (a, allow_custom_title));
+        self.preview_label_da.set_visible(should_show);
+        if should_show {
+            self.preview_label_da.queue_draw();
         }
     }
 
@@ -1049,8 +1124,6 @@ impl PropertyInspector {
                 self.font_row.set_visible(true);
                 self.btn_color_row.set_visible(true);
                 self.btn_color_caption.set_text("Button Color:");
-                self.text_color_row.set_visible(true);
-                self.pos_row.set_visible(true);
                 self.icon_row.set_visible(true);
                 self.icon_caption.set_text("Icon:");
                 self.browse_icon_btn.set_label("Browse Icon...");
@@ -1059,7 +1132,6 @@ impl PropertyInspector {
                 self.scale_caption.set_text("Icon Scale:");
                 self.swipe_row.set_visible(false);
                 self.state_dots_box.set_visible(false);
-                self.preview_inner_label.set_visible(true);
                 self.preview_tile.add_css_class("inspector-key-tile");
                 self.preview_tile.set_size_request(80, 80);
                 self.preview_sizer.set_size_request(78, 78);
@@ -1073,8 +1145,6 @@ impl PropertyInspector {
                 self.font_row.set_visible(true);
                 self.btn_color_row.set_visible(true);
                 self.btn_color_caption.set_text("Card Color:");
-                self.text_color_row.set_visible(true);
-                self.pos_row.set_visible(true);
                 self.icon_row.set_visible(true);
                 self.icon_caption.set_text("Card Icon:");
                 self.browse_icon_btn.set_label("Browse Icon...");
@@ -1083,7 +1153,6 @@ impl PropertyInspector {
                 self.scale_caption.set_text("Card Icon Scale:");
                 self.swipe_row.set_visible(false);
                 self.state_dots_box.set_visible(false);
-                self.preview_inner_label.set_visible(true);
                 self.preview_tile.add_css_class("inspector-dial-tile");
                 self.preview_tile.set_size_request(160, 80);
                 self.preview_sizer.set_size_request(158, 78);
@@ -1097,8 +1166,6 @@ impl PropertyInspector {
                 // Strictly 2 settings for Touch Strip:
                 self.title_row.set_visible(false);
                 self.font_row.set_visible(false);
-                self.text_color_row.set_visible(false);
-                self.pos_row.set_visible(false);
                 self.btn_color_row.set_visible(true);
                 self.btn_color_caption.set_text("Background Color:");
                 self.icon_row.set_visible(true);
@@ -1111,7 +1178,7 @@ impl PropertyInspector {
                 self.args_row.set_visible(false);
                 self.swipe_row.set_visible(true);
                 self.state_dots_box.set_visible(false);
-                self.preview_inner_label.set_visible(false);
+                self.refresh_preview_labels(None, false);
                 self.preview_tile.add_css_class("inspector-touch-tile");
                 self.preview_tile.set_size_request(160, 24);
             }
@@ -1521,37 +1588,20 @@ impl PropertyInspector {
             };
             self.title_row.set_visible(title_editable);
             self.font_row.set_visible(title_editable);
-            self.text_color_row.set_visible(title_editable);
-            self.pos_row.set_visible(title_editable);
 
-            self.title_entry.set_text(&app.title);
-
-            // Font & Size
-            self.font_size_spin.set_value(app.font_size as f64);
-            let font_desc_str = format!("{} {}", app.font_family, app.font_size);
-            self.font_dialog_button.set_font_desc(&pango::FontDescription::from_string(&font_desc_str));
+            self.selected_label_pos.set(app.vertical_align);
+            self.sync_label_controls(app, true);
 
             // Icon Scale
             self.icon_scale_spin.set_value(app.icon_scale as f64);
 
-            // Update alignment button styling
-            self.pos_top_btn.remove_css_class("suggested-action");
-            self.pos_mid_btn.remove_css_class("suggested-action");
-            self.pos_bot_btn.remove_css_class("suggested-action");
-            match app.vertical_align {
-                TextVerticalAlign::Top => self.pos_top_btn.add_css_class("suggested-action"),
-                TextVerticalAlign::Center => self.pos_mid_btn.add_css_class("suggested-action"),
-                TextVerticalAlign::Bottom => self.pos_bot_btn.add_css_class("suggested-action"),
-            }
-
-            // Update Color pickers & preview tile background
+            // Update Button Color picker & preview tile background
             if let Some(ref bg) = app.bg_color {
                 self.btn_color_picker.set_rgba(&hex_to_rgba(bg));
             } else {
                 self.btn_color_picker.set_rgba(&RGBA::new(0.098, 0.098, 0.125, 1.0));
             }
             self.apply_preview_bg_color(app.bg_color.as_deref());
-            self.text_color_picker.set_rgba(&hex_to_rgba(&app.text_color));
 
             if target == InspectorTarget::Touchscreen {
                 if act.action_id == "disabled" {
@@ -1728,52 +1778,7 @@ impl PropertyInspector {
             } else {
                 self.preview_icon.set_visible(false);
             }
-            if !app.show_title {
-                self.preview_top_label.set_text("");
-                self.preview_top_label.set_visible(false);
-                self.preview_center_label.set_text("");
-                self.preview_center_label.set_visible(false);
-                self.preview_inner_label.set_text("");
-                self.preview_inner_label.set_visible(false);
-            } else if app.has_plugin_labels() {
-                let top_txt = app.top_label.as_deref().unwrap_or("");
-                self.preview_top_label.set_text(top_txt);
-                self.preview_top_label.set_visible(!top_txt.is_empty());
-
-                let cen_txt = app.center_label.as_deref().unwrap_or("");
-                self.preview_center_label.set_text(cen_txt);
-                self.preview_center_label.set_visible(!cen_txt.is_empty());
-
-                let bot_txt = app.bottom_label.as_deref().unwrap_or("");
-                self.preview_inner_label.set_text(bot_txt);
-                self.preview_inner_label.set_visible(!bot_txt.is_empty());
-                self.preview_inner_label.set_valign(gtk::Align::End);
-            } else {
-                self.preview_top_label.set_text("");
-                self.preview_top_label.set_visible(false);
-                self.preview_center_label.set_text("");
-                self.preview_center_label.set_visible(false);
-                if title_editable && app.show_title && !app.title.is_empty() {
-                    self.preview_inner_label.set_text(&app.title);
-                    self.preview_inner_label.set_visible(true);
-                } else {
-                    self.preview_inner_label.set_text("");
-                    self.preview_inner_label.set_visible(false);
-                }
-                match app.vertical_align {
-                    TextVerticalAlign::Top => self.preview_inner_label.set_valign(gtk::Align::Start),
-                    TextVerticalAlign::Center => self.preview_inner_label.set_valign(gtk::Align::Center),
-                    TextVerticalAlign::Bottom => self.preview_inner_label.set_valign(gtk::Align::End),
-                }
-            }
-
-            if app.show_title {
-                self.title_toggle_btn.set_icon_name("view-reveal-symbolic");
-                self.title_toggle_btn.set_tooltip_text(Some("Hide Title on Key"));
-            } else {
-                self.title_toggle_btn.set_icon_name("view-conceal-symbolic");
-                self.title_toggle_btn.set_tooltip_text(Some("Show Title on Key"));
-            }
+            self.refresh_preview_labels(Some(app), title_editable);
         } else {
             self.preview_anim_gen.set(self.preview_anim_gen.get().wrapping_add(1));
             if let Some(src) = self.active_preview_anim.borrow_mut().take() {
@@ -1811,8 +1816,6 @@ impl PropertyInspector {
             let show_title_controls = target != InspectorTarget::Touchscreen;
             self.title_row.set_visible(show_title_controls);
             self.font_row.set_visible(show_title_controls);
-            self.text_color_row.set_visible(show_title_controls);
-            self.pos_row.set_visible(show_title_controls);
             *self.current_plugin_id.borrow_mut() = None;
             *self.current_plugin_name.borrow_mut() = None;
             self.plugin_settings_button.set_visible(false);
@@ -1824,22 +1827,23 @@ impl PropertyInspector {
             self.action_info_box.set_visible(false);
             self.dynamic_settings_box.set_visible(false);
             self.multi_action_box.set_visible(false);
-            self.title_entry.set_text("");
+            let default_pos = match target {
+                InspectorTarget::Dial(_) => TextVerticalAlign::Center,
+                _ => TextVerticalAlign::Bottom,
+            };
+            self.selected_label_pos.set(default_pos);
+            let default_app = crate::models::KeyAppearance {
+                vertical_align: default_pos,
+                ..Default::default()
+            };
+            self.sync_label_controls(&default_app, true);
             self.preview_native_da.set_visible(false);
             self.preview_icon.set_visible(false);
-            self.preview_inner_label.set_text("");
-            self.preview_inner_label.set_visible(false);
-            self.preview_top_label.set_text("");
-            self.preview_top_label.set_visible(false);
-            self.preview_center_label.set_text("");
-            self.preview_center_label.set_visible(false);
+            self.refresh_preview_labels(None, false);
             self.btn_color_picker.set_rgba(&RGBA::new(0.098, 0.098, 0.125, 1.0));
             self.apply_preview_bg_color(None);
-            self.text_color_picker.set_rgba(&RGBA::new(1.0, 1.0, 1.0, 1.0));
-            self.font_size_spin.set_value(11.0);
             self.icon_scale_spin.set_value(100.0);
             self.swipe_dropdown.set_selected(0);
-            self.font_dialog_button.set_font_desc(&pango::FontDescription::from_string("Cantarell 11"));
         }
 
         self.is_updating.set(false);
@@ -1877,16 +1881,7 @@ impl PropertyInspector {
         }
         let app = act.active_appearance();
 
-        if !self.title_entry.has_focus() && self.title_entry.text().as_str() != app.title {
-            self.title_entry.set_text(&app.title);
-        }
-        if app.show_title {
-            self.title_toggle_btn.set_icon_name("view-reveal-symbolic");
-            self.title_toggle_btn.set_tooltip_text(Some("Hide Title on Key"));
-        } else {
-            self.title_toggle_btn.set_icon_name("view-conceal-symbolic");
-            self.title_toggle_btn.set_tooltip_text(Some("Show Title on Key"));
-        }
+        self.sync_label_controls(app, false);
 
         if let Some(ref bg) = app.bg_color {
             self.btn_color_picker.set_rgba(&hex_to_rgba(bg));
@@ -1956,39 +1951,7 @@ impl PropertyInspector {
                 .unwrap_or(true)
         };
 
-        if !app.show_title {
-            self.preview_top_label.set_text("");
-            self.preview_top_label.set_visible(false);
-            self.preview_center_label.set_text("");
-            self.preview_center_label.set_visible(false);
-            self.preview_inner_label.set_text("");
-            self.preview_inner_label.set_visible(false);
-        } else if app.has_plugin_labels() {
-            let top_txt = app.top_label.as_deref().unwrap_or("");
-            self.preview_top_label.set_text(top_txt);
-            self.preview_top_label.set_visible(!top_txt.is_empty());
-
-            let cen_txt = app.center_label.as_deref().unwrap_or("");
-            self.preview_center_label.set_text(cen_txt);
-            self.preview_center_label.set_visible(!cen_txt.is_empty());
-
-            let bot_txt = app.bottom_label.as_deref().unwrap_or("");
-            self.preview_inner_label.set_text(bot_txt);
-            self.preview_inner_label.set_visible(!bot_txt.is_empty());
-            self.preview_inner_label.set_valign(gtk::Align::End);
-        } else {
-            self.preview_top_label.set_text("");
-            self.preview_top_label.set_visible(false);
-            self.preview_center_label.set_text("");
-            self.preview_center_label.set_visible(false);
-            if title_editable && app.show_title && !app.title.is_empty() {
-                self.preview_inner_label.set_text(&app.title);
-                self.preview_inner_label.set_visible(true);
-            } else {
-                self.preview_inner_label.set_text("");
-                self.preview_inner_label.set_visible(false);
-            }
-        }
+        self.refresh_preview_labels(Some(app), title_editable);
         self.is_updating.set(false);
     }
 
