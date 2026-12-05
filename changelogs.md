@@ -1,5 +1,9 @@
 # Changelogs
 
+## 0.1.15
+- Added explicit multi-line **`Enter`** support across all three label positions (**Top**, **Center**, **Bottom**) on keys, Studio Canvas previews, Inspector previews, and Stream Deck + dial cards: lines center horizontally per line, anchor by position (Top downward, Center vertically centered, Bottom upward), and keep short split lines stationary without marquee scrolling (scrolling only individual overflowing lines).
+- Replaced the Inspector **`Label:`** input with a compact auto-growing `gtk::TextView` that stays at single-line (`34px`) height by default and grows smoothly (`54px` → `74px`) as you press **`Enter`**, shrinking right back to 1 line when empty or single-line.
+
 ## 0.1.14
 - Reworked button and dial **Label** appearance editing into three independent position slots (**Top**, **Center**, **Bottom**): renamed `Title:` → **`Label:`** (blank input with no placeholder text) with plain **`Top`**, **`Center`**, and **`Bottom`** selector buttons tucked directly underneath, and consolidated **`Font:`** (`Font`, `Size`, and `Text Color` swatch) onto a single row.
 - Made label text, visibility eye toggle (`👁`), font family, font size, text color, and plugin custom-override protection completely independent per position across single- and multi-state keys, Stream Deck + dial cards, live preview tiles, marquee animations, and hardware LCD/touchstrip rendering, while transparently preserving legacy single-title profiles.

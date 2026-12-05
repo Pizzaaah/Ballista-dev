@@ -37,8 +37,21 @@ fn marquee_offset(elapsed_sec: f64, text_w: f64, clip_w: f64) -> (f64, f64) {
 
 /// Renders a strictly single-line button label (Top, Center, or Bottom) onto a Cairo context with
 /// proportional pixel sizing (`min_dim / 86.0`), crisp dark outline, and smooth horizontal
-/// marquee scrolling whenever the text spans wider than the button's inner width.
-/// Returns `true` if the text overflowed and requires marquee scrolling.
+const MAX_KEY_LABEL_LINES: usize = 4;
+
+fn extract_label_lines(text: &str, max_lines: usize) -> Vec<&str> {
+    text.split('\n')
+        .map(|s| s.trim_end_matches('\r').trim())
+        .filter(|s| !s.is_empty())
+        .take(max_lines)
+        .collect()
+}
+
+/// Renders one label zone (`Top`, `Center`, or `Bottom`) onto a Cairo context.
+/// Supports explicit multi-line breaks (`\n`) with independent horizontal centering per line,
+/// position-aware vertical anchoring (Top downward, Center vertically centered, Bottom upward),
+/// and smooth per-line horizontal marquee scrolling whenever an individual line overflows.
+/// Returns `true` if any line overflowed and requires marquee scrolling.
 pub fn draw_single_line_key_label(
     cr: &Context,
     w: f64,
@@ -50,21 +63,14 @@ pub fn draw_single_line_key_label(
     text_color_hex: &str,
     elapsed_sec: f64,
 ) -> bool {
-    let clean: String = text
-        .replace('\r', "")
-        .split('\n')
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if clean.is_empty() {
+    let lines = extract_label_lines(text, MAX_KEY_LABEL_LINES);
+    if lines.is_empty() {
         return false;
     }
 
     let min_dim = w.min(h).max(24.0);
     let px_size = ((font_size.max(6) as f64) * (min_dim / 86.0)).max(8.0);
 
-    let layout = pc::create_layout(cr);
     let mut font_desc = pango::FontDescription::new();
     font_desc.set_family(if font_family.is_empty() {
         "Cantarell"
@@ -73,61 +79,76 @@ pub fn draw_single_line_key_label(
     });
     font_desc.set_absolute_size(px_size * pango::SCALE as f64);
     font_desc.set_weight(pango::Weight::Bold);
-    layout.set_font_description(Some(&font_desc));
-    layout.set_single_paragraph_mode(true);
-    layout.set_text(&clean);
 
-    let (_, logical) = layout.pixel_extents();
-    let text_w = logical.width() as f64;
-    let text_h = logical.height() as f64;
+    let mut measured: Vec<(pango::Layout, f64, f64)> = Vec::with_capacity(lines.len());
+    for line in &lines {
+        let layout = pc::create_layout(cr);
+        layout.set_font_description(Some(&font_desc));
+        layout.set_single_paragraph_mode(true);
+        layout.set_text(line);
+        let (_, logical) = layout.pixel_extents();
+        measured.push((layout, logical.width() as f64, logical.height() as f64));
+    }
 
     let pad_x = 4.0_f64;
     let pad_y = 4.0_f64;
     let clip_w = (w - pad_x * 2.0).max(8.0);
-    let text_y = match align {
+    let line_gap = (px_size * 0.14).clamp(1.0, 4.0);
+    let total_h: f64 = measured.iter().map(|(_, _, lh)| *lh).sum::<f64>()
+        + line_gap * (measured.len().saturating_sub(1) as f64);
+
+    let mut cur_y = match align {
         TextVerticalAlign::Top => pad_y,
-        TextVerticalAlign::Center => ((h - text_h) / 2.0).max(2.0),
-        TextVerticalAlign::Bottom => (h - text_h - pad_y).max(2.0),
+        TextVerticalAlign::Center => ((h - total_h) / 2.0).max(2.0),
+        TextVerticalAlign::Bottom => (h - total_h - pad_y).max(2.0),
     };
 
     let (tr, tg, tb) = parse_hex_color(text_color_hex).unwrap_or((1.0, 1.0, 1.0));
-    let draw_at = |x: f64| {
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.90);
-        for (dx, dy) in [
-            (-1.0, 0.0),
-            (1.0, 0.0),
-            (0.0, -1.0),
-            (0.0, 1.0),
-            (1.0, 1.0),
-        ] {
-            cr.move_to(x + dx, text_y + dy);
-            pc::show_layout(cr, &layout);
-        }
-        cr.set_source_rgb(tr, tg, tb);
-        cr.move_to(x, text_y);
-        pc::show_layout(cr, &layout);
-    };
+    let mut any_overflow = false;
 
-    let _ = cr.save();
-    cr.rectangle(pad_x, (text_y - 2.0).max(0.0), clip_w, text_h + 4.0);
-    cr.clip();
+    for (layout, text_w, text_h) in &measured {
+        let line_y = cur_y;
+        let draw_at = |x: f64| {
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.90);
+            for (dx, dy) in [
+                (-1.0, 0.0),
+                (1.0, 0.0),
+                (0.0, -1.0),
+                (0.0, 1.0),
+                (1.0, 1.0),
+            ] {
+                cr.move_to(x + dx, line_y + dy);
+                pc::show_layout(cr, layout);
+            }
+            cr.set_source_rgb(tr, tg, tb);
+            cr.move_to(x, line_y);
+            pc::show_layout(cr, layout);
+        };
 
-    let overflows = text_w > clip_w + 0.5;
-    if !overflows {
-        let draw_x = pad_x + (clip_w - text_w) / 2.0;
-        draw_at(draw_x);
-    } else {
-        let (offset, cycle_dist) = marquee_offset(elapsed_sec, text_w, clip_w);
-        let x1 = pad_x - offset;
-        draw_at(x1);
-        let x2 = x1 + cycle_dist;
-        if x2 < pad_x + clip_w {
-            draw_at(x2);
+        let _ = cr.save();
+        cr.rectangle(pad_x, (line_y - 2.0).max(0.0), clip_w, *text_h + 4.0);
+        cr.clip();
+
+        let overflows = *text_w > clip_w + 0.5;
+        if !overflows {
+            let draw_x = pad_x + (clip_w - *text_w) / 2.0;
+            draw_at(draw_x);
+        } else {
+            let (offset, cycle_dist) = marquee_offset(elapsed_sec, *text_w, clip_w);
+            let x1 = pad_x - offset;
+            draw_at(x1);
+            let x2 = x1 + cycle_dist;
+            if x2 < pad_x + clip_w {
+                draw_at(x2);
+            }
         }
+
+        let _ = cr.restore();
+        any_overflow |= overflows;
+        cur_y += *text_h + line_gap;
     }
 
-    let _ = cr.restore();
-    overflows
+    any_overflow
 }
 
 /// Draws all active single-line label zones (top, center, bottom or single title) for a KeyAppearance.
@@ -177,65 +198,84 @@ pub(crate) fn draw_key_appearance_labels_filtered(
     overflows
 }
 
-/// Draws active dial / Touch Strip slot labels (top, center, bottom with per-slot styling) for a KeyAppearance.
+/// Draws active dial / Touch Strip slot labels (top, center, bottom with per-slot styling
+/// and explicit multi-line support) for a KeyAppearance.
 fn draw_dial_appearance_labels(
     cr: &Context,
     slot_x: f64,
     slot_w: f64,
     app: &KeyAppearance,
-    has_card_icon: bool,
+    _has_card_icon: bool,
 ) {
-    let draw_dial_label = |text: &str, font_family: &str, font_size: u32, text_color: &str, y_pos: f64| {
-        let clean: String = text
-            .replace('\r', "")
-            .split('\n')
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if clean.is_empty() {
+    let strip_h = 100.0_f64;
+    let draw_dial_slot = |text: &str,
+                          font_family: &str,
+                          font_size: u32,
+                          text_color: &str,
+                          align: TextVerticalAlign| {
+        let lines = extract_label_lines(text, 3);
+        if lines.is_empty() {
             return;
         }
-        let layout = pc::create_layout(cr);
+        let px_size = font_size.max(8) as f64;
         let mut font_desc = pango::FontDescription::new();
         font_desc.set_family(if font_family.is_empty() {
             "Cantarell"
         } else {
             font_family
         });
-        font_desc.set_absolute_size((font_size.max(8) as f64) * pango::SCALE as f64);
+        font_desc.set_absolute_size(px_size * pango::SCALE as f64);
         font_desc.set_weight(pango::Weight::Bold);
-        layout.set_font_description(Some(&font_desc));
-        layout.set_single_paragraph_mode(true);
-        layout.set_ellipsize(pango::EllipsizeMode::End);
-        layout.set_text(&clean);
-        layout.set_alignment(pango::Alignment::Center);
-        layout.set_width(((slot_w - 8.0).max(16.0) as i32) * pango::SCALE);
 
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.85);
-        cr.move_to(slot_x + 4.0 + 1.0, y_pos + 1.0);
-        pc::show_layout(cr, &layout);
+        let width_pango = ((slot_w - 8.0).max(16.0) as i32) * pango::SCALE;
+        let mut measured: Vec<(pango::Layout, f64)> = Vec::with_capacity(lines.len());
+        for line in &lines {
+            let layout = pc::create_layout(cr);
+            layout.set_font_description(Some(&font_desc));
+            layout.set_single_paragraph_mode(true);
+            layout.set_ellipsize(pango::EllipsizeMode::End);
+            layout.set_text(line);
+            layout.set_alignment(pango::Alignment::Center);
+            layout.set_width(width_pango);
+            let (_, logical) = layout.pixel_extents();
+            measured.push((layout, logical.height() as f64));
+        }
+
+        let line_gap = (px_size * 0.14).clamp(1.0, 4.0);
+        let total_h: f64 = measured.iter().map(|(_, lh)| *lh).sum::<f64>()
+            + line_gap * (measured.len().saturating_sub(1) as f64);
+        let mut cur_y = match align {
+            TextVerticalAlign::Top => 6.0,
+            TextVerticalAlign::Center => ((strip_h - total_h) / 2.0).max(4.0),
+            TextVerticalAlign::Bottom => (strip_h - total_h - 6.0).max(4.0),
+        };
 
         let (fg_r, fg_g, fg_b) = parse_hex_color(text_color).unwrap_or((1.0, 1.0, 1.0));
-        cr.set_source_rgb(fg_r, fg_g, fg_b);
-        cr.move_to(slot_x + 4.0, y_pos);
-        pc::show_layout(cr, &layout);
+        for (layout, lh) in &measured {
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.85);
+            cr.move_to(slot_x + 4.0 + 1.0, cur_y + 1.0);
+            pc::show_layout(cr, layout);
+
+            cr.set_source_rgb(fg_r, fg_g, fg_b);
+            cr.move_to(slot_x + 4.0, cur_y);
+            pc::show_layout(cr, layout);
+            cur_y += *lh + line_gap;
+        }
     };
 
-    let center_y = if has_card_icon { 42.0 } else { 38.0 };
-    for (pos, y_pos) in [
-        (TextVerticalAlign::Top, 6.0),
-        (TextVerticalAlign::Center, center_y),
-        (TextVerticalAlign::Bottom, 72.0),
+    for pos in [
+        TextVerticalAlign::Top,
+        TextVerticalAlign::Center,
+        TextVerticalAlign::Bottom,
     ] {
         let slot = app.resolved_slot(pos);
         if slot.is_drawn() {
-            draw_dial_label(
+            draw_dial_slot(
                 &slot.text,
                 &slot.font_family,
                 slot.font_size,
                 &slot.text_color,
-                y_pos,
+                pos,
             );
         }
     }
@@ -4439,6 +4479,54 @@ mod tests {
             assert_eq!(u16::from_le_bytes([pkts[0][2], pkts[0][3]]), 0);
             assert_eq!(u16::from_le_bytes([pkts[0][6], pkts[0][7]]), 800);
             assert_eq!(u16::from_le_bytes([pkts[0][8], pkts[0][9]]), 100);
+        }
+    }
+
+    #[test]
+    fn explicit_multiline_labels_stack_vertically_without_overflow_across_all_positions() {
+        for pos in [
+            TextVerticalAlign::Top,
+            TextVerticalAlign::Center,
+            TextVerticalAlign::Bottom,
+        ] {
+            let surface = ImageSurface::create(Format::ARgb32, 96, 96).expect("surface");
+            let cr = Context::new(&surface).expect("ctx");
+            let overflows = draw_single_line_key_label(
+                &cr,
+                96.0,
+                96.0,
+                "Text\nSample",
+                pos,
+                "Cantarell",
+                12,
+                "#ffffff",
+                0.0,
+            );
+            assert!(
+                !overflows,
+                "Short 2-line label at {pos:?} should fit cleanly without marquee scrolling"
+            );
+            drop(cr);
+            let data = surface.take_data().expect("pixels");
+
+            // Find vertical pixel span of bright white glyphs; 2 stacked lines at 12pt on 96x96
+            // must span significantly taller than a single 12pt line (>22px tall)
+            let mut min_y = 96usize;
+            let mut max_y = 0usize;
+            for y in 0..96 {
+                for x in 0..96 {
+                    let off = (y * 96 + x) * 4;
+                    let (b, g, r, a) = (data[off], data[off + 1], data[off + 2], data[off + 3]);
+                    if a > 200 && r > 200 && g > 200 && b > 200 {
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            assert!(
+                max_y > min_y + 20,
+                "Expected 2 stacked lines at {pos:?} to span >20px vertically (got {min_y}..{max_y})"
+            );
         }
     }
 }

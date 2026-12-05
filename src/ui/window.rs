@@ -5132,12 +5132,14 @@ impl MainWindow {
         let insp_ui_title = inspector.clone();
         let nh_title = native_host.clone();
         let title_hw_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-        inspector.title_entry.connect_changed(move |entry| {
+        inspector.title_entry.buffer().connect_changed(move |buf| {
             if insp_updating_title.get() {
                 return;
             }
             let target = *insp_target_title.borrow();
-            let text = entry.text().to_string();
+            let text = buf
+                .text(&buf.start_iter(), &buf.end_iter(), false)
+                .to_string();
             let st = insp_ui_title.selected_state_idx.get();
             let pos = insp_ui_title.selected_label_pos.get();
             let mut updated_app: Option<KeyAppearance> = None;
@@ -5839,7 +5841,7 @@ impl MainWindow {
                 );
 
                 insp_app_dd.is_updating.set(true);
-                insp_app_dd.title_entry.set_text(&app_name);
+                insp_app_dd.set_label_text(&app_name);
                 insp_app_dd.is_updating.set(false);
 
                 let prof = prof_app_dd.borrow();

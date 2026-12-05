@@ -72,6 +72,15 @@ pub fn selected_action_to_multi_step(
     }
 }
 
+fn label_scroll_height_for_lines(lines: i32) -> (i32, gtk::PolicyType) {
+    match lines.max(1) {
+        1 => (34, gtk::PolicyType::Never),
+        2 => (54, gtk::PolicyType::Never),
+        3 => (74, gtk::PolicyType::Never),
+        _ => (74, gtk::PolicyType::Automatic),
+    }
+}
+
 pub struct PropertyInspector {
     pub container: Box,
     pub title_label: Label,
@@ -89,7 +98,7 @@ pub struct PropertyInspector {
     pub stack: Stack,
     pub tab_appearance_btn: Button,
     pub tab_action_btn: Button,
-    pub title_entry: Entry,
+    pub title_entry: gtk::TextView,
     pub title_toggle_btn: Button,
     pub font_dialog_button: FontDialogButton,
     pub font_size_spin: SpinButton,
@@ -576,15 +585,50 @@ impl PropertyInspector {
         let label_controls_col = Box::new(Orientation::Vertical, 6);
 
         let label_input_row = Box::new(Orientation::Horizontal, 8);
-        let title_entry = Entry::new();
-        title_entry.set_placeholder_text(None);
-        title_entry.set_size_request(240, -1);
+        let title_entry = gtk::TextView::new();
+        title_entry.add_css_class("inspector-label-textview");
+        title_entry.set_wrap_mode(gtk::WrapMode::None);
+        title_entry.set_accepts_tab(false);
+        title_entry.set_vexpand(false);
+        title_entry.set_top_margin(7);
+        title_entry.set_bottom_margin(7);
+        title_entry.set_left_margin(10);
+        title_entry.set_right_margin(10);
+
+        let title_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::External)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(false)
+            .min_content_height(34)
+            .max_content_height(34)
+            .vexpand(false)
+            .valign(gtk::Align::Start)
+            .child(&title_entry)
+            .build();
+        title_scroll.add_css_class("inspector-label-scroll");
+        title_scroll.set_size_request(240, 34);
+
+        {
+            let scroll_resize = title_scroll.clone();
+            let last_lines = Rc::new(Cell::new(1i32));
+            title_entry.buffer().connect_changed(move |buf| {
+                let lines = buf.line_count().max(1);
+                if last_lines.replace(lines) != lines {
+                    let (h, vpol) = label_scroll_height_for_lines(lines);
+                    scroll_resize.set_vscrollbar_policy(vpol);
+                    scroll_resize.set_min_content_height(h);
+                    scroll_resize.set_max_content_height(h);
+                    scroll_resize.set_size_request(240, h);
+                }
+            });
+        }
 
         let title_toggle_btn = Button::from_icon_name("view-reveal-symbolic");
         title_toggle_btn.add_css_class("flat");
+        title_toggle_btn.set_valign(gtk::Align::Start);
         title_toggle_btn.set_tooltip_text(Some("Hide Bottom Label"));
 
-        label_input_row.append(&title_entry);
+        label_input_row.append(&title_scroll);
         label_input_row.append(&title_toggle_btn);
 
         let pos_btns_row = Box::new(Orientation::Horizontal, 8);
@@ -975,6 +1019,16 @@ impl PropertyInspector {
         }
     }
 
+    pub fn label_text(&self) -> String {
+        let buf = self.title_entry.buffer();
+        buf.text(&buf.start_iter(), &buf.end_iter(), false)
+            .to_string()
+    }
+
+    pub fn set_label_text(&self, text: &str) {
+        self.title_entry.buffer().set_text(text);
+    }
+
     /// Synchronizes the `Label:` text box, per-position visibility eye icon, `Top`/`Center`/`Bottom`
     /// selector, and `Font:` controls (`Font`, `Size`, `Color`) to the currently selected position.
     pub fn sync_label_controls(&self, app: &crate::models::KeyAppearance, force_entry: bool) {
@@ -991,9 +1045,9 @@ impl PropertyInspector {
         }
 
         if (force_entry || !self.title_entry.has_focus())
-            && self.title_entry.text().as_str() != slot.text
+            && self.label_text() != slot.text
         {
-            self.title_entry.set_text(&slot.text);
+            self.set_label_text(&slot.text);
         }
 
         let pos_name = match pos {

@@ -294,20 +294,18 @@ impl KeyAppearance {
         let bot_vis = self.resolved_slot(TextVerticalAlign::Bottom).visible;
         self.show_title = top_vis || cen_vis || bot_vis;
 
-        let mut raw_parts = Vec::new();
-        if let Some(ref t) = self.top_label {
-            if !t.is_empty() {
-                raw_parts.push(t.as_str());
-            }
-        }
-        if let Some(ref c) = self.center_label {
-            if !c.is_empty() {
-                raw_parts.push(c.as_str());
-            }
-        }
-        if let Some(ref b) = self.bottom_label {
-            if !b.is_empty() {
-                raw_parts.push(b.as_str());
+        let mut raw_parts: Vec<String> = Vec::new();
+        for opt in [&self.top_label, &self.center_label, &self.bottom_label] {
+            if let Some(s) = opt {
+                let single: String = s
+                    .split('\n')
+                    .map(|l| l.trim_end_matches('\r').trim())
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !single.is_empty() {
+                    raw_parts.push(single);
+                }
             }
         }
         if raw_parts.is_empty() {
