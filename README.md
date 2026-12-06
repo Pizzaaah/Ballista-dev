@@ -229,9 +229,9 @@ ballista --background
 
 ### Plugin Ecosystem & Documentation
 
-- [**Ballista Market**](https://github.com/oparada1988/Ballista-Market) — Official plugin catalog, submission guidelines, StreamController migration guide, and Native Rust starter template.
-- [**OBS Studio (`Ballista-OBS`)**](https://github.com/oparada1988/Ballista-OBS) — Native Rust OBS WebSocket v5 controller with live 30 FPS VU meters, scene/source controls, and rotary audio mixers.
-- [**Discord for Ballista**](https://github.com/oparada1988/Ballista-Discord) — Native Rust Discord RPC controller with multi-state Mute/Deafen/PTT keys, live voice channel telemetry, and dial mixers.
+- [**Ballista Market**](https://github.com/oparada1988/Ballista-Market) — Official plugin catalog, submission guidelines, [**Native Rust Plugin Developer Guide**](https://github.com/oparada1988/Ballista-Market/blob/main/docs/NATIVE_RUST_PLUGINS.md), StreamController migration guide, and Native Rust starter template.
+- [**OBS Studio (`OBS-Ballista`)**](https://github.com/oparada1988/OBS-Ballista) — Native Rust OBS WebSocket v5 controller with live 30 FPS VU meters, 2-state keys, scene/source controls, and rotary audio mixers.
+- [**Discord for Ballista (`DiscordSC`)**](https://github.com/oparada1988/DiscordSC/tree/DiscordSC-Ballista) — Native Rust Discord RPC controller with multi-state Mute/Deafen/PTT keys, live voice channel telemetry, and dial mixers.
 - [**Ballista Weather**](https://github.com/oparada1988/Ballista-Weather) — Native Rust weather suite with live conditions, 24-hour dial scrubbing, 7-day forecasts, AQI, UV & daylight arc, and wind/rain radar.
 - [**Music Assistant (`MASS`)**](https://github.com/oparada1988/MASS) — Native Rust Music Assistant controller with live album art, playlists, rotary volume, and touchscreen playback controls.
 - [**TouchPulse**](https://github.com/oparada1988/TouchPulse) — Panoramic Stream Deck + Touch Strip modular dashboard (system monitors, media player + audio visualizer, weather, clocks) running via the Compatibility Bridge.
