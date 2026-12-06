@@ -4,6 +4,24 @@ class Page:
         self.dict = {}
         self.action_objects = {}
         self.json_path = ""
+        self._background_images = {}
+
+    def _bg_key(self, input_ident, state: int = 0) -> tuple[str, int]:
+        return (str(input_ident), int(state))
+
+    def get_background_image(self, input_ident, state: int = 0):
+        return self._background_images.get(self._bg_key(input_ident, state))
+
+    def set_background_image(self, input_ident, state: int = 0, media_path=None, update: bool = True):
+        key = self._bg_key(input_ident, state)
+        if media_path:
+            self._background_images[key] = str(media_path)
+        else:
+            self._background_images.pop(key, None)
+        if update and self.deck_controller is not None:
+            c_input = self.deck_controller.get_input(input_ident)
+            if c_input is not None and hasattr(c_input, "update"):
+                c_input.update()
 
     def get_action_settings(self, action_object=None) -> dict:
         if action_object and hasattr(action_object, "_ballista_settings"):

@@ -49,6 +49,12 @@ pub struct BridgeConfigRow {
     pub button_label: String,
     #[serde(default)]
     pub suggested: bool,
+    /// Used by `ExpanderRow` to indicate expanded/collapsed state.
+    #[serde(default)]
+    pub expanded: bool,
+    /// Optional nesting depth (0 = top-level, 1+ = nested inside an `ExpanderRow`).
+    #[serde(default)]
+    pub depth: u32,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
@@ -72,6 +78,10 @@ pub struct BridgeActionMeta {
     pub supports_dial: bool,
     #[serde(default = "default_true")]
     pub supports_touchscreen: bool,
+    /// Explicit panoramic Touch Strip support (800x100 on Stream Deck +, 1200x100 on Stream Deck + XL).
+    /// Separate from legacy `supports_touchscreen` so existing dial-card plugins do not match full-strip drops.
+    #[serde(default)]
+    pub supports_touch_strip: bool,
     #[serde(default)]
     pub states: Vec<BridgeActionStateMeta>,
 }
@@ -111,6 +121,22 @@ pub struct BridgeCommand {
     pub norm_x: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub norm_y: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dial_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_long: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strip_width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strip_height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dial_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
 }
 
 #[allow(dead_code)] // JSON wire protocol fields retained for serde compatibility
@@ -165,12 +191,21 @@ pub enum BridgeEvent {
         width: Option<u32>,
         #[serde(default)]
         height: Option<u32>,
+        /// Optional horizontal origin on the Touch Strip for fast partial/dirty-rect updates (default 0).
+        #[serde(default)]
+        x: Option<u16>,
+        /// Optional vertical origin on the Touch Strip for fast partial/dirty-rect updates (default 0).
+        #[serde(default)]
+        y: Option<u16>,
     },
     #[serde(skip)]
     DecodedFrame {
         slot: String,
         width: u32,
         height: u32,
+        /// `None` = full slot/strip frame (scaled if needed for SD+ XL);
+        /// `Some((x, y))` = explicit partial dirty-rect origin on the Touch Strip.
+        region: Option<(u16, u16)>,
         rgba: Arc<Vec<u8>>,
     },
     #[serde(rename = "set_label")]
@@ -207,6 +242,30 @@ pub enum BridgeEvent {
         title: String,
         #[serde(default)]
         body: String,
+    },
+    #[serde(rename = "set_brightness")]
+    SetBrightness {
+        #[serde(default)]
+        slot: Option<String>,
+        #[serde(default)]
+        brightness: Option<u8>,
+        #[serde(default)]
+        delta: Option<i16>,
+    },
+    #[serde(rename = "highlight_dials")]
+    HighlightDials {
+        #[serde(default)]
+        slot: Option<String>,
+        #[serde(default)]
+        dials: Vec<usize>,
+    },
+    #[serde(rename = "request_file_picker")]
+    RequestFilePicker {
+        slot: String,
+        #[serde(default)]
+        current_path: String,
+        #[serde(default)]
+        title: String,
     },
     #[serde(rename = "cmd_result")]
     CmdResult { status: String },
@@ -271,6 +330,8 @@ fn normalize_bridge_event(event: BridgeEvent) -> Option<BridgeEvent> {
             format,
             width,
             height,
+            x,
+            y,
         } => {
             let raw = decode_base64(&data)?;
             let fmt = format
@@ -294,10 +355,16 @@ fn normalize_bridge_event(event: BridgeEvent) -> Option<BridgeEvent> {
                 }
                 (w, h, img.into_raw())
             };
+            let region = if x.is_some() || y.is_some() {
+                Some((x.unwrap_or(0), y.unwrap_or(0)))
+            } else {
+                None
+            };
             Some(BridgeEvent::DecodedFrame {
                 slot,
                 width: w,
                 height: h,
+                region,
                 rgba: Arc::new(rgba),
             })
         }
@@ -806,6 +873,20 @@ impl PluginBridge {
     }
 
     pub fn create_action(&self, slot: &str, plugin_id: &str, action_id: &str, settings: HashMap<String, serde_json::Value>) {
+        self.create_action_with_device(slot, plugin_id, action_id, settings, None, None, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_action_with_device(
+        &self,
+        slot: &str,
+        plugin_id: &str,
+        action_id: &str,
+        settings: HashMap<String, serde_json::Value>,
+        strip_width: Option<u32>,
+        strip_height: Option<u32>,
+        dial_count: Option<usize>,
+    ) {
         if let Ok(mut owners) = self.slot_owners.lock() {
             owners.insert(slot.to_string(), plugin_id.to_string());
         }
@@ -817,6 +898,9 @@ impl PluginBridge {
                 slot: Some(slot.into()),
                 action_id: Some(action_id.into()),
                 settings: Some(settings),
+                strip_width,
+                strip_height,
+                dial_count,
                 ..Default::default()
             },
         );
@@ -1043,6 +1127,50 @@ impl PluginBridge {
         );
     }
 
+    /// Sends a full-strip touchscreen gesture or exclusive dial event to a Touch Strip action.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_touch_strip_event(
+        &self,
+        slot: &str,
+        event_type: &str,
+        dial_index: Option<usize>,
+        delta: Option<i32>,
+        x: Option<u16>,
+        y: Option<u16>,
+        norm_x: Option<f64>,
+        norm_y: Option<f64>,
+        is_long: Option<bool>,
+    ) {
+        self.send_to_slot_owner_or_python(
+            slot,
+            BridgeCommand {
+                cmd: "touch_strip_event".into(),
+                slot: Some(slot.into()),
+                event: Some(event_type.into()),
+                dial_index,
+                delta,
+                x,
+                y,
+                norm_x: norm_x.map(|v| v.clamp(0.0, 1.0)),
+                norm_y: norm_y.map(|v| v.clamp(0.0, 1.0)),
+                is_long,
+                ..Default::default()
+            },
+        );
+    }
+
+    pub fn send_file_picked(&self, slot: &str, file_path: Option<String>) {
+        self.send_to_slot_owner_or_python(
+            slot,
+            BridgeCommand {
+                cmd: "file_picked".into(),
+                slot: Some(slot.into()),
+                file_path,
+                ..Default::default()
+            },
+        );
+    }
+
     pub fn refresh_slot(&self, slot: &str) {
         self.send_to_slot_owner_or_python(
             slot,
@@ -1254,11 +1382,13 @@ mod tests {
             format: Some("rgba".into()),
             width: Some(2),
             height: Some(1),
+            x: None,
+            y: None,
         };
         match normalize_bridge_event(ev) {
-            Some(BridgeEvent::DecodedFrame { slot, width, height, rgba }) => {
+            Some(BridgeEvent::DecodedFrame { slot, width, height, region, rgba }) => {
                 assert_eq!(slot, "dev::key_0");
-                assert_eq!((width, height), (2, 1));
+                assert_eq!((width, height, region), (2, 1, None));
                 assert_eq!(&*rgba, &[255, 0, 128, 255, 10, 20, 30, 255]);
             }
             other => panic!("Expected DecodedFrame, got {:?}", other),

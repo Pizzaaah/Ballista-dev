@@ -146,7 +146,35 @@ class ControllerInput:
             self.states[state] = ControllerInputState(self, state)
 
     def update(self):
-        pass
+        dc = self.deck_controller
+        if dc is None or dc.runner is None:
+            return
+        ident_str = str(self.identifier or "")
+        is_touch = (
+            getattr(self.identifier, "input_type", "") == "touchscreens"
+            or "touchscreen" in ident_str.lower()
+            or (self._ballista_slot and self._ballista_slot.endswith("touchscreen"))
+        )
+        if not is_touch:
+            return
+        slot = self._ballista_slot
+        if not slot:
+            for s, act in list(dc.runner.actions.items()):
+                if s == "touchscreen" or s.endswith("::touchscreen"):
+                    slot = s
+                    break
+        if not slot:
+            return
+        page = dc.active_page
+        bg_path = page.get_background_image(self.identifier, self.state) if (page and hasattr(page, "get_background_image")) else None
+        if bg_path:
+            try:
+                with open(bg_path, "rb") as f:
+                    raw = f.read()
+                if raw:
+                    dc.runner.emit_set_frame(slot, raw, fmt="png")
+            except OSError:
+                pass
 
 
 class ControllerKey(ControllerInput):
@@ -168,6 +196,10 @@ class MockDeck:
         self._rows = rows
         self._cols = cols
         self._serial = serial
+        self._dial_callback = None
+        self._touchscreen_callback = None
+        self._strip_size = (800, 100)
+        self._dial_count = 4
 
     def key_layout(self):
         return (self._rows, self._cols)
@@ -184,6 +216,65 @@ class MockDeck:
     def key_image_format(self) -> dict:
         return {"size": (120, 120), "format": "JPEG", "flip": (False, False), "rotation": 0}
 
+    def touchscreen_image_format(self) -> dict:
+        return {"size": self._strip_size, "format": "JPEG", "flip": (False, False), "rotation": 0}
+
+    def set_dial_callback(self, callback):
+        self._dial_callback = callback
+
+    def set_touchscreen_callback(self, callback):
+        self._touchscreen_callback = callback
+
+    def set_touchscreen_image(self, image_bytes, x_pos=0, y_pos=0, width=None, height=None):
+        pass
+
+
+class _DialGlowItem:
+    def __init__(self, index: int, dial_box):
+        self.index = index
+        self._dial_box = dial_box
+        self._classes = set()
+
+    def add_css_class(self, cls: str):
+        if cls not in self._classes:
+            self._classes.add(cls)
+            self._dial_box._notify_changed()
+
+    def remove_css_class(self, cls: str):
+        if cls in self._classes:
+            self._classes.remove(cls)
+            self._dial_box._notify_changed()
+
+
+class _DialBoxProxy:
+    def __init__(self, dc, count: int = 6):
+        self._dc = dc
+        self.dials = [_DialGlowItem(i, self) for i in range(count)]
+        self._last_emitted = None
+
+    def _notify_changed(self):
+        active = [d.index for d in self.dials if "touchpulse-dial-glow" in d._classes]
+        if active != self._last_emitted:
+            self._last_emitted = list(active)
+            if self._dc.runner is not None:
+                self._dc.runner.emit_highlight_dials(active)
+
+
+class _DeckConfigProxy:
+    def __init__(self, dc):
+        self.dial_box = _DialBoxProxy(dc)
+        self.screenbar = None
+
+
+class _PageSettingsProxy:
+    def __init__(self, dc):
+        self.deck_config = _DeckConfigProxy(dc)
+
+
+class _DeckStackChildProxy:
+    def __init__(self, dc):
+        self.page_settings = _PageSettingsProxy(dc)
+
 
 class DeckController:
     def __init__(self, runner=None):
@@ -197,6 +288,12 @@ class DeckController:
         self._inputs = {}
         self.screen_saver = ScreenSaver()
         self.brightness = 80
+        self.dial_event_callback = None
+        self.touchscreen_event_callback = None
+        self.own_deck_stack_child = _DeckStackChildProxy(self)
+
+    def get_own_deck_stack_child(self):
+        return self.own_deck_stack_child
 
     def get_input(self, input_ident, slot: str = None):
         if input_ident is None:

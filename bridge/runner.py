@@ -2,6 +2,7 @@
 import sys
 import os
 import json
+import base64
 import traceback
 import importlib
 import importlib.util
@@ -51,6 +52,59 @@ def find_child_by_type(root, target_type):
         for ch in reversed(children):
             stack.append(ch)
     return None
+
+
+def find_all_children_by_type(root, target_type, stop_at=()):
+    """Collect all descendants matching `target_type` in visual order without descending into `stop_at` types."""
+    if root is None:
+        return []
+    out = []
+    stack = [root]
+    while stack:
+        curr = stack.pop()
+        if curr is not root and isinstance(curr, target_type):
+            out.append(curr)
+            continue
+        if curr is not root and stop_at and isinstance(curr, stop_at):
+            continue
+        c = curr.get_first_child() if hasattr(curr, "get_first_child") else None
+        children = []
+        while c is not None:
+            children.append(c)
+            c = c.get_next_sibling()
+        for ch in reversed(children):
+            stack.append(ch)
+    return out
+
+
+def _get_expander_child_rows(expander: Adw.ExpanderRow) -> list:
+    """Return the logical child rows added via `expander.add_row(...)` in GTK4 Libadwaita."""
+    if hasattr(expander, "_rows") and isinstance(expander._rows, list):
+        return list(expander._rows)
+    # In Libadwaita, Adw.ExpanderRow -> Box -> [ListBox (header), Gtk.Revealer -> Gtk.ListBox (child rows)]
+    revealer = None
+    box = expander.get_first_child() if hasattr(expander, "get_first_child") else None
+    if box is not None and hasattr(box, "get_first_child"):
+        ch = box.get_first_child()
+        while ch is not None:
+            if isinstance(ch, Gtk.Revealer):
+                revealer = ch
+                break
+            ch = ch.get_next_sibling()
+    if revealer is None:
+        revealer = find_child_by_type(expander, Gtk.Revealer)
+    if revealer is None:
+        return []
+    lb = find_child_by_type(revealer, Gtk.ListBox)
+    if lb is None:
+        return []
+    rows = []
+    c = lb.get_first_child()
+    while c is not None:
+        if c is not expander:
+            rows.append(c)
+        c = c.get_next_sibling()
+    return rows
 
 
 def extract_gtk_image_path_or_name(widget) -> tuple[str, str]:
@@ -137,10 +191,12 @@ def extract_model_strings(model) -> list[str]:
     return opts
 
 
-def flatten_config_widgets(raw_widgets) -> list:
+def flatten_config_entries(raw_widgets) -> list[tuple]:
     """
     Recursively flatten Adw.PreferencesGroup, Adw.PreferencesPage, Gtk.Box, Gtk.ListBox,
-    Adw.ExpanderRow, etc. into an ordered list of leaf/row widgets for Ballista UI serialization.
+    and nested Adw.ExpanderRow trees into an ordered list of `(widget, depth, ancestor_visible)`
+    tuples. Children of collapsed ExpanderRows stay in the list (preserving stable indices &
+    signal listeners) with `ancestor_visible=False` so Ballista renders a compact collapsible tree.
     """
     if raw_widgets is None:
         return []
@@ -150,63 +206,125 @@ def flatten_config_widgets(raw_widgets) -> list:
     collected = []
     seen = set()
 
-    def walk(w):
+    _FONT_BTN_TYPES = tuple(
+        t for t in (getattr(Gtk, "FontButton", None), getattr(Gtk, "FontDialogButton", None)) if t is not None
+    )
+    _COLOR_BTN_TYPES = tuple(
+        t for t in (getattr(Gtk, "ColorButton", None), getattr(Gtk, "ColorDialogButton", None)) if t is not None
+    )
+
+    def walk(w, depth: int, anc_vis: bool):
         if w is None or w in seen:
             return
         seen.add(w)
 
-        # ExpanderRow: emit itself (as SwitchRow if show_enable_switch else ActionRow header), AND walk its inner rows
+        w_vis = True
+        try:
+            if hasattr(w, "get_visible"):
+                w_vis = bool(w.get_visible())
+        except Exception:
+            w_vis = True
+        eff_vis = anc_vis and w_vis
+
+        # ExpanderRow: emit itself AND walk its Revealer->ListBox child rows (including nested ExpanderRows!)
         if isinstance(w, Adw.ExpanderRow):
             show_sw = hasattr(w, "get_show_enable_switch") and bool(w.get_show_enable_switch())
-            has_label = bool((w.get_title() if hasattr(w, "get_title") else "") or (w.get_subtitle() if hasattr(w, "get_subtitle") else ""))
+            has_label = bool(
+                (w.get_title() if hasattr(w, "get_title") else "")
+                or (w.get_subtitle() if hasattr(w, "get_subtitle") else "")
+            )
             if show_sw or has_label:
-                collected.append(w)
-            # Walk child rows added to expander
-            if hasattr(w, "_rows") and isinstance(w._rows, list):
-                for r in w._rows:
-                    walk(r)
+                collected.append((w, depth, eff_vis))
+            if show_sw:
+                is_open = bool(w.get_enable_expansion())
             else:
-                # Discover child ListBox rows inside GTK4 Adw.ExpanderRow
-                lb = find_child_by_type(w, Gtk.ListBox)
-                if lb is not None:
-                    c = lb.get_first_child()
-                    while c is not None:
-                        if c is not w and isinstance(c, (Adw.PreferencesRow, Gtk.ListBoxRow)):
-                            # Avoid re-walking the header row itself
-                            if not isinstance(c, Adw.ExpanderRow):
-                                walk(c)
-                        c = c.get_next_sibling()
+                is_open = bool(w.get_expanded()) if hasattr(w, "get_expanded") else True
+            child_vis = eff_vis and is_open
+            for child_row in _get_expander_child_rows(w):
+                walk(child_row, depth + 1, child_vis)
+            return
+
+        # Adw.ActionRow: emit row itself, plus any extra suffix Gtk.Buttons (e.g. "Choose Image..." + "Clear")
+        if isinstance(w, Adw.ActionRow) and not isinstance(
+            w, (Adw.ComboRow, Adw.SwitchRow, Adw.PasswordEntryRow, Adw.EntryRow, Adw.SpinRow)
+        ):
+            collected.append((w, depth, eff_vis))
+            stop_types = _FONT_BTN_TYPES + _COLOR_BTN_TYPES
+            has_non_btn_ctrl = any(
+                find_child_by_type(w, t) is not None
+                for t in (_FONT_BTN_TYPES + _COLOR_BTN_TYPES + (Gtk.Scale, Gtk.ComboBox, Gtk.DropDown, Gtk.Switch, Gtk.SpinButton, Gtk.Entry, Gtk.PasswordEntry))
+            )
+            if not has_non_btn_ctrl:
+                btns = find_all_children_by_type(w, Gtk.Button, stop_at=stop_types)
+                # First button is represented by the ActionRow itself; expose additional buttons cleanly
+                for extra_btn in btns[1:]:
+                    if extra_btn not in seen:
+                        seen.add(extra_btn)
+                        btn_vis = eff_vis and bool(extra_btn.get_visible())
+                        collected.append((extra_btn, depth, btn_vis))
             return
 
         # Direct leaf PreferenceRows
-        if isinstance(w, (Adw.ComboRow, Adw.SwitchRow, Adw.PasswordEntryRow, Adw.EntryRow, Adw.SpinRow, Adw.ActionRow)):
-            collected.append(w)
+        if isinstance(w, (Adw.ComboRow, Adw.SwitchRow, Adw.PasswordEntryRow, Adw.EntryRow, Adw.SpinRow)):
+            collected.append((w, depth, eff_vis))
             return
 
         # Standalone interactive controls inside custom Gtk.Box areas
-        if isinstance(w, (Gtk.ColorButton, Gtk.ColorDialogButton, Gtk.Scale, Gtk.Switch, Gtk.SpinButton,
-                          Gtk.PasswordEntry, Gtk.Entry, Gtk.DropDown, Gtk.ComboBox, Gtk.CheckButton, Gtk.Button)):
-            collected.append(w)
+        standalone_types = _FONT_BTN_TYPES + _COLOR_BTN_TYPES + (
+            Gtk.Scale, Gtk.Switch, Gtk.SpinButton, Gtk.PasswordEntry, Gtk.Entry,
+            Gtk.DropDown, Gtk.ComboBox, Gtk.CheckButton, Gtk.Button,
+        )
+        if isinstance(w, standalone_types):
+            collected.append((w, depth, eff_vis))
             return
 
         # Containers: Adw.PreferencesPage, Adw.PreferencesGroup, Gtk.Box, Gtk.ListBox, Gtk.Frame, Gtk.ScrolledWindow, etc.
-        # Note: Adw.PreferencesGroup stores its rows inside an internal Gtk.ListBox child!
         if hasattr(w, "get_first_child"):
             c = w.get_first_child()
             while c is not None:
-                walk(c)
+                walk(c, depth, eff_vis)
                 c = c.get_next_sibling()
 
     for item in raw_widgets:
-        walk(item)
+        walk(item, 0, True)
 
     return collected
 
 
-def serialize_widget_row(row, idx: int) -> dict:
+def flatten_config_widgets(raw_widgets) -> list:
+    return [w for (w, _d, _v) in flatten_config_entries(raw_widgets)]
+
+
+def _extract_font_button(row):
+    for name in ("FontButton", "FontDialogButton"):
+        cls = getattr(Gtk, name, None)
+        if cls is not None:
+            found = find_child_by_type(row, cls)
+            if found is not None:
+                return found
+    return None
+
+
+def _get_font_button_str(font_btn) -> str:
+    try:
+        if hasattr(font_btn, "get_font_desc"):
+            desc = font_btn.get_font_desc()
+            if desc is not None:
+                return desc.to_string() or ""
+    except Exception:
+        pass
+    try:
+        if hasattr(font_btn, "get_font"):
+            return font_btn.get_font() or ""
+    except Exception:
+        pass
+    return ""
+
+
+def serialize_widget_row(row, idx: int, depth: int = 0, ancestor_visible: bool = True) -> dict:
     title = ""
     subtitle = ""
-    visible = True
+    visible = bool(ancestor_visible)
     sensitive = True
 
     try:
@@ -221,7 +339,7 @@ def serialize_widget_row(row, idx: int) -> dict:
         pass
     try:
         if hasattr(row, "get_visible"):
-            visible = bool(row.get_visible())
+            visible = visible and bool(row.get_visible())
     except Exception:
         pass
     try:
@@ -230,13 +348,18 @@ def serialize_widget_row(row, idx: int) -> dict:
     except Exception:
         pass
 
+    def _finalize(d: dict) -> dict:
+        if depth > 0:
+            d["depth"] = int(depth)
+        return d
+
     # 1. Adw.ComboRow (includes GtkHelper.ComboRow, ToggleRow, SearchComboRow, ItemListComboRow)
     if isinstance(row, Adw.ComboRow):
         opts = extract_model_strings(row.get_model())
         sel = row.get_selected()
         if sel == 4294967295 or sel < 0:
             sel = 0
-        return {
+        return _finalize({
             "index": idx,
             "type": "ComboRow",
             "title": title,
@@ -245,11 +368,11 @@ def serialize_widget_row(row, idx: int) -> dict:
             "sensitive": sensitive,
             "options": opts,
             "selected": int(sel),
-        }
+        })
 
     # 2. Adw.SwitchRow
     if isinstance(row, Adw.SwitchRow):
-        return {
+        return _finalize({
             "index": idx,
             "type": "SwitchRow",
             "title": title,
@@ -257,13 +380,13 @@ def serialize_widget_row(row, idx: int) -> dict:
             "visible": visible,
             "sensitive": sensitive,
             "active": bool(row.get_active()),
-        }
+        })
 
-    # 3. Adw.ExpanderRow (SwitchRow only when show_enable_switch=True; otherwise header/status ActionRow)
+    # 3. Adw.ExpanderRow (SwitchRow when show_enable_switch=True; collapsible ExpanderRow otherwise!)
     if isinstance(row, Adw.ExpanderRow):
         show_sw = hasattr(row, "get_show_enable_switch") and bool(row.get_show_enable_switch())
         if show_sw:
-            return {
+            return _finalize({
                 "index": idx,
                 "type": "SwitchRow",
                 "title": title,
@@ -271,20 +394,22 @@ def serialize_widget_row(row, idx: int) -> dict:
                 "visible": visible,
                 "sensitive": sensitive,
                 "active": bool(row.get_enable_expansion()),
-            }
-        return {
+            })
+        expanded = bool(row.get_expanded()) if hasattr(row, "get_expanded") else False
+        return _finalize({
             "index": idx,
-            "type": "ActionRow",
+            "type": "ExpanderRow",
             "title": title,
             "subtitle": subtitle,
             "visible": visible,
             "sensitive": sensitive,
-        }
+            "expanded": expanded,
+        })
 
     # 4. Adw.PasswordEntryRow (MUST check BEFORE Adw.EntryRow because PasswordEntryRow subclasses EntryRow!)
     if isinstance(row, Adw.PasswordEntryRow):
         editable = bool(row.get_editable()) if hasattr(row, "get_editable") else True
-        return {
+        return _finalize({
             "index": idx,
             "type": "PasswordRow",
             "title": title,
@@ -293,12 +418,12 @@ def serialize_widget_row(row, idx: int) -> dict:
             "sensitive": sensitive,
             "editable": editable,
             "text": row.get_text() or "",
-        }
+        })
 
     # 5. Adw.EntryRow
     if isinstance(row, Adw.EntryRow):
         editable = bool(row.get_editable()) if hasattr(row, "get_editable") else True
-        return {
+        return _finalize({
             "index": idx,
             "type": "EntryRow",
             "title": title,
@@ -307,13 +432,13 @@ def serialize_widget_row(row, idx: int) -> dict:
             "sensitive": sensitive,
             "editable": editable,
             "text": row.get_text() or "",
-        }
+        })
 
     # 6. Adw.SpinRow
     if isinstance(row, Adw.SpinRow):
         adj = row.get_adjustment()
         digits = int(row.get_digits()) if hasattr(row, "get_digits") else 0
-        return {
+        return _finalize({
             "index": idx,
             "type": "SpinRow",
             "title": title,
@@ -325,15 +450,27 @@ def serialize_widget_row(row, idx: int) -> dict:
             "max": float(adj.get_upper()) if adj else 100.0,
             "step": float(adj.get_step_increment()) if adj else 1.0,
             "digits": digits,
-        }
+        })
 
-    # 7. Adw.ActionRow (inspect embedded suffix control: Color, Scale, ComboBox, DropDown, Switch, SpinButton, Entry, Button)
+    # 7. Adw.ActionRow (inspect embedded suffix control: Font, Color, Scale, ComboBox, DropDown, Switch, SpinButton, Entry, Button)
     if isinstance(row, Adw.ActionRow):
+        font_btn = _extract_font_button(row)
+        if font_btn is not None:
+            return _finalize({
+                "index": idx,
+                "type": "FontRow",
+                "title": title,
+                "subtitle": subtitle,
+                "visible": visible,
+                "sensitive": sensitive and bool(font_btn.get_sensitive()),
+                "text": _get_font_button_str(font_btn),
+            })
+
         color_btn = find_child_by_type(row, Gtk.ColorButton) or find_child_by_type(row, Gtk.ColorDialogButton)
         if color_btn is not None:
             rgba = color_btn.get_rgba()
             hex_c = f"#{int(round(rgba.red * 255)):02X}{int(round(rgba.green * 255)):02X}{int(round(rgba.blue * 255)):02X}"
-            return {
+            return _finalize({
                 "index": idx,
                 "type": "ColorRow",
                 "title": title,
@@ -341,13 +478,13 @@ def serialize_widget_row(row, idx: int) -> dict:
                 "visible": visible,
                 "sensitive": sensitive and bool(color_btn.get_sensitive()),
                 "color": hex_c,
-            }
+            })
 
         scale = find_child_by_type(row, Gtk.Scale)
         if scale is not None:
             adj = scale.get_adjustment()
             digits = int(scale.get_digits()) if hasattr(scale, "get_digits") else 0
-            return {
+            return _finalize({
                 "index": idx,
                 "type": "ScaleRow",
                 "title": title,
@@ -359,7 +496,7 @@ def serialize_widget_row(row, idx: int) -> dict:
                 "max": float(adj.get_upper()) if adj else 100.0,
                 "step": float(adj.get_step_increment()) if adj else 1.0,
                 "digits": digits,
-            }
+            })
 
         combo_box = find_child_by_type(row, Gtk.ComboBox)
         if combo_box is not None:
@@ -367,7 +504,7 @@ def serialize_widget_row(row, idx: int) -> dict:
             sel = combo_box.get_active()
             if sel < 0:
                 sel = 0
-            return {
+            return _finalize({
                 "index": idx,
                 "type": "ComboRow",
                 "title": title,
@@ -376,7 +513,7 @@ def serialize_widget_row(row, idx: int) -> dict:
                 "sensitive": sensitive and bool(combo_box.get_sensitive()),
                 "options": opts,
                 "selected": int(sel),
-            }
+            })
 
         dd = find_child_by_type(row, Gtk.DropDown)
         if dd is not None:
@@ -384,7 +521,7 @@ def serialize_widget_row(row, idx: int) -> dict:
             sel = dd.get_selected()
             if sel == 4294967295 or sel < 0:
                 sel = 0
-            return {
+            return _finalize({
                 "index": idx,
                 "type": "ComboRow",
                 "title": title,
@@ -393,11 +530,11 @@ def serialize_widget_row(row, idx: int) -> dict:
                 "sensitive": sensitive and bool(dd.get_sensitive()),
                 "options": opts,
                 "selected": int(sel),
-            }
+            })
 
         sw = find_child_by_type(row, Gtk.Switch)
         if sw is not None:
-            return {
+            return _finalize({
                 "index": idx,
                 "type": "SwitchRow",
                 "title": title,
@@ -405,12 +542,12 @@ def serialize_widget_row(row, idx: int) -> dict:
                 "visible": visible,
                 "sensitive": sensitive and bool(sw.get_sensitive()),
                 "active": bool(sw.get_active()),
-            }
+            })
 
         spin = find_child_by_type(row, Gtk.SpinButton)
         if spin is not None:
             adj = spin.get_adjustment()
-            return {
+            return _finalize({
                 "index": idx,
                 "type": "SpinRow",
                 "title": title,
@@ -422,11 +559,11 @@ def serialize_widget_row(row, idx: int) -> dict:
                 "max": float(adj.get_upper()) if adj else 100.0,
                 "step": float(adj.get_step_increment()) if adj else 1.0,
                 "digits": int(spin.get_digits()),
-            }
+            })
 
         pw_entry = find_child_by_type(row, Gtk.PasswordEntry)
         if pw_entry is not None:
-            return {
+            return _finalize({
                 "index": idx,
                 "type": "PasswordRow",
                 "title": title,
@@ -435,11 +572,11 @@ def serialize_widget_row(row, idx: int) -> dict:
                 "sensitive": sensitive and bool(pw_entry.get_sensitive()),
                 "editable": bool(pw_entry.get_editable()) if hasattr(pw_entry, "get_editable") else True,
                 "text": pw_entry.get_text() or "",
-            }
+            })
 
         entry = find_child_by_type(row, Gtk.Entry)
         if entry is not None:
-            return {
+            return _finalize({
                 "index": idx,
                 "type": "EntryRow",
                 "title": title,
@@ -448,14 +585,14 @@ def serialize_widget_row(row, idx: int) -> dict:
                 "sensitive": sensitive and bool(entry.get_sensitive()),
                 "editable": bool(entry.get_editable()) if hasattr(entry, "get_editable") else True,
                 "text": entry.get_text() or "",
-            }
+            })
 
         btn = find_child_by_type(row, Gtk.Button)
         if btn is not None:
             icon_name = btn.get_icon_name() if hasattr(btn, "get_icon_name") else ""
             label = btn.get_label() if hasattr(btn, "get_label") else ""
             suggested = btn.has_css_class("suggested-action") if hasattr(btn, "has_css_class") else False
-            return {
+            return _finalize({
                 "index": idx,
                 "type": "ButtonRow",
                 "title": title,
@@ -465,23 +602,23 @@ def serialize_widget_row(row, idx: int) -> dict:
                 "button_icon": icon_name or "",
                 "button_label": label or "",
                 "suggested": bool(suggested),
-            }
+            })
 
-        return {
+        return _finalize({
             "index": idx,
             "type": "ActionRow",
             "title": title,
             "subtitle": subtitle,
             "visible": visible,
             "sensitive": sensitive,
-        }
+        })
 
-    # 8. Standalone GTK widgets from get_custom_config_area() or Gtk.Box settings
+    # 8. Standalone GTK widgets from get_custom_config_area() or extra ActionRow suffix buttons
     if isinstance(row, Gtk.Button):
         icon_name = row.get_icon_name() if hasattr(row, "get_icon_name") else ""
         label = row.get_label() if hasattr(row, "get_label") else ""
         suggested = row.has_css_class("suggested-action") if hasattr(row, "has_css_class") else False
-        return {
+        return _finalize({
             "index": idx,
             "type": "ButtonRow",
             "title": label or "Action",
@@ -491,11 +628,11 @@ def serialize_widget_row(row, idx: int) -> dict:
             "button_icon": icon_name or "",
             "button_label": label or "",
             "suggested": bool(suggested),
-        }
+        })
 
     if isinstance(row, Gtk.Scale):
         adj = row.get_adjustment()
-        return {
+        return _finalize({
             "index": idx,
             "type": "ScaleRow",
             "title": row.get_tooltip_text() or "Value",
@@ -507,11 +644,11 @@ def serialize_widget_row(row, idx: int) -> dict:
             "max": float(adj.get_upper()) if adj else 100.0,
             "step": float(adj.get_step_increment()) if adj else 1.0,
             "digits": int(row.get_digits()),
-        }
+        })
 
     if isinstance(row, (Gtk.Switch, Gtk.CheckButton)):
         lbl = row.get_label() if hasattr(row, "get_label") else ""
-        return {
+        return _finalize({
             "index": idx,
             "type": "SwitchRow",
             "title": lbl or "Enabled",
@@ -519,10 +656,10 @@ def serialize_widget_row(row, idx: int) -> dict:
             "visible": visible,
             "sensitive": sensitive,
             "active": bool(row.get_active()),
-        }
+        })
 
     if isinstance(row, Gtk.PasswordEntry):
-        return {
+        return _finalize({
             "index": idx,
             "type": "PasswordRow",
             "title": row.get_placeholder_text() or "Password",
@@ -531,10 +668,10 @@ def serialize_widget_row(row, idx: int) -> dict:
             "sensitive": sensitive,
             "editable": True,
             "text": row.get_text() or "",
-        }
+        })
 
     if isinstance(row, Gtk.Entry):
-        return {
+        return _finalize({
             "index": idx,
             "type": "EntryRow",
             "title": row.get_placeholder_text() or "Text",
@@ -543,16 +680,16 @@ def serialize_widget_row(row, idx: int) -> dict:
             "sensitive": sensitive,
             "editable": bool(row.get_editable()),
             "text": row.get_text() or "",
-        }
+        })
 
-    return {
+    return _finalize({
         "index": idx,
         "type": "ActionRow",
         "title": title or type(row).__name__,
         "subtitle": subtitle,
         "visible": visible,
         "sensitive": sensitive,
-    }
+    })
 
 
 def apply_row_mutation(row, req: dict) -> str:
@@ -573,7 +710,12 @@ def apply_row_mutation(row, req: dict) -> str:
 
     elif isinstance(row, Adw.ExpanderRow):
         if "active" in req and req["active"] is not None:
-            row.set_enable_expansion(bool(req["active"]))
+            want = bool(req["active"])
+            show_sw = hasattr(row, "get_show_enable_switch") and bool(row.get_show_enable_switch())
+            if show_sw:
+                row.set_enable_expansion(want)
+            if hasattr(row, "set_expanded"):
+                row.set_expanded(want)
             return "ok"
 
     elif isinstance(row, (Adw.PasswordEntryRow, Adw.EntryRow)):
@@ -589,6 +731,21 @@ def apply_row_mutation(row, req: dict) -> str:
             return "ok"
 
     elif isinstance(row, Adw.ActionRow):
+        font_btn = _extract_font_button(row)
+        if font_btn is not None and req.get("text"):
+            font_str = str(req["text"])
+            try:
+                if hasattr(font_btn, "set_font"):
+                    font_btn.set_font(font_str)
+                elif hasattr(font_btn, "set_font_desc"):
+                    from gi.repository import Pango
+                    font_btn.set_font_desc(Pango.FontDescription.from_string(font_str))
+                if hasattr(Gtk, "FontButton") and isinstance(font_btn, Gtk.FontButton):
+                    font_btn.emit("font-set")
+            except Exception as e:
+                logger.warning(f"Failed setting FontButton to '{font_str}': {e}")
+            return "ok"
+
         if req.get("trigger_button"):
             btn = find_child_by_type(row, Gtk.Button)
             if btn is not None:
@@ -710,6 +867,16 @@ def attach_widget_listeners(rows: list, emit_fn, bound_ids: set = None):
             row.connect("notify::value", lambda *_: emit_fn())
 
         elif isinstance(row, Adw.ActionRow):
+            font_btn = _extract_font_button(row)
+            if font_btn is not None:
+                try:
+                    if hasattr(Gtk, "FontButton") and isinstance(font_btn, Gtk.FontButton):
+                        font_btn.connect("font-set", lambda *_: emit_fn())
+                    else:
+                        font_btn.connect("notify::font-desc", lambda *_: emit_fn())
+                except Exception:
+                    pass
+
             color_btn = find_child_by_type(row, Gtk.ColorButton) or find_child_by_type(row, Gtk.ColorDialogButton)
             if color_btn is not None:
                 if isinstance(color_btn, Gtk.ColorButton):
@@ -818,6 +985,30 @@ class BridgeRunner:
             data["halign"] = float(halign)
         self.emit("set_media", data)
 
+    def emit_set_frame(self, slot: str, raw_bytes: bytes, fmt: str = "png", width=None, height=None, x=None, y=None):
+        if not raw_bytes:
+            return
+        data = {
+            "slot": slot,
+            "data": base64.b64encode(raw_bytes).decode("ascii"),
+            "format": fmt,
+        }
+        if width is not None:
+            data["width"] = int(width)
+        if height is not None:
+            data["height"] = int(height)
+        if x is not None:
+            data["x"] = int(x)
+        if y is not None:
+            data["y"] = int(y)
+        self.emit("set_frame", data)
+
+    def emit_highlight_dials(self, dials: list[int], slot: str = None):
+        payload = {"dials": [int(d) for d in dials]}
+        if slot is not None:
+            payload["slot"] = slot
+        self.emit("highlight_dials", payload)
+
     def emit_set_label(
         self,
         slot: str,
@@ -867,7 +1058,8 @@ class BridgeRunner:
                 return False
             roots = self.action_root_widgets.get(slot)
             if roots is not None:
-                rows = flatten_config_widgets(roots)
+                entries = flatten_config_entries(roots)
+                rows = [w for (w, _d, _v) in entries]
                 self.action_config_rows[slot] = rows
                 bound = self.action_bound_ids.setdefault(slot, set())
                 emit_cb = lambda s=slot: self.emit_action_config_rows(s)
@@ -880,7 +1072,12 @@ class BridgeRunner:
                             rw._on_rows_changed_callbacks.append(emit_cb)
             else:
                 rows = self.action_config_rows.get(slot, [])
-            rows_data = [serialize_widget_row(r, idx) for idx, r in enumerate(rows)]
+                entries = [(r, 0, True) for r in rows]
+            rows_data = [
+                serialize_widget_row(r, idx, depth=d, ancestor_visible=True)
+                for idx, (r, d, v) in enumerate(entries)
+                if v
+            ]
             sig = json.dumps(rows_data, sort_keys=True)
             if not force and self._last_action_rows_hash.get(slot) == sig:
                 return False
@@ -901,14 +1098,20 @@ class BridgeRunner:
                 self._pending_emit_plugin_rows.discard(plugin_id)
             roots = self.plugin_settings_root_widgets.get(plugin_id)
             if roots is not None:
-                rows = flatten_config_widgets(roots)
+                entries = flatten_config_entries(roots)
+                rows = [w for (w, _d, _v) in entries]
                 self.plugin_settings_rows[plugin_id] = rows
                 bound = self.plugin_settings_bound_ids.setdefault(plugin_id, set())
                 emit_cb = lambda pid=plugin_id: self.emit_plugin_settings_rows(pid)
                 attach_widget_listeners(rows, emit_cb, bound_ids=bound)
             else:
                 rows = self.plugin_settings_rows.get(plugin_id, [])
-            rows_data = [serialize_widget_row(r, idx) for idx, r in enumerate(rows)]
+                entries = [(r, 0, True) for r in rows]
+            rows_data = [
+                serialize_widget_row(r, idx, depth=d, ancestor_visible=True)
+                for idx, (r, d, v) in enumerate(entries)
+                if v
+            ]
             sig = json.dumps(rows_data, sort_keys=True)
             if not force and self._last_plugin_rows_hash.get(plugin_id) == sig:
                 return False
@@ -937,6 +1140,8 @@ class BridgeRunner:
             sup_key = support.get(Input.Key, ActionInputSupport.UNTESTED) != ActionInputSupport.UNSUPPORTED
             sup_dial = support.get(Input.Dial, ActionInputSupport.UNTESTED) != ActionInputSupport.UNSUPPORTED
             sup_touch = support.get(Input.Touchscreen, ActionInputSupport.UNTESTED) != ActionInputSupport.UNSUPPORTED
+            # Only explicitly SUPPORTED StreamController Touchscreen actions declare full Touch Strip capability
+            sup_touch_strip = support.get(Input.Touchscreen) == ActionInputSupport.SUPPORTED
             actions_meta.append({
                 "action_id": aid,
                 "action_name": str(getattr(holder, "action_name", aid)),
@@ -945,6 +1150,7 @@ class BridgeRunner:
                 "supports_key": bool(sup_key),
                 "supports_dial": bool(sup_dial),
                 "supports_touchscreen": bool(sup_touch),
+                "supports_touch_strip": bool(sup_touch_strip),
             })
 
         sel_icon_path, sel_icon_name = "", ""
@@ -1108,10 +1314,23 @@ class BridgeRunner:
             PluginBase.plugins.pop(plugin_id, None)
         return {"status": "ok"}
 
-    def handle_create_action(self, slot: str, plugin_id: str, action_id: str, settings: dict):
+    def handle_create_action(
+        self,
+        slot: str,
+        plugin_id: str,
+        action_id: str,
+        settings: dict,
+        strip_width=None,
+        strip_height=None,
+        dial_count=None,
+    ):
         # Cleanly tear down any existing action in this slot first
         if slot in self.actions:
             self.handle_destroy_action(slot)
+        if strip_width and strip_height:
+            self.deck_controller.deck._strip_size = (int(strip_width), int(strip_height))
+        if dial_count is not None:
+            self.deck_controller.deck._dial_count = int(dial_count)
 
         plugin = self.plugins.get(plugin_id)
         if not plugin:
@@ -1256,7 +1475,8 @@ class BridgeRunner:
             raw_widgets.append(custom_area)
 
         self.action_root_widgets[slot] = list(raw_widgets)
-        rows = flatten_config_widgets(raw_widgets)
+        entries = flatten_config_entries(raw_widgets)
+        rows = [w for (w, _d, _v) in entries]
         self.action_config_rows[slot] = rows
         bound = set()
         self.action_bound_ids[slot] = bound
@@ -1273,6 +1493,22 @@ class BridgeRunner:
 
         logger.info(f"Created action instance for slot {slot}: {action_id} ({len(rows)} live config rows)")
         return {"status": "ok", "slot": slot}
+
+    def rebuild_config_rows_for_input(self, input_ident):
+        """Re-syncs live config rows when a plugin updates its own defaults or requests sidebar reload."""
+        for slot, act in list(self.actions.items()):
+            if getattr(act, "input_ident", None) == input_ident:
+                if hasattr(act, "load_config_defaults"):
+                    try:
+                        act.load_config_defaults()
+                    except Exception:
+                        pass
+                if hasattr(act, "notify_visibility_change"):
+                    try:
+                        act.notify_visibility_change()
+                    except Exception:
+                        pass
+                self.emit_action_config_rows(slot, force=True)
 
     def handle_destroy_action(self, slot: str):
         old_act = self.actions.pop(slot, None)
@@ -1439,6 +1675,80 @@ class BridgeRunner:
             logger.error(f"Error handling dial event for {slot}: {e}\n{traceback.format_exc()}")
             return {"status": "error", "message": str(e)}
 
+    def handle_touch_strip_event(self, slot: str, req: dict):
+        action = self.actions.get(slot)
+        if not action:
+            return {"status": "no_action"}
+        event_type = str(req.get("event", "")).lower()
+        dc = self.deck_controller
+        deck = dc.deck
+
+        try:
+            if event_type in ("dial_turn", "dial_press", "dial_release"):
+                dial_idx = int(req.get("dial_index", 0) or 0)
+                delta = int(req.get("delta", 0) or 0)
+                cb = getattr(dc, "dial_event_callback", None) or getattr(deck, "_dial_callback", None)
+                if cb is not None:
+                    if event_type == "dial_turn":
+                        cb(deck, dial_idx, "TURN", delta)
+                    elif event_type == "dial_press":
+                        cb(deck, dial_idx, "PUSH", True)
+                    elif event_type == "dial_release":
+                        cb(deck, dial_idx, "PUSH", False)
+                else:
+                    if event_type == "dial_turn":
+                        evt = Input.Dial.Events.TURN_CW if delta > 0 else Input.Dial.Events.TURN_CCW
+                        action._raw_event_callback(evt, {"dial": dial_idx, "delta": delta, "ticks": abs(delta)})
+                    elif event_type == "dial_press":
+                        action._raw_event_callback(Input.Dial.Events.DOWN, {"dial": dial_idx})
+                    elif event_type == "dial_release":
+                        action._raw_event_callback(Input.Dial.Events.UP, {"dial": dial_idx})
+                return {"status": "ok"}
+
+            if event_type in ("tap", "long_tap"):
+                x = int(req.get("x", 0) or 0)
+                y = int(req.get("y", 0) or 0)
+                # Normalize coords to 800x100 when Stream Deck + XL (1200x100) runs a legacy 800x100 SC plugin
+                sw, sh = getattr(deck, "_strip_size", (800, 100))
+                if sw > 0 and sw != 800 and req.get("norm_x") is not None:
+                    x = int(round(float(req["norm_x"]) * 800.0))
+                if sh > 0 and sh != 100 and req.get("norm_y") is not None:
+                    y = int(round(float(req["norm_y"]) * 100.0))
+                cb = getattr(dc, "touchscreen_event_callback", None) or getattr(deck, "_touchscreen_callback", None)
+                if cb is not None:
+                    cb(deck, "LONG" if event_type == "long_tap" else "SHORT", {"x": x, "y": y})
+                evt = (
+                    Input.Touchscreen.Events.LONG_TOUCH_PRESS
+                    if event_type == "long_tap"
+                    else Input.Touchscreen.Events.SHORT_TOUCH_PRESS
+                )
+                action._raw_event_callback(evt, {"x": x, "y": y})
+                return {"status": "ok"}
+
+            if event_type in ("swipe_left", "swipe_right"):
+                evt = (
+                    Input.Touchscreen.Events.DRAG_RIGHT
+                    if event_type == "swipe_right"
+                    else Input.Touchscreen.Events.DRAG_LEFT
+                )
+                action._raw_event_callback(evt, None)
+                return {"status": "ok"}
+
+            return {"status": "ignored"}
+        except Exception as e:
+            logger.error(f"Error handling touch_strip_event '{event_type}' for {slot}: {e}\n{traceback.format_exc()}")
+            return {"status": "error", "message": str(e)}
+
+    def handle_file_picked(self, slot: str, file_path):
+        cb = gl.app._pending_file_callbacks.pop(slot, None)
+        if cb is not None and file_path:
+            try:
+                cb(str(file_path))
+                self.emit_action_config_rows(slot, force=True)
+            except Exception as e:
+                logger.error(f"Error invoking file picker callback for {slot}: {e}")
+        return {"status": "ok"}
+
     def handle_shutdown(self):
         gl.threads_running = False
         self.handle_clear_all_actions()
@@ -1489,6 +1799,9 @@ class BridgeRunner:
                     req.get("plugin_id", ""),
                     req.get("action_id", ""),
                     req.get("settings", {}),
+                    strip_width=req.get("strip_width"),
+                    strip_height=req.get("strip_height"),
+                    dial_count=req.get("dial_count"),
                 )
             elif cmd == "destroy_action":
                 res = self.handle_destroy_action(req.get("slot", ""))
@@ -1514,6 +1827,10 @@ class BridgeRunner:
                 res = self.handle_key_event(req.get("slot", ""), req.get("event", "down"))
             elif cmd == "dial_event":
                 res = self.handle_dial_event(req.get("slot", ""), req.get("event", "turn"), int(req.get("delta", 0)))
+            elif cmd == "touch_strip_event":
+                res = self.handle_touch_strip_event(req.get("slot", ""), req)
+            elif cmd == "file_picked":
+                res = self.handle_file_picked(req.get("slot", ""), req.get("file_path"))
             elif cmd == "refresh_slot":
                 slot = req.get("slot", "")
                 act = self.actions.get(slot)

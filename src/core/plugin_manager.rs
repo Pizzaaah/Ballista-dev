@@ -243,11 +243,15 @@ impl PluginManager {
                     } else {
                         icon_ctx.find_action_icon(action_stem)
                     };
-                    let caps = if plugin.is_native {
+                    let caps = if plugin.is_native
+                        || am.supports_touch_strip
+                        || (!am.supports_key && !am.supports_dial)
+                    {
                         Some(crate::native_sdk::TargetCaps {
                             keys: am.supports_key,
                             dials: am.supports_dial,
                             touchscreen: am.supports_touchscreen,
+                            touch_strip: am.supports_touch_strip,
                         })
                     } else {
                         None
@@ -526,6 +530,7 @@ impl PluginManager {
                                                     keys: surfs.iter().any(|s| s == "keys" || s == "key"),
                                                     dials: surfs.iter().any(|s| s == "dials" || s == "dial"),
                                                     touchscreen: surfs.iter().any(|s| s == "touchscreen" || s == "touch"),
+                                                    touch_strip: surfs.iter().any(|s| s == "touch_strip" || s == "touchstrip" || s == "touch-strip"),
                                                 });
                                                 let states_meta: Vec<super::plugin_bridge::BridgeActionStateMeta> = a
                                                     .get("states")

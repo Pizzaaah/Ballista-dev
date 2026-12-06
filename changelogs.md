@@ -1,5 +1,10 @@
 # Changelogs
 
+## 0.1.16
+- Added full-width panoramic **Touch Strip action support** (`touch_strip` / `supports_touch_strip` surface capability with a dedicated **`TOUCH STRIP`** badge) for Stream Deck + (`800×100`) and Stream Deck + XL (`1200×100` with 90° CCW hardware transform), kept cleanly distinct from legacy per-dial touchscreen cards.
+- Implemented **Exclusive Dial Ownership**: assigning a panoramic Touch Strip action routes all physical dials, short/long touch taps, and optional swipe gestures (`Switch Pages`, `Disabled`, or `Send to Touch Strip Action`) exclusively to the Touch Strip action while preserving underlying per-dial actions and strip wallpapers non-destructively for instant restoration on removal.
+- Upgraded the Studio Canvas, Property Inspector, and StreamController Python compatibility bridge with full-strip live `SetFrame` rendering (full & partial dirty-rect regions), Capture-phase Touch Strip drag-and-drop & context menu, Canvas dial highlight rings, native file & font pickers (`FontRow`), `#RRGGBBAA` colors, and collapsible nested `ExpanderRow` trees (enabling StreamController panoramic plugins such as **TouchPulse**).
+
 ## 0.1.15
 - Added explicit multi-line **`Enter`** support across all three label positions (**Top**, **Center**, **Bottom**) on keys, Studio Canvas previews, Inspector previews, and Stream Deck + dial cards: lines center horizontally per line, anchor by position (Top downward, Center vertically centered, Bottom upward), and keep short split lines stationary without marquee scrolling (scrolling only individual overflowing lines).
 - Replaced the Inspector **`Label:`** input with a compact auto-growing `gtk::TextView` that stays at single-line (`34px`) height by default and grows smoothly (`54px` → `74px`) as you press **`Enter`**, shrinking right back to 1 line when empty or single-line.

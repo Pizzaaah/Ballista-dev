@@ -328,16 +328,22 @@ impl Sidebar {
             row.append(&icon);
             row.append(&label_box);
 
-            // Surface Exclusivity Badge for Native Ballista Actions (KEY / DIAL / KEY · DIAL)
+            // Surface Exclusivity Badge for Native & Touch Strip Actions (KEY / DIAL / KEY · DIAL / TOUCH STRIP)
             if let Some(native_caps) = explicit_caps {
                 let badge = Label::new(Some(native_caps.badge_label()));
                 badge.add_css_class("cap-badge");
-                if native_caps.keys && native_caps.dials {
+                if native_caps.touch_strip && !native_caps.keys && !native_caps.dials {
+                    badge.add_css_class("cap-badge-touch");
+                    badge.set_tooltip_text(Some("Touch Strip Exclusive — drag onto the Stream Deck + Touch Strip"));
+                } else if native_caps.keys && native_caps.dials {
                     badge.add_css_class("cap-badge-both");
                     badge.set_tooltip_text(Some("Works on LCD Keys & Rotary Dials (adapts layout)"));
                 } else if native_caps.dials {
                     badge.add_css_class("cap-badge-dial");
                     badge.set_tooltip_text(Some("Dial Exclusive — drag onto a Stream Deck + Dial or Touch Strip"));
+                } else if native_caps.touch_strip {
+                    badge.add_css_class("cap-badge-touch");
+                    badge.set_tooltip_text(Some("Supports Stream Deck + Panoramic Touch Strip"));
                 } else {
                     badge.add_css_class("cap-badge-key");
                     badge.set_tooltip_text(Some("Key Exclusive — drag onto an LCD Key"));

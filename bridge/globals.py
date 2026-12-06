@@ -58,10 +58,49 @@ class _SignalManagerProxy:
                 logger.warning(f"Signal callback error for {signal}: {e}")
 
 
+class _SidebarProxy:
+    def __init__(self, app_proxy):
+        self._app = app_proxy
+        self.active_identifier = None
+
+    def load_for_identifier(self, identifier, state: int = 0):
+        self.active_identifier = identifier
+        runner = self._app._runner
+        if runner is not None and hasattr(runner, "rebuild_config_rows_for_input"):
+            runner.rebuild_config_rows_for_input(identifier)
+
+
+class _MainWinProxy:
+    def __init__(self, app_proxy):
+        self.sidebar = _SidebarProxy(app_proxy)
+        self.deck_stack = None
+
+
 class _AppProxy:
     def __init__(self):
-        self.main_win = None
+        self.main_win = _MainWinProxy(self)
         self._runner = None
+        self._pending_file_callbacks: dict = {}
+
+    def let_user_select_asset(self, default_path: str = "", callback=None, *args, **kwargs):
+        if self._runner is None or callback is None:
+            return
+        # Resolve the currently active touchscreen slot (or first registered slot)
+        target_slot = None
+        for s in self._runner.actions.keys():
+            if s == "touchscreen" or s.endswith("::touchscreen"):
+                target_slot = s
+                break
+        if target_slot is None and self._runner.actions:
+            target_slot = next(iter(self._runner.actions.keys()))
+        if target_slot is None:
+            return
+        self._pending_file_callbacks[target_slot] = callback
+        self._runner.emit("request_file_picker", {
+            "slot": target_slot,
+            "current_path": str(default_path or ""),
+            "title": "Select Background Wallpaper",
+        })
 
     def send_notification(self, icon: str = "", title: str = "", body: str = "", button=None):
         logger.info(f"[Plugin Notification] {title}: {body}")

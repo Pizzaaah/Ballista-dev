@@ -6,6 +6,15 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TouchscreenSwipeMode {
+    #[default]
+    SwitchPages,
+    SendToAction,
+    Disabled,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Page {
     pub id: usize,
@@ -17,6 +26,8 @@ pub struct Page {
     pub dial_actions: HashMap<usize, KeyAction>,
     #[serde(default)]
     pub touchscreen_action: Option<KeyAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touchscreen_swipe_mode: Option<TouchscreenSwipeMode>,
 }
 
 impl Page {
@@ -28,6 +39,63 @@ impl Page {
             keys: HashMap::new(),
             dial_actions: HashMap::new(),
             touchscreen_action: None,
+            touchscreen_swipe_mode: None,
+        }
+    }
+
+    /// Returns `true` when an interactive panoramic Touch Strip plugin action is installed on this page.
+    /// Plain wallpaper/swipe-only `"system"` placeholder entries return `false`.
+    pub fn has_touch_strip_action(&self) -> bool {
+        self.touchscreen_action
+            .as_ref()
+            .is_some_and(|a| !a.plugin_id.is_empty() && a.plugin_id != "system")
+    }
+
+    /// Resolves the effective Touch Strip horizontal swipe behavior while preserving full
+    /// backwards compatibility with legacy `touchscreen_action.action_id == "disabled"` profiles.
+    pub fn effective_touchscreen_swipe_mode(&self) -> TouchscreenSwipeMode {
+        if let Some(mode) = self.touchscreen_swipe_mode {
+            return mode;
+        }
+        if self
+            .touchscreen_action
+            .as_ref()
+            .is_some_and(|a| a.plugin_id == "system" && a.action_id == "disabled")
+        {
+            return TouchscreenSwipeMode::Disabled;
+        }
+        TouchscreenSwipeMode::SwitchPages
+    }
+
+    /// Clears an assigned Touch Strip plugin action while preserving any user-configured
+    /// Touch Strip wallpaper image or background color.
+    pub fn clear_touch_strip_action_preserving_wallpaper(&mut self) {
+        let preserved_bg = self
+            .touchscreen_action
+            .as_ref()
+            .and_then(|a| a.active_appearance().bg_color.clone());
+        let preserved_wallpaper = self
+            .touchscreen_action
+            .as_ref()
+            .and_then(|a| a.active_appearance().icon_path.clone())
+            .filter(|p| !p.is_empty());
+
+        if preserved_bg.is_some() || preserved_wallpaper.is_some() {
+            let mut placeholder = KeyAction::new("system", "System", "touchscreen", "");
+            placeholder.appearance.vertical_align = crate::models::TextVerticalAlign::Center;
+            placeholder.appearance.bg_color = preserved_bg.clone();
+            placeholder.appearance.icon_path = preserved_wallpaper.clone();
+            if let Some(st) = placeholder.states.first_mut() {
+                st.vertical_align = crate::models::TextVerticalAlign::Center;
+                st.bg_color = preserved_bg;
+                st.icon_path = preserved_wallpaper;
+            }
+            self.touchscreen_action = Some(placeholder);
+        } else {
+            self.touchscreen_action = None;
+        }
+        if self.touchscreen_swipe_mode == Some(TouchscreenSwipeMode::SendToAction) {
+            self.touchscreen_swipe_mode = Some(TouchscreenSwipeMode::SwitchPages);
         }
     }
 
@@ -1571,5 +1639,88 @@ mod tests {
         assert!(!xl_prof.folders.contains_key(&xl_root_fid));
         assert!(!xl_prof.folders.contains_key(&xl_sub_fid));
         assert!(!xl_prof.folder_extra_pages.contains_key(&xl_root_fid));
+    }
+
+    #[test]
+    fn touch_strip_capability_and_exclusive_page_helpers_preserve_wallpaper_and_dials() {
+        use crate::native_sdk::{SlotSurface, TargetCaps};
+
+        // 1. Dedicated touch_strip capability is distinct from legacy 200x100 per-dial touchscreen
+        assert!(TargetCaps::TOUCH_STRIP_ONLY.supports(SlotSurface::Touchscreen));
+        assert!(!TargetCaps::TOUCH_STRIP_ONLY.supports(SlotSurface::Key));
+        assert!(!TargetCaps::TOUCH_STRIP_ONLY.supports(SlotSurface::Dial));
+        assert_eq!(TargetCaps::TOUCH_STRIP_ONLY.badge_label(), "TOUCH STRIP");
+
+        assert!(!TargetCaps::TOUCHSCREEN_ONLY.supports(SlotSurface::Touchscreen));
+        assert!(!TargetCaps::DIALS_ONLY.supports(SlotSurface::Touchscreen));
+        assert!(!TargetCaps::KEYS_ONLY.supports(SlotSurface::Touchscreen));
+        assert!(!TargetCaps::KEYS_AND_DIALS.supports(SlotSurface::Touchscreen));
+        assert!(!TargetCaps::default().supports(SlotSurface::Touchscreen));
+        assert!(TargetCaps::ALL.supports(SlotSurface::Touchscreen));
+
+        // 2. Plain wallpaper / system touchscreen action does NOT activate Touch Strip mode
+        let mut page = Page::new(0);
+        assert!(!page.has_touch_strip_action());
+        assert_eq!(
+            page.effective_touchscreen_swipe_mode(),
+            TouchscreenSwipeMode::SwitchPages
+        );
+
+        let mut wp = KeyAction::new("system", "System", "disabled", "Touch Strip");
+        wp.appearance.icon_path = Some("/tmp/wallpaper.png".to_string());
+        wp.appearance.bg_color = Some("#102030".to_string());
+        if let Some(st) = wp.states.first_mut() {
+            st.icon_path = Some("/tmp/wallpaper.png".to_string());
+            st.bg_color = Some("#102030".to_string());
+        }
+        page.touchscreen_action = Some(wp);
+        assert!(!page.has_touch_strip_action());
+        // Legacy "system" + "disabled" swipe compatibility
+        assert_eq!(
+            page.effective_touchscreen_swipe_mode(),
+            TouchscreenSwipeMode::Disabled
+        );
+
+        // 3. Assign Touch Strip plugin action alongside existing dial actions (Option A non-destructive masking)
+        let dial0 = KeyAction::new("ballista_core", "Core", "ballista.volume", "Volume");
+        page.dial_actions.insert(0, dial0);
+
+        let mut strip_act = KeyAction::new(
+            "com_oparada_TouchBarInfo",
+            "TouchPulse",
+            "com_oparada_TouchBarInfo::TouchBarInfoAction",
+            "TouchPulse",
+        );
+        strip_act.appearance.icon_path = Some("/tmp/wallpaper.png".to_string());
+        strip_act.appearance.bg_color = Some("#102030".to_string());
+        if let Some(st) = strip_act.states.first_mut() {
+            st.icon_path = Some("/tmp/wallpaper.png".to_string());
+            st.bg_color = Some("#102030".to_string());
+        }
+        page.touchscreen_action = Some(strip_act);
+        page.touchscreen_swipe_mode = Some(TouchscreenSwipeMode::SendToAction);
+
+        assert!(page.has_touch_strip_action());
+        assert_eq!(
+            page.effective_touchscreen_swipe_mode(),
+            TouchscreenSwipeMode::SendToAction
+        );
+        // Existing dial actions remain stored underneath while masked
+        assert!(page.dial_actions.contains_key(&0));
+
+        // 4. Clearing Touch Strip action restores plain wallpaper strip and keeps dial_actions intact
+        page.clear_touch_strip_action_preserving_wallpaper();
+        assert!(!page.has_touch_strip_action());
+        assert!(page.dial_actions.contains_key(&0));
+        let restored = page.touchscreen_action.as_ref().expect("wallpaper action preserved");
+        assert_eq!(restored.plugin_id, "system");
+        assert_eq!(
+            restored.active_appearance().icon_path.as_deref(),
+            Some("/tmp/wallpaper.png")
+        );
+        assert_eq!(
+            restored.active_appearance().bg_color.as_deref(),
+            Some("#102030")
+        );
     }
 }

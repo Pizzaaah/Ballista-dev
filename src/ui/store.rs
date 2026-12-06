@@ -1708,11 +1708,16 @@ pub fn create_store_window(
                 let has_key = act.surfaces.iter().any(|s| s == "keys" || s == "key");
                 let has_dial = act.surfaces.iter().any(|s| s == "dials" || s == "dial");
                 let has_touch = act.surfaces.iter().any(|s| s == "touchscreen" || s == "touch");
-                let (badge_text, badge_css) = match (has_key, has_dial, has_touch) {
-                    (true, true, _) => ("KEY · DIAL", "cap-badge-both"),
-                    (false, true, true) => ("DIAL · TOUCH", "cap-badge-dial"),
-                    (false, true, false) => ("DIAL", "cap-badge-dial"),
-                    (false, false, true) => ("TOUCH", "cap-badge-both"),
+                let has_strip = act
+                    .surfaces
+                    .iter()
+                    .any(|s| s == "touch_strip" || s == "touchstrip" || s == "touch-strip");
+                let (badge_text, badge_css) = match (has_key, has_dial, has_strip, has_touch) {
+                    (false, false, true, _) => ("TOUCH STRIP", "cap-badge-touch"),
+                    (true, true, _, _) => ("KEY · DIAL", "cap-badge-both"),
+                    (false, true, _, true) => ("DIAL · TOUCH", "cap-badge-dial"),
+                    (false, true, _, false) => ("DIAL", "cap-badge-dial"),
+                    (false, false, false, true) => ("TOUCH", "cap-badge-both"),
                     _ => ("KEY", "cap-badge-key"),
                 };
                 let cap_lbl = Label::new(Some(badge_text));
@@ -1963,6 +1968,7 @@ pub fn create_store_window(
                 let (txt, css) = match surf.as_str() {
                     "keys" | "key" => ("KEY", "cap-badge-key"),
                     "dials" | "dial" => ("DIAL", "cap-badge-dial"),
+                    "touch_strip" | "touchstrip" | "touch-strip" => ("TOUCH STRIP", "cap-badge-touch"),
                     "touchscreen" | "touch" => ("TOUCHSCREEN", "cap-badge-both"),
                     _ => continue,
                 };

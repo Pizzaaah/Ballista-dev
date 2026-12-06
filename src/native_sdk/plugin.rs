@@ -35,6 +35,11 @@ pub struct TargetCaps {
     pub keys: bool,
     pub dials: bool,
     pub touchscreen: bool,
+    /// Full-width panoramic Touch Strip action capability (800x100 on Stream Deck +,
+    /// 1200x100 on Stream Deck + XL). Kept distinct from legacy `touchscreen` (which existing
+    /// dial-card plugins set to denote per-dial touchscreen segments) for 100% backwards compatibility.
+    #[serde(default)]
+    pub touch_strip: bool,
 }
 
 impl Default for TargetCaps {
@@ -48,48 +53,69 @@ impl TargetCaps {
         keys: false,
         dials: false,
         touchscreen: false,
+        touch_strip: false,
     };
     pub const KEYS_ONLY: Self = Self {
         keys: true,
         dials: false,
         touchscreen: false,
+        touch_strip: false,
     };
     pub const DIALS_ONLY: Self = Self {
         keys: false,
         dials: true,
         touchscreen: false,
+        touch_strip: false,
     };
     pub const KEYS_AND_DIALS: Self = Self {
         keys: true,
         dials: true,
         touchscreen: false,
+        touch_strip: false,
     };
     pub const TOUCHSCREEN_ONLY: Self = Self {
         keys: false,
         dials: false,
         touchscreen: true,
+        touch_strip: false,
+    };
+    pub const TOUCH_STRIP_ONLY: Self = Self {
+        keys: false,
+        dials: false,
+        touchscreen: false,
+        touch_strip: true,
     };
     pub const ALL: Self = Self {
         keys: true,
         dials: true,
         touchscreen: true,
+        touch_strip: true,
     };
 
     pub fn supports(&self, surface: SlotSurface) -> bool {
         match surface {
             SlotSurface::Key => self.keys,
             SlotSurface::Dial => self.dials,
-            SlotSurface::Touchscreen => self.touchscreen,
+            SlotSurface::Touchscreen => self.touch_strip,
         }
     }
 
     pub fn badge_label(&self) -> &'static str {
-        match (self.keys, self.dials, self.touchscreen) {
-            (true, true, _) => "KEY · DIAL",
+        match (self.keys, self.dials, self.touch_strip) {
+            (false, false, true) => "TOUCH STRIP",
+            (true, true, true) => "ALL",
+            (true, true, false) => "KEY · DIAL",
             (true, false, false) => "KEY",
             (false, true, false) => "DIAL",
-            (false, false, true) => "TOUCH",
-            _ => "ALL",
+            (true, false, true) => "KEY · STRIP",
+            (false, true, true) => "DIAL · STRIP",
+            (false, false, false) => {
+                if self.touchscreen {
+                    "TOUCH"
+                } else {
+                    "ALL"
+                }
+            }
         }
     }
 }
@@ -518,6 +544,8 @@ pub fn make_row(index: usize, row_type: &str, title: &str) -> BridgeConfigRow {
         button_icon: String::new(),
         button_label: String::new(),
         suggested: false,
+        expanded: false,
+        depth: 0,
     }
 }
 
@@ -530,12 +558,30 @@ pub trait BallistaAction: Send {
     fn on_dial_press(&mut self, _ctx: &mut ActionContext) {}
     fn on_dial_release(&mut self, _ctx: &mut ActionContext) {}
 
-    /// Invoked when the user taps directly on a Stream Deck + / + XL touchscreen dial segment.
-    /// `norm_x` and `norm_y` are normalized `0.0..=1.0` coordinates inside the 200x100 segment.
+    /// Invoked when the user taps directly on a Stream Deck + / + XL touchscreen dial segment
+    /// or panoramic Touch Strip (`norm_x` and `norm_y` are normalized `0.0..=1.0`).
     /// Defaults to `on_dial_press` for actions that do not define custom touch hit-zones.
     fn on_touch_tap(&mut self, ctx: &mut ActionContext, _norm_x: f64, _norm_y: f64) {
         self.on_dial_press(ctx);
     }
+
+    /// Invoked on a panoramic Touch Strip action when an exclusive hardware dial is rotated.
+    fn on_touch_strip_dial_rotate(&mut self, ctx: &mut ActionContext, _dial_index: usize, delta: i32) {
+        self.on_dial_rotate(ctx, delta);
+    }
+
+    /// Invoked on a panoramic Touch Strip action when an exclusive hardware dial is pressed or released.
+    fn on_touch_strip_dial_press(&mut self, ctx: &mut ActionContext, _dial_index: usize, is_down: bool) {
+        if is_down {
+            self.on_dial_press(ctx);
+        } else {
+            self.on_dial_release(ctx);
+        }
+    }
+
+    /// Invoked on a panoramic Touch Strip action when the Touch Strip receives a swipe gesture
+    /// (when swipe mode is set to `SendToAction`).
+    fn on_touch_strip_swipe(&mut self, _ctx: &mut ActionContext, _is_right: bool) {}
 
     fn tick_interval(&self) -> Option<Duration> {
         None

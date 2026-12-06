@@ -193,6 +193,17 @@ pub fn hex_to_rgba(hex: &str) -> RGBA {
         let g = u8::from_str_radix(&clean[2..4], 16).unwrap_or(25);
         let b = u8::from_str_radix(&clean[4..6], 16).unwrap_or(32);
         RGBA::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0)
+    } else if clean.len() == 8 {
+        let r = u8::from_str_radix(&clean[0..2], 16).unwrap_or(25);
+        let g = u8::from_str_radix(&clean[2..4], 16).unwrap_or(25);
+        let b = u8::from_str_radix(&clean[4..6], 16).unwrap_or(32);
+        let a = u8::from_str_radix(&clean[6..8], 16).unwrap_or(255);
+        RGBA::new(
+            r as f32 / 255.0,
+            g as f32 / 255.0,
+            b as f32 / 255.0,
+            a as f32 / 255.0,
+        )
     } else {
         RGBA::new(0.098, 0.098, 0.125, 1.0)
     }
@@ -859,13 +870,17 @@ impl PropertyInspector {
         swipe_caption.set_size_request(100, -1);
         swipe_caption.set_xalign(0.0);
 
-        let swipe_list = StringList::new(&["Switch Pages (Default)", "Disabled"]);
+        let swipe_list = StringList::new(&[
+            "Switch Pages (Default)",
+            "Disabled",
+            "Send to Touch Strip Action",
+        ]);
         let swipe_dropdown = DropDown::new(Some(swipe_list), Option::<gtk::Expression>::None);
         swipe_dropdown.set_size_request(280, -1);
         swipe_header_row.append(&swipe_caption);
         swipe_header_row.append(&swipe_dropdown);
 
-        let swipe_info_label = Label::new(Some("Swipe Left: Previous Page | Swipe Right: Next Page"));
+        let swipe_info_label = Label::new(Some("Swipe Left / Right to switch pages, or forward swipes to an active Touch Strip action"));
         swipe_info_label.set_xalign(0.0);
         swipe_info_label.set_margin_start(110);
 
@@ -1146,6 +1161,9 @@ impl PropertyInspector {
         }
 
         self.set_page_locked(is_locked);
+        if let Some(pg) = profile.current_page() {
+            self.sync_touchscreen_swipe_mode(pg.effective_touchscreen_swipe_mode());
+        }
     }
 
     pub fn set_page_locked(&self, locked: bool) {
@@ -1252,6 +1270,18 @@ impl PropertyInspector {
         self.tab_appearance_btn.remove_css_class("suggested-action");
     }
 
+    pub fn sync_touchscreen_swipe_mode(&self, mode: crate::models::TouchscreenSwipeMode) {
+        let prev = self.is_updating.get();
+        self.is_updating.set(true);
+        let sel = match mode {
+            crate::models::TouchscreenSwipeMode::SwitchPages => 0,
+            crate::models::TouchscreenSwipeMode::Disabled => 1,
+            crate::models::TouchscreenSwipeMode::SendToAction => 2,
+        };
+        self.swipe_dropdown.set_selected(sel);
+        self.is_updating.set(prev);
+    }
+
     pub fn set_key_action(&self, action: Option<&KeyAction>) {
         self.is_updating.set(true);
 
@@ -1259,7 +1289,21 @@ impl PropertyInspector {
             let target = *self.current_target.borrow();
             match target {
                 InspectorTarget::Touchscreen => {
-                    self.title_label.set_text("Stream Deck + Touch Strip");
+                    let is_strip_plugin = !act.plugin_id.is_empty() && act.plugin_id != "system";
+                    if is_strip_plugin {
+                        if act.plugin_name.eq_ignore_ascii_case(&act.action_name)
+                            || act.action_name.is_empty()
+                        {
+                            self.title_label.set_text(&act.plugin_name);
+                        } else {
+                            self.title_label
+                                .set_text(&format!("{}: {}", act.plugin_name, act.action_name));
+                        }
+                        self.tab_action_btn.set_label("Action");
+                    } else {
+                        self.title_label.set_text("Stream Deck + Touch Strip");
+                        self.tab_action_btn.set_label("Swipe Action");
+                    }
                 }
                 InspectorTarget::Dial(d) => {
                     self.title_label.set_text(&format!("Stream Deck + Dial {} & Card {}", d + 1, d + 1));
@@ -1658,10 +1702,8 @@ impl PropertyInspector {
             self.apply_preview_bg_color(app.bg_color.as_deref());
 
             if target == InspectorTarget::Touchscreen {
-                if act.action_id == "disabled" {
+                if act.plugin_id == "system" && act.action_id == "disabled" {
                     self.swipe_dropdown.set_selected(1);
-                } else {
-                    self.swipe_dropdown.set_selected(0);
                 }
             }
 
@@ -1848,6 +1890,7 @@ impl PropertyInspector {
             match target {
                 InspectorTarget::Touchscreen => {
                     self.title_label.set_text("Stream Deck + Touch Strip");
+                    self.tab_action_btn.set_label("Swipe Action");
                     self.preview_tile.add_css_class("inspector-touch-tile");
                     self.preview_tile.set_size_request(160, 24);
                     self.preview_sizer.set_size_request(158, 22);
@@ -2025,6 +2068,10 @@ impl PropertyInspector {
                     | "ColorRow"
                     | "ButtonRow"
                     | "CalloutRow"
+                    | "ExpanderRow"
+                    | "FontRow"
+                    | "SegmentedRow"
+                    | "SectionHeader"
             )
         });
 
@@ -2061,6 +2108,9 @@ impl PropertyInspector {
                     a.index == b.index
                         && a.row_type == b.row_type
                         && a.title == b.title
+                        && a.depth == b.depth
+                        && a.expanded == b.expanded
+                        && (a.row_type != "SegmentedRow" || a.options == b.options)
                         && (a.row_type != "CalloutRow"
                             || (a.button_icon == b.button_icon && a.button_label == b.button_label))
                 })
@@ -2145,6 +2195,32 @@ impl PropertyInspector {
                             patch_row_subtitle(widget, &row.subtitle);
                         }
                     }
+                    "FontRow" => {
+                        if let Some(fb) = widget.downcast_ref::<FontDialogButton>() {
+                            if prev.text != row.text && !row.text.is_empty() {
+                                let fd = pango::FontDescription::from_string(&row.text);
+                                fb.set_font_desc(&fd);
+                            }
+                            patch_row_subtitle(widget, &row.subtitle);
+                        }
+                    }
+                    "SegmentedRow" => {
+                        if let Some(seg_box) = widget.downcast_ref::<Box>() {
+                            let mut child = seg_box.first_child();
+                            let mut idx = 0usize;
+                            while let Some(c) = child {
+                                if let Some(tb) = c.downcast_ref::<gtk::ToggleButton>() {
+                                    let want = idx == row.selected;
+                                    if tb.is_active() != want {
+                                        tb.set_active(want);
+                                    }
+                                }
+                                child = c.next_sibling();
+                                idx += 1;
+                            }
+                        }
+                    }
+                    "ExpanderRow" | "SectionHeader" => {}
                     "CalloutRow" => {
                         if let Some(lbl) = widget.downcast_ref::<Label>() {
                             if lbl.text().as_str() != row.subtitle {
@@ -2245,7 +2321,86 @@ impl PropertyInspector {
                 continue;
             }
 
+            if row.row_type == "ExpanderRow" {
+                let exp_btn = Button::new();
+                exp_btn.add_css_class("flat");
+                exp_btn.add_css_class("inspector-expander-row");
+                exp_btn.set_hexpand(true);
+                exp_btn.set_sensitive(row.sensitive);
+                if row.depth > 0 {
+                    exp_btn.set_margin_start((row.depth as i32) * 14);
+                }
+
+                let inner = Box::new(Orientation::Horizontal, 8);
+                let arrow = gtk::Image::from_icon_name(if row.expanded {
+                    "pan-down-symbolic"
+                } else {
+                    "pan-end-symbolic"
+                });
+                arrow.set_pixel_size(12);
+                arrow.set_valign(gtk::Align::Center);
+
+                let text_col = Box::new(Orientation::Vertical, 1);
+                text_col.set_hexpand(true);
+                let t_lbl = Label::new(Some(&row.title));
+                t_lbl.set_xalign(0.0);
+                t_lbl.add_css_class("heading");
+                text_col.append(&t_lbl);
+                if !row.subtitle.is_empty() {
+                    let s_lbl = Label::new(Some(&row.subtitle));
+                    s_lbl.set_xalign(0.0);
+                    s_lbl.add_css_class("dim-label");
+                    s_lbl.add_css_class("caption");
+                    s_lbl.set_ellipsize(pango::EllipsizeMode::End);
+                    s_lbl.set_max_width_chars(44);
+                    text_col.append(&s_lbl);
+                }
+
+                inner.append(&arrow);
+                inner.append(&text_col);
+                exp_btn.set_child(Some(&inner));
+
+                let next_expanded = !row.expanded;
+                let on_row_changed = self.on_config_row_changed.clone();
+                let sync_flag = self.is_live_syncing.clone();
+                exp_btn.connect_clicked(move |_| {
+                    if sync_flag.get() {
+                        return;
+                    }
+                    if let Some(ref cb) = *on_row_changed.borrow() {
+                        cb(
+                            slot_clone.clone(),
+                            row_idx,
+                            None,
+                            Some(next_expanded),
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                });
+
+                self.dynamic_settings_box.append(&exp_btn);
+                self.rendered_live_widgets.borrow_mut().push(exp_btn.upcast());
+                continue;
+            }
+
+            if row.row_type == "SectionHeader" {
+                let hdr = Label::new(Some(&row.title));
+                hdr.set_xalign(0.0);
+                hdr.add_css_class("inspector-section-header");
+                if row.depth > 0 {
+                    hdr.set_margin_start((row.depth as i32) * 14);
+                }
+                self.dynamic_settings_box.append(&hdr);
+                self.rendered_live_widgets.borrow_mut().push(hdr.upcast());
+                continue;
+            }
+
             let row_box = Box::new(Orientation::Horizontal, 10);
+            if row.depth > 0 {
+                row_box.set_margin_start((row.depth as i32) * 14);
+            }
             let mut subtitle_below: Option<Label> = None;
 
             let caption_text = if row.title.ends_with(':') {
@@ -2458,6 +2613,69 @@ impl PropertyInspector {
 
                     row_box.append(&btn);
                     self.rendered_live_widgets.borrow_mut().push(btn.upcast());
+
+                    subtitle_below = Some(make_row_subtitle_label(&row.subtitle));
+                }
+                "FontRow" => {
+                    let fd_dialog = FontDialog::builder().title("Select Font").build();
+                    let font_btn = FontDialogButton::new(Some(fd_dialog));
+                    let init_desc = if row.text.trim().is_empty() {
+                        pango::FontDescription::from_string("Cantarell Bold 14")
+                    } else {
+                        pango::FontDescription::from_string(&row.text)
+                    };
+                    font_btn.set_font_desc(&init_desc);
+                    font_btn.set_use_font(false);
+                    font_btn.set_use_size(false);
+                    font_btn.set_sensitive(row.sensitive);
+                    font_btn.set_size_request(220, -1);
+
+                    let on_row_changed = self.on_config_row_changed.clone();
+                    font_btn.connect_font_desc_notify(move |fb| {
+                        if sync_flag.get() {
+                            return;
+                        }
+                        if let Some(desc) = fb.font_desc() {
+                            let val = desc.to_string();
+                            if let Some(ref cb) = *on_row_changed.borrow() {
+                                cb(slot_clone.clone(), row_idx, None, None, Some(val), None, None);
+                            }
+                        }
+                    });
+
+                    row_box.append(&font_btn);
+                    self.rendered_live_widgets.borrow_mut().push(font_btn.upcast());
+
+                    subtitle_below = Some(make_row_subtitle_label(&row.subtitle));
+                }
+                "SegmentedRow" => {
+                    let seg_box = Box::new(Orientation::Horizontal, 0);
+                    seg_box.add_css_class("linked");
+                    seg_box.set_sensitive(row.sensitive);
+                    let mut first_btn: Option<gtk::ToggleButton> = None;
+                    for (opt_i, opt_label) in row.options.iter().enumerate() {
+                        let tb = gtk::ToggleButton::with_label(opt_label);
+                        if let Some(ref group_btn) = first_btn {
+                            tb.set_group(Some(group_btn));
+                        } else {
+                            first_btn = Some(tb.clone());
+                        }
+                        tb.set_active(opt_i == row.selected);
+                        let on_row_changed = self.on_config_row_changed.clone();
+                        let s_cl = slot_clone.clone();
+                        let sf = sync_flag.clone();
+                        tb.connect_toggled(move |b| {
+                            if sf.get() || !b.is_active() {
+                                return;
+                            }
+                            if let Some(ref cb) = *on_row_changed.borrow() {
+                                cb(s_cl.clone(), row_idx, Some(opt_i), None, None, None, None);
+                            }
+                        });
+                        seg_box.append(&tb);
+                    }
+                    row_box.append(&seg_box);
+                    self.rendered_live_widgets.borrow_mut().push(seg_box.upcast());
 
                     subtitle_below = Some(make_row_subtitle_label(&row.subtitle));
                 }

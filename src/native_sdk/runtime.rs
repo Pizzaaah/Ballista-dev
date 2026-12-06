@@ -242,10 +242,23 @@ impl NativePluginHost {
                 ));
             }
         }
-        for (d, act) in &page.dial_actions {
+        let has_touch_strip = page.has_touch_strip_action();
+        if !has_touch_strip {
+            for (d, act) in &page.dial_actions {
+                if guard.plugins.iter().any(|p| p.id() == act.plugin_id) {
+                    desired.push((
+                        format!("dial_{d}"),
+                        act.plugin_id.clone(),
+                        act.action_id.clone(),
+                        act.uuid.clone(),
+                        act.merged_settings_json(),
+                    ));
+                }
+            }
+        } else if let Some(ref act) = page.touchscreen_action {
             if guard.plugins.iter().any(|p| p.id() == act.plugin_id) {
                 desired.push((
-                    format!("dial_{d}"),
+                    "touchscreen".to_string(),
                     act.plugin_id.clone(),
                     act.action_id.clone(),
                     act.uuid.clone(),
@@ -609,6 +622,100 @@ impl NativePluginHost {
                 );
                 inst.action
                     .on_touch_tap(&mut ctx, norm_x.clamp(0.0, 1.0), norm_y.clamp(0.0, 1.0));
+                let cmds = ctx.commands;
+                let updated = inst.settings.clone();
+                return (cmds, Some(updated));
+            }
+        }
+        (Vec::new(), None)
+    }
+
+    pub fn handle_touch_strip_dial_rotate(
+        &self,
+        device_key: &str,
+        dial_index: usize,
+        delta: i32,
+    ) -> (Vec<HostCommand>, Option<HashMap<String, Value>>) {
+        let mut guard = self.inner.lock().unwrap();
+        let avail_decks = guard.available_decks.clone();
+        if let Some(rt) = guard.decks.get_mut(device_key) {
+            let deck = rt.deck.clone();
+            if let Some(inst) = rt.instances.get_mut("touchscreen") {
+                let mut ctx = ActionContext::with_decks(
+                    "touchscreen",
+                    &mut inst.settings,
+                    &deck.available_profiles,
+                    &deck.active_profile_name,
+                    deck.current_page_idx,
+                    deck.total_pages,
+                    deck.current_brightness,
+                    device_key,
+                    &avail_decks,
+                );
+                inst.action
+                    .on_touch_strip_dial_rotate(&mut ctx, dial_index, delta);
+                let cmds = ctx.commands;
+                let updated = inst.settings.clone();
+                return (cmds, Some(updated));
+            }
+        }
+        (Vec::new(), None)
+    }
+
+    pub fn handle_touch_strip_dial_press(
+        &self,
+        device_key: &str,
+        dial_index: usize,
+        is_down: bool,
+    ) -> (Vec<HostCommand>, Option<HashMap<String, Value>>) {
+        let mut guard = self.inner.lock().unwrap();
+        let avail_decks = guard.available_decks.clone();
+        if let Some(rt) = guard.decks.get_mut(device_key) {
+            let deck = rt.deck.clone();
+            if let Some(inst) = rt.instances.get_mut("touchscreen") {
+                let mut ctx = ActionContext::with_decks(
+                    "touchscreen",
+                    &mut inst.settings,
+                    &deck.available_profiles,
+                    &deck.active_profile_name,
+                    deck.current_page_idx,
+                    deck.total_pages,
+                    deck.current_brightness,
+                    device_key,
+                    &avail_decks,
+                );
+                inst.action
+                    .on_touch_strip_dial_press(&mut ctx, dial_index, is_down);
+                let cmds = ctx.commands;
+                let updated = inst.settings.clone();
+                return (cmds, Some(updated));
+            }
+        }
+        (Vec::new(), None)
+    }
+
+    pub fn handle_touch_strip_swipe(
+        &self,
+        device_key: &str,
+        is_right: bool,
+    ) -> (Vec<HostCommand>, Option<HashMap<String, Value>>) {
+        let mut guard = self.inner.lock().unwrap();
+        let avail_decks = guard.available_decks.clone();
+        if let Some(rt) = guard.decks.get_mut(device_key) {
+            let deck = rt.deck.clone();
+            if let Some(inst) = rt.instances.get_mut("touchscreen") {
+                let mut ctx = ActionContext::with_decks(
+                    "touchscreen",
+                    &mut inst.settings,
+                    &deck.available_profiles,
+                    &deck.active_profile_name,
+                    deck.current_page_idx,
+                    deck.total_pages,
+                    deck.current_brightness,
+                    device_key,
+                    &avail_decks,
+                );
+                inst.action.on_touch_strip_swipe(&mut ctx, is_right);
                 let cmds = ctx.commands;
                 let updated = inst.settings.clone();
                 return (cmds, Some(updated));

@@ -308,7 +308,7 @@ pub enum HardwareEvent {
     DialRotate { dial_index: usize, delta: i32 },
     DialPress { dial_index: usize },
     DialRelease { dial_index: usize },
-    TouchTap { slot: usize, x: u16, y: u16 },
+    TouchTap { slot: usize, x: u16, y: u16, is_long: bool },
     TouchSwipe { is_right: bool },
     DeviceLost { dev_path: PathBuf },
 }
@@ -318,6 +318,8 @@ struct PendingLiveFrame {
     rgba: Arc<Vec<u8>>,
     width: u32,
     height: u32,
+    region: Option<(u16, u16)>,
+    action_uuid: Option<String>,
     appearance: Option<KeyAppearance>,
 }
 
@@ -405,6 +407,11 @@ struct LiveBackdropCache {
     encoded_key_frames: HashMap<u64, Arc<Vec<u8>>>,
     /// Bounded content-addressed cache of pre-encoded live dial frames (JPEG).
     encoded_dial_frames: HashMap<u64, Arc<Vec<u8>>>,
+    /// Bounded content-addressed cache of pre-encoded live panoramic Touch Strip frames (JPEG).
+    encoded_touch_strip_frames: HashMap<u64, Arc<Vec<u8>>>,
+    /// Latest compositable full-strip straight-alpha RGBA buffer `(action_uuid, width, height, rgba)`
+    /// pushed by an active Touch Strip plugin action so full-page syncs never flash blank.
+    last_touch_strip_frame: Option<(String, u32, u32, Arc<Vec<u8>>)>,
 }
 
 #[derive(Clone)]
@@ -1074,6 +1081,8 @@ impl HardwareManager {
                             &frame.rgba,
                             frame.width,
                             frame.height,
+                            frame.region,
+                            frame.action_uuid.as_deref(),
                             frame.appearance.as_ref(),
                         );
                     }
@@ -2216,7 +2225,8 @@ impl HardwareManager {
         let Some((tw, th)) = kind.touchscreen_size() else {
             return String::new();
         };
-        let mut sig = format!("{tw}x{th}|");
+        let is_strip = page.has_touch_strip_action();
+        let mut sig = format!("{tw}x{th}|strip={is_strip}|");
         if let Some(ref act) = page.touchscreen_action {
             let app = act.active_appearance();
             if let Some(ref bg) = app.bg_color {
@@ -2229,12 +2239,14 @@ impl HardwareManager {
                 }
             }
         }
-        let dial_count = kind.dial_count();
-        for i in 0..dial_count {
-            sig.push('|');
-            if let Some(act) = page.dial_actions.get(&i) {
-                if let Some(ref bg) = act.active_appearance().bg_color {
-                    sig.push_str(bg);
+        if !is_strip {
+            let dial_count = kind.dial_count();
+            for i in 0..dial_count {
+                sig.push('|');
+                if let Some(act) = page.dial_actions.get(&i) {
+                    if let Some(ref bg) = act.active_appearance().bg_color {
+                        sig.push_str(bg);
+                    }
                 }
             }
         }
@@ -2246,6 +2258,7 @@ impl HardwareManager {
         page: &crate::models::Page,
     ) -> Option<Arc<ImageBuffer<Rgb<u8>, Vec<u8>>>> {
         let (tw, th) = kind.touchscreen_size()?;
+        let is_strip = page.has_touch_strip_action();
         let has_strip_bg = page.touchscreen_action.as_ref().map_or(false, |act| {
             let app = act.active_appearance();
             app.bg_color.as_deref().and_then(parse_hex_rgb_u8).is_some()
@@ -2254,13 +2267,14 @@ impl HardwareManager {
                     .as_deref()
                     .map_or(false, |p| !p.is_empty() && Path::new(p).exists())
         });
-        let has_dial_bg = page.dial_actions.values().any(|act| {
-            act.active_appearance()
-                .bg_color
-                .as_deref()
-                .and_then(parse_hex_rgb_u8)
-                .is_some()
-        });
+        let has_dial_bg = !is_strip
+            && page.dial_actions.values().any(|act| {
+                act.active_appearance()
+                    .bg_color
+                    .as_deref()
+                    .and_then(parse_hex_rgb_u8)
+                    .is_some()
+            });
         if !has_strip_bg && !has_dial_bg {
             return None;
         }
@@ -2268,15 +2282,17 @@ impl HardwareManager {
         {
             let cr = Context::new(&surface).ok()?;
             Self::paint_touchscreen_strip_background(&cr, page, tw, th);
-            let dial_count = kind.dial_count().max(1);
-            let slot_w = (tw as f64) / (dial_count as f64);
-            for i in 0..dial_count {
-                if let Some(act) = page.dial_actions.get(&i) {
-                    if let Some(ref bg_hex) = act.active_appearance().bg_color {
-                        if let Some((r, g, b)) = parse_hex_color(bg_hex) {
-                            cr.set_source_rgb(r, g, b);
-                            cr.rectangle((i as f64) * slot_w, 0.0, slot_w, th as f64);
-                            let _ = cr.fill();
+            if !is_strip {
+                let dial_count = kind.dial_count().max(1);
+                let slot_w = (tw as f64) / (dial_count as f64);
+                for i in 0..dial_count {
+                    if let Some(act) = page.dial_actions.get(&i) {
+                        if let Some(ref bg_hex) = act.active_appearance().bg_color {
+                            if let Some((r, g, b)) = parse_hex_color(bg_hex) {
+                                cr.set_source_rgb(r, g, b);
+                                cr.rectangle((i as f64) * slot_w, 0.0, slot_w, th as f64);
+                                let _ = cr.fill();
+                            }
                         }
                     }
                 }
@@ -2326,6 +2342,7 @@ impl HardwareManager {
             entry.touch_sig = touch_sig;
             entry.touch_strip_rgb = rebuilt;
             entry.encoded_dial_frames.clear();
+            entry.encoded_touch_strip_frames.clear();
         }
     }
 
@@ -2521,8 +2538,21 @@ impl HardwareManager {
     }
 
     /// Renders the touchscreen strip JPEG for Stream Deck + (800x100) or Stream Deck + XL (1200x100 -> rotated 90° CCW).
-    /// Always paints the Touch Strip wallpaper / background first, then composites all dial actions on top.
+    /// Always paints the Touch Strip wallpaper / background first, then composites either:
+    /// - The active panoramic Touch Strip plugin action (exclusive strip mode — masks per-dial cards), OR
+    /// - Individual dial actions on top of the wallpaper.
+    #[cfg(test)]
     pub fn render_touchscreen_jpeg(&self, device_key: &str, kind: DeviceKind, profile: &Profile) -> Vec<u8> {
+        self.render_touchscreen_jpeg_for_dev(None, device_key, kind, profile)
+    }
+
+    fn render_touchscreen_jpeg_for_dev(
+        &self,
+        dev_path: Option<&Path>,
+        device_key: &str,
+        kind: DeviceKind,
+        profile: &Profile,
+    ) -> Vec<u8> {
         let (width, height) = kind.touchscreen_size().unwrap_or((800, 100));
         let dial_count = kind.dial_count().max(1);
         let slot_w = (width as f64) / (dial_count as f64);
@@ -2538,42 +2568,86 @@ impl HardwareManager {
             // Layer 1 (Bottom): Touch Strip background color & wallpaper image
             Self::paint_touchscreen_strip_background(&cr, page, width, height);
 
-            // Layer 2 (Top): Dial actions ALWAYS render on top of the wallpaper
-            let native_host = self.get_native_host();
-            for i in 0..dial_count {
-                let slot_x = (i as f64) * slot_w;
-                Self::paint_touchscreen_dial_slot(
-                    &cr,
-                    device_key,
-                    page,
-                    i,
-                    slot_x,
-                    slot_w,
-                    height as f64,
-                    native_host.as_ref(),
-                );
-            }
+            if page.has_touch_strip_action() {
+                // Layer 2 (Exclusive Panoramic Touch Strip Action):
+                // Built-in native Cairo renderer takes priority; otherwise composite latest cached SetFrame.
+                let native_host = self.get_native_host();
+                let rendered_native = native_host.as_ref().is_some_and(|nh| {
+                    nh.render_slot_visual(device_key, "touchscreen", &cr, width as f64, height as f64)
+                });
+                if !rendered_native {
+                    if let (Some(dp), Some(act)) = (dev_path, page.touchscreen_action.as_ref()) {
+                        let cached = self
+                            .live_backdrops
+                            .lock()
+                            .unwrap()
+                            .get(dp)
+                            .and_then(|c| c.last_touch_strip_frame.clone())
+                            .filter(|(uuid, _, _, _)| uuid.is_empty() || uuid == &act.uuid);
+                        if let Some((_, fw, fh, rgba)) = cached {
+                            if let Some(pixels) =
+                                Self::resize_rgba_if_needed(&rgba, fw, fh, width, height)
+                            {
+                                let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+                                for (src, dst) in pixels.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+                                    let a = src[3] as u32;
+                                    dst[0] = ((src[2] as u32 * a + 127) / 255) as u8;
+                                    dst[1] = ((src[1] as u32 * a + 127) / 255) as u8;
+                                    dst[2] = ((src[0] as u32 * a + 127) / 255) as u8;
+                                    dst[3] = src[3];
+                                }
+                                if let Ok(frame_surf) = ImageSurface::create_for_data(
+                                    bgra,
+                                    Format::ARgb32,
+                                    width as i32,
+                                    height as i32,
+                                    (width * 4) as i32,
+                                ) {
+                                    let _ = cr.set_source_surface(&frame_surf, 0.0, 0.0);
+                                    let _ = cr.paint();
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Layer 2 (Top): Dial actions ALWAYS render on top of the wallpaper
+                let native_host = self.get_native_host();
+                for i in 0..dial_count {
+                    let slot_x = (i as f64) * slot_w;
+                    Self::paint_touchscreen_dial_slot(
+                        &cr,
+                        device_key,
+                        page,
+                        i,
+                        slot_x,
+                        slot_w,
+                        height as f64,
+                        native_host.as_ref(),
+                    );
+                }
 
-            // Optional legacy strip title only when no dial actions are placed on the page
-            if page.dial_actions.is_empty() {
-                if let Some(ref action) = page.touchscreen_action {
-                    let app = action.active_appearance();
-                    if app.show_title && !app.title.is_empty() {
-                        let layout = pc::create_layout(&cr);
-                        let mut font_desc = pango::FontDescription::new();
-                        font_desc.set_family(&app.font_family);
-                        font_desc.set_size(15 * pango::SCALE);
-                        font_desc.set_weight(pango::Weight::Bold);
-                        layout.set_font_description(Some(&font_desc));
-                        layout.set_text(&app.title);
-                        layout.set_alignment(pango::Alignment::Center);
-                        layout.set_width((width as i32) * pango::SCALE);
+                // Optional legacy strip title only when no dial actions are placed on the page
+                if page.dial_actions.is_empty() {
+                    if let Some(ref action) = page.touchscreen_action {
+                        let app = action.active_appearance();
+                        if app.show_title && !app.title.is_empty() {
+                            let layout = pc::create_layout(&cr);
+                            let mut font_desc = pango::FontDescription::new();
+                            font_desc.set_family(&app.font_family);
+                            font_desc.set_size(15 * pango::SCALE);
+                            font_desc.set_weight(pango::Weight::Bold);
+                            layout.set_font_description(Some(&font_desc));
+                            layout.set_text(&app.title);
+                            layout.set_alignment(pango::Alignment::Center);
+                            layout.set_width((width as i32) * pango::SCALE);
 
-                        let (fg_r, fg_g, fg_b) =
-                            parse_hex_color(&app.text_color).unwrap_or((1.0, 1.0, 1.0));
-                        cr.set_source_rgb(fg_r, fg_g, fg_b);
-                        cr.move_to(0.0, 36.0);
-                        pc::show_layout(&cr, &layout);
+                            let (fg_r, fg_g, fg_b) =
+                                parse_hex_color(&app.text_color).unwrap_or((1.0, 1.0, 1.0));
+                            cr.set_source_rgb(fg_r, fg_g, fg_b);
+                            cr.move_to(0.0, 36.0);
+                            pc::show_layout(&cr, &layout);
+                        }
                     }
                 }
             }
@@ -3009,7 +3083,7 @@ impl HardwareManager {
 
             let touch_gif_path = profile
                 .current_page()
-                .filter(|p| p.dial_actions.is_empty())
+                .filter(|p| p.dial_actions.is_empty() && !p.has_touch_strip_action())
                 .and_then(|p| p.touchscreen_action.as_ref())
                 .and_then(|a| a.active_appearance().icon_path.as_deref())
                 .filter(|p| p.to_lowercase().ends_with(".gif") && Path::new(p).exists());
@@ -3080,7 +3154,8 @@ impl HardwareManager {
             }
             drop(anim_lock);
 
-            let touch_jpeg = self.render_touchscreen_jpeg(device_key, kind, profile);
+            let touch_jpeg =
+                self.render_touchscreen_jpeg_for_dev(Some(dev_path), device_key, kind, profile);
             let res = Self::write_touchscreen_image_direct(
                 dev_arc.as_ref(),
                 kind,
@@ -3151,6 +3226,22 @@ impl HardwareManager {
         height: u32,
         appearance: Option<KeyAppearance>,
     ) {
+        self.push_live_frame_with_region(dev_path, kind, slot, rgba, width, height, None, None, appearance);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_live_frame_with_region(
+        &self,
+        dev_path: &Path,
+        kind: DeviceKind,
+        slot: &str,
+        rgba: Arc<Vec<u8>>,
+        width: u32,
+        height: u32,
+        region: Option<(u16, u16)>,
+        action_uuid: Option<String>,
+        appearance: Option<KeyAppearance>,
+    ) {
         if !kind.is_visual() || self.is_suspended() || self.is_branding_locked() {
             return;
         }
@@ -3169,6 +3260,8 @@ impl HardwareManager {
                 rgba,
                 width,
                 height,
+                region,
+                action_uuid,
                 appearance,
             },
         );
@@ -3263,10 +3356,27 @@ impl HardwareManager {
         backdrop: Option<&ImageBuffer<Rgb<u8>, Vec<u8>>>,
         x_offset: u32,
     ) -> Option<ImageBuffer<Rgb<u8>, Vec<u8>>> {
+        Self::composite_rgba_over_touch_backdrop_xy(
+            rgba, src_w, src_h, dst_w, dst_h, backdrop, x_offset, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn composite_rgba_over_touch_backdrop_xy(
+        rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        backdrop: Option<&ImageBuffer<Rgb<u8>, Vec<u8>>>,
+        x_offset: u32,
+        y_offset: u32,
+    ) -> Option<ImageBuffer<Rgb<u8>, Vec<u8>>> {
         let pixels = Self::resize_rgba_if_needed(rgba, src_w, src_h, dst_w, dst_h)?;
         let mut out = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 3);
         let mut chunks = pixels.chunks_exact(4);
         for y in 0..dst_h {
+            let by = y_offset + y;
             for x in 0..dst_w {
                 let px = chunks.next()?;
                 let a = px[3];
@@ -3278,8 +3388,8 @@ impl HardwareManager {
                     let base = backdrop
                         .and_then(|b| {
                             let bx = x_offset + x;
-                            if bx < b.width() && y < b.height() {
-                                Some(b.get_pixel(bx, y).0)
+                            if bx < b.width() && by < b.height() {
+                                Some(b.get_pixel(bx, by).0)
                             } else {
                                 None
                             }
@@ -3504,6 +3614,7 @@ impl HardwareManager {
         Some(encoded)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_live_frame_blocking(
         &self,
         dev_path: &Path,
@@ -3512,6 +3623,8 @@ impl HardwareManager {
         rgba: &[u8],
         width: u32,
         height: u32,
+        region: Option<(u16, u16)>,
+        action_uuid: Option<&str>,
         appearance: Option<&KeyAppearance>,
     ) {
         if !kind.is_visual() || self.is_suspended() || self.is_branding_locked() {
@@ -3647,6 +3760,118 @@ impl HardwareManager {
                     );
                 }
             }
+        } else if slot == "touchscreen" {
+            let Some((tw, th)) = kind.touchscreen_size() else {
+                return;
+            };
+            // Cancel any legacy animated wallpaper GIF thread on this touchscreen
+            {
+                let mut anim_lock = self.active_animations.lock().unwrap();
+                if !anim_lock.is_empty() {
+                    let touch_anim_id = format!("touch_{}", dev_path.display());
+                    if let Some((_, stop_flag)) = anim_lock.remove(&touch_anim_id) {
+                        stop_flag.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+
+            let (dst_x, dst_y, dst_w, dst_h, is_full_strip) = match region {
+                Some((rx, ry)) => {
+                    let rx32 = (rx as u32).min(tw.saturating_sub(1));
+                    let ry32 = (ry as u32).min(th.saturating_sub(1));
+                    let rw = width.min(tw - rx32);
+                    let rh = height.min(th - ry32);
+                    if rw == 0 || rh == 0 {
+                        return;
+                    }
+                    (rx32, ry32, rw, rh, rx32 == 0 && ry32 == 0 && rw == tw && rh == th)
+                }
+                None => (0, 0, tw, th, true),
+            };
+
+            let strip_tag = Some([
+                (dst_x & 0xFF) as u8,
+                ((dst_x >> 8) & 0xFF) as u8,
+                (dst_y & 0xFF) as u8,
+            ]);
+            let region_sig = format!("strip:{dst_x},{dst_y},{dst_w}x{dst_h}");
+            let strip_hash = Self::hash_live_key_frame(
+                kind,
+                rgba,
+                width,
+                height,
+                strip_tag,
+                Some(&region_sig),
+            );
+
+            let (touch_backdrop, cached_encoded) = {
+                let mut lock = self.live_backdrops.lock().unwrap();
+                let entry = lock.entry(dev_path.to_path_buf()).or_default();
+                if is_full_strip {
+                    let uuid_s = action_uuid.unwrap_or("").to_string();
+                    entry.last_touch_strip_frame =
+                        Some((uuid_s, width, height, Arc::new(rgba.to_vec())));
+                } else if let Some((_, cw, ch, ref mut cached_rgba)) = entry.last_touch_strip_frame {
+                    if cw == tw && ch == th && width == dst_w && height == dst_h {
+                        let buf = Arc::make_mut(cached_rgba);
+                        for row in 0..dst_h {
+                            let src_off = (row * dst_w * 4) as usize;
+                            let dst_off = (((dst_y + row) * tw + dst_x) * 4) as usize;
+                            let len = (dst_w * 4) as usize;
+                            if src_off + len <= rgba.len() && dst_off + len <= buf.len() {
+                                buf[dst_off..dst_off + len].copy_from_slice(&rgba[src_off..src_off + len]);
+                            }
+                        }
+                    }
+                }
+                (
+                    entry.touch_strip_rgb.clone(),
+                    entry.encoded_touch_strip_frames.get(&strip_hash).cloned(),
+                )
+            };
+
+            let encoded = if let Some(cached) = cached_encoded {
+                cached
+            } else {
+                let Some(rgb) = Self::composite_rgba_over_touch_backdrop_xy(
+                    rgba,
+                    width,
+                    height,
+                    dst_w,
+                    dst_h,
+                    touch_backdrop.as_deref(),
+                    dst_x,
+                    dst_y,
+                ) else {
+                    return;
+                };
+                let transformed =
+                    apply_hardware_transform(rgb, kind.touchscreen_rotation_ccw(), false, false);
+                let enc = Arc::new(encode_hardware_image(&transformed, KeyImageFormat::Jpeg, 86));
+                let mut lock = self.live_backdrops.lock().unwrap();
+                let cache = lock.entry(dev_path.to_path_buf()).or_default();
+                if cache.encoded_touch_strip_frames.len() >= 64 {
+                    cache.encoded_touch_strip_frames.clear();
+                }
+                cache.encoded_touch_strip_frames.insert(strip_hash, enc.clone());
+                enc
+            };
+
+            if let Err(e) = Self::write_touchscreen_image_direct(
+                dev_arc.as_ref(),
+                kind,
+                dst_x as u16,
+                dst_y as u16,
+                dst_w as u16,
+                dst_h as u16,
+                &encoded,
+            ) {
+                tracing::debug!(
+                    "Live frame write failed for touch strip on {}: {}",
+                    dev_path.display(),
+                    e
+                );
+            }
         }
     }
 
@@ -3775,6 +4000,12 @@ impl HardwareManager {
                 }
             }
         } else if let Some(dial_str) = slot.strip_prefix("dial_") {
+            if profile
+                .current_page()
+                .is_some_and(|p| p.has_touch_strip_action())
+            {
+                return;
+            }
             if let Ok(dial_idx) = dial_str.parse::<usize>() {
                 if let Some((x_pos, y_pos, seg_w, seg_h, seg_jpeg)) =
                     self.render_touchscreen_segment_jpeg(device_key, kind, profile, dial_idx)
@@ -3799,7 +4030,8 @@ impl HardwareManager {
                 }
             }
             if let Some((tw, th)) = kind.touchscreen_size() {
-                let touch_jpeg = self.render_touchscreen_jpeg(device_key, kind, profile);
+                let touch_jpeg =
+                    self.render_touchscreen_jpeg_for_dev(Some(dev_path), device_key, kind, profile);
                 if let Err(e) = Self::write_touchscreen_image_direct(
                     dev_arc.as_ref(),
                     kind,
@@ -3811,6 +4043,26 @@ impl HardwareManager {
                 ) {
                     tracing::warn!(
                         "Failed to update touchscreen on {}: {}",
+                        dev_path.display(),
+                        e
+                    );
+                }
+            }
+        } else if slot == "touchscreen" {
+            if let Some((tw, th)) = kind.touchscreen_size() {
+                let touch_jpeg =
+                    self.render_touchscreen_jpeg_for_dev(Some(dev_path), device_key, kind, profile);
+                if let Err(e) = Self::write_touchscreen_image_direct(
+                    dev_arc.as_ref(),
+                    kind,
+                    0,
+                    0,
+                    tw as u16,
+                    th as u16,
+                    &touch_jpeg,
+                ) {
+                    tracing::warn!(
+                        "Failed to update touchscreen strip on {}: {}",
                         dev_path.display(),
                         e
                     );
@@ -3983,7 +4235,12 @@ impl HardwareManager {
                                 } else if event_type == 0x01 || event_type == 0x02 {
                                     let max_slot = dial_count.saturating_sub(1);
                                     let slot = ((x / 200) as usize).min(max_slot);
-                                    callback(HardwareEvent::TouchTap { slot, x, y });
+                                    callback(HardwareEvent::TouchTap {
+                                        slot,
+                                        x,
+                                        y,
+                                        is_long: event_type == 0x02,
+                                    });
                                 }
                             } else if buf[1] == 0x03 && n >= 5 + dial_count {
                                 // Dial Event: buf[4] == 0x01 (Turn), 0x00 (Push/Release)
@@ -4528,5 +4785,124 @@ mod tests {
                 "Expected 2 stacked lines at {pos:?} to span >20px vertically (got {min_y}..{max_y})"
             );
         }
+    }
+
+    #[test]
+    fn touch_strip_exclusive_mode_masks_dials_and_composites_full_and_partial_frames_on_plus_and_plus_xl() {
+        use crate::models::{KeyAction, Profile};
+
+        // 1. Verify Option A masking in render_touchscreen_jpeg:
+        //    When a Touch Strip action is active, per-dial bg_colors / labels MUST NOT bleed onto the strip;
+        //    once cleared, the masked dial renders again automatically.
+        let hw = HardwareManager::new();
+        let mut prof = Profile::new_for_device("SD+ Test", DeviceKind::StreamDeckPlus);
+        let mut dial0 = KeyAction::new("test", "Test", "dial_act", "Dial 0");
+        dial0.appearance.bg_color = Some("#FF0000".to_string());
+        if let Some(st) = dial0.states.first_mut() {
+            st.bg_color = Some("#FF0000".to_string());
+        }
+        prof.pages[0].dial_actions.insert(0, dial0);
+
+        // Without Touch Strip action: dial 0's red tile appears in the left quadrant
+        let jpeg_dials = hw.render_touchscreen_jpeg("dev-plus", DeviceKind::StreamDeckPlus, &prof);
+        let img_dials = image::load_from_memory(&jpeg_dials).expect("decode dials JPEG").to_rgb8();
+        assert_eq!(img_dials.dimensions(), (800, 100));
+        let px_dials = img_dials.get_pixel(50, 50).0;
+        assert!(px_dials[0] > 180 && px_dials[1] < 60 && px_dials[2] < 60, "expected red dial tile, got {px_dials:?}");
+
+        // With Touch Strip action (blue strip background): dial 0 is masked!
+        let mut strip_act = KeyAction::new(
+            "com_oparada_TouchBarInfo",
+            "TouchPulse",
+            "com_oparada_TouchBarInfo::TouchBarInfoAction",
+            "TouchPulse",
+        );
+        strip_act.appearance.bg_color = Some("#0040C0".to_string());
+        if let Some(st) = strip_act.states.first_mut() {
+            st.bg_color = Some("#0040C0".to_string());
+        }
+        prof.pages[0].touchscreen_action = Some(strip_act);
+
+        let jpeg_strip = hw.render_touchscreen_jpeg("dev-plus", DeviceKind::StreamDeckPlus, &prof);
+        let img_strip = image::load_from_memory(&jpeg_strip).expect("decode strip JPEG").to_rgb8();
+        assert_eq!(img_strip.dimensions(), (800, 100));
+        let px_strip = img_strip.get_pixel(50, 50).0;
+        assert!(px_strip[2] > 140 && px_strip[0] < 50, "expected masked dial and blue strip bg, got {px_strip:?}");
+
+        // Clear Touch Strip action preserving wallpaper/bg_color -> dial 0 immediately returns
+        prof.pages[0].clear_touch_strip_action_preserving_wallpaper();
+        let jpeg_restored = hw.render_touchscreen_jpeg("dev-plus", DeviceKind::StreamDeckPlus, &prof);
+        let img_restored = image::load_from_memory(&jpeg_restored).expect("decode restored JPEG").to_rgb8();
+        let px_restored = img_restored.get_pixel(50, 50).0;
+        assert!(px_restored[0] > 180 && px_restored[1] < 60, "expected restored red dial tile, got {px_restored:?}");
+
+        // 2. Verify full-strip & partial dirty-rect RGBA compositing for Stream Deck + (800x100)
+        //    and scaled + 90° CCW rotated full-strip compositing for Stream Deck + XL (1200x100 -> 100x1200)
+        let mut backdrop_plus: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::new(800, 100);
+        for px in backdrop_plus.pixels_mut() {
+            *px = Rgb([10, 20, 30]);
+        }
+        // 800x100 RGBA frame: transparent left half, opaque green right half
+        let mut full_rgba = vec![0u8; 800 * 100 * 4];
+        for y in 0..100 {
+            for x in 400..800 {
+                let off = (y * 800 + x) * 4;
+                full_rgba[off..off + 4].copy_from_slice(&[40, 220, 80, 255]);
+            }
+        }
+        let comp_plus = HardwareManager::composite_rgba_over_touch_backdrop_xy(
+            &full_rgba,
+            800,
+            100,
+            800,
+            100,
+            Some(&backdrop_plus),
+            0,
+            0,
+        )
+        .expect("SD+ full strip composite");
+        assert_eq!(comp_plus.dimensions(), (800, 100));
+        assert_eq!(comp_plus.get_pixel(100, 50).0, [10, 20, 30]);
+        assert_eq!(comp_plus.get_pixel(600, 50).0, [40, 220, 80]);
+
+        // Partial dirty rect at (200, 10) of size 100x50
+        let mut dirty_rgba = vec![0u8; 100 * 50 * 4];
+        for px in dirty_rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[240, 180, 20, 255]);
+        }
+        let comp_dirty = HardwareManager::composite_rgba_over_touch_backdrop_xy(
+            &dirty_rgba,
+            100,
+            50,
+            100,
+            50,
+            Some(&backdrop_plus),
+            200,
+            10,
+        )
+        .expect("SD+ partial dirty-rect composite");
+        assert_eq!(comp_dirty.dimensions(), (100, 50));
+        assert_eq!(comp_dirty.get_pixel(50, 25).0, [240, 180, 20]);
+
+        // Stream Deck + XL (1200x100): scaling an 800x100 frame to 1200x100 & rotating 90° CCW -> 100x1200
+        let comp_xl = HardwareManager::composite_rgba_over_touch_backdrop_xy(
+            &full_rgba,
+            800,
+            100,
+            1200,
+            100,
+            None,
+            0,
+            0,
+        )
+        .expect("SD+ XL scaled full strip composite");
+        assert_eq!(comp_xl.dimensions(), (1200, 100));
+        let rotated_xl = apply_hardware_transform(
+            comp_xl,
+            DeviceKind::StreamDeckPlusXL.touchscreen_rotation_ccw(),
+            false,
+            false,
+        );
+        assert_eq!(rotated_xl.dimensions(), (100, 1200));
     }
 }

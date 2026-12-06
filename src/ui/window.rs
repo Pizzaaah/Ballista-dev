@@ -2456,7 +2456,9 @@ impl MainWindow {
                         .map(|d| d.kind)
                         .unwrap_or(DeviceKind::StreamDeckPlus);
                     let prof = prof_assign.borrow();
-                    let redirected = if caps.dials && dev_kind.has_dials() {
+                    let redirected = if caps.touch_strip && dev_kind.has_touchscreen() {
+                        Some(InspectorTarget::Touchscreen)
+                    } else if caps.dials && dev_kind.has_dials() {
                         let d_idx = (0..dev_kind.dial_count())
                             .find(|d| {
                                 prof.current_page()
@@ -2546,6 +2548,12 @@ impl MainWindow {
                 }
 
                 let merged_settings = action.merged_settings_json();
+                let assign_dev_kind = devs_assign
+                    .borrow()
+                    .get(*act_assign.borrow())
+                    .map(|d| d.kind)
+                    .unwrap_or_else(|| prof_assign.borrow().device_kind);
+                let mut masked_dial_indices: Vec<usize> = Vec::new();
                 {
                     let mut prof = prof_assign.borrow_mut();
                     if let Some(page) = prof.current_page_mut() {
@@ -2557,9 +2565,36 @@ impl MainWindow {
                                 page.dial_actions.insert(d, action);
                             }
                             InspectorTarget::Touchscreen => {
+                                // Preserve any user-configured Touch Strip wallpaper & background color
+                                if let Some(prev) = page.touchscreen_action.as_ref() {
+                                    let prev_app = prev.active_appearance();
+                                    if action.appearance.bg_color.is_none() {
+                                        action.appearance.bg_color = prev_app.bg_color.clone();
+                                    }
+                                    if action.appearance.icon_path.is_none() {
+                                        action.appearance.icon_path = prev_app.icon_path.clone();
+                                    }
+                                    if let Some(st) = action.states.first_mut() {
+                                        st.bg_color = action.appearance.bg_color.clone();
+                                        st.icon_path = action.appearance.icon_path.clone();
+                                    }
+                                }
+                                masked_dial_indices = page.dial_actions.keys().copied().collect();
                                 page.touchscreen_action = Some(action);
                             }
                         }
+                    }
+                }
+
+                // Option A: When a Touch Strip action is assigned, cleanly stop any masked per-dial runtimes
+                if target == InspectorTarget::Touchscreen && !masked_dial_indices.is_empty() {
+                    let pm = pm_assign.borrow();
+                    for d_idx in masked_dial_indices {
+                        let d_slot = format!("dial_{d_idx}");
+                        let d_scoped = scoped_bridge_slot(&dkey, &d_slot);
+                        nh_assign.destroy_slot(&dkey, &d_slot);
+                        pm.bridge.destroy_action(&d_scoped);
+                        pm.clear_live_config_rows(&d_scoped);
                     }
                 }
 
@@ -2575,12 +2610,28 @@ impl MainWindow {
                         disp_assign(dkey.clone(), s, cmds, upd);
                     }
                 } else if !sel.plugin_id.is_empty() && sel.plugin_id != "system" {
-                    pm_assign.borrow().bridge.create_action(
-                        &scoped_slot,
-                        &sel.plugin_id,
-                        &sel.action_id,
-                        merged_settings,
-                    );
+                    if target == InspectorTarget::Touchscreen {
+                        let (tw, th) = assign_dev_kind
+                            .touchscreen_size()
+                            .map(|(w, h)| (Some(w), Some(h)))
+                            .unwrap_or((None, None));
+                        pm_assign.borrow().bridge.create_action_with_device(
+                            &scoped_slot,
+                            &sel.plugin_id,
+                            &sel.action_id,
+                            merged_settings,
+                            tw,
+                            th,
+                            Some(assign_dev_kind.dial_count()),
+                        );
+                    } else {
+                        pm_assign.borrow().bridge.create_action(
+                            &scoped_slot,
+                            &sel.plugin_id,
+                            &sel.action_id,
+                            merged_settings,
+                        );
+                    }
                 }
 
                 if select_in_ui {
@@ -2595,6 +2646,11 @@ impl MainWindow {
                 let prof = prof_assign.borrow();
                 canvas_assign.render_profile_page(&prof);
                 insp_assign.set_key_action(get_target_ref(&prof, target));
+                if target == InspectorTarget::Touchscreen {
+                    if let Some(pg) = prof.current_page() {
+                        insp_assign.sync_touchscreen_swipe_mode(pg.effective_touchscreen_swipe_mode());
+                    }
+                }
                 insp_assign.highlight_action_settings();
                 drop(prof);
                 persist_assign();
@@ -2685,7 +2741,7 @@ impl MainWindow {
                 > = HashMap::new();
                 let mut latest_live_frames: HashMap<
                     String,
-                    (std::sync::Arc<Vec<u8>>, u32, u32),
+                    (std::sync::Arc<Vec<u8>>, u32, u32, Option<(u16, u16)>),
                 > = HashMap::new();
 
                 for event in batch {
@@ -2921,19 +2977,21 @@ impl MainWindow {
                                                 );
                                             }
                                         }
-                                        for (d, act) in &page.dial_actions {
-                                            if act.plugin_id == plugin_id {
-                                                let scoped = scoped_bridge_slot(&dkey, &format!("dial_{d}"));
-                                                let prefix = format!("{scoped}#");
-                                                BRIDGE_MEDIA_STAMPS.with(|m| {
-                                                    m.borrow_mut().retain(|slot_k, _| !slot_k.starts_with(&prefix));
-                                                });
-                                                pm.bridge.create_action(
-                                                    &scoped,
-                                                    &act.plugin_id,
-                                                    &act.action_id,
-                                                    act.merged_settings_json(),
-                                                );
+                                        if !page.has_touch_strip_action() {
+                                            for (d, act) in &page.dial_actions {
+                                                if act.plugin_id == plugin_id {
+                                                    let scoped = scoped_bridge_slot(&dkey, &format!("dial_{d}"));
+                                                    let prefix = format!("{scoped}#");
+                                                    BRIDGE_MEDIA_STAMPS.with(|m| {
+                                                        m.borrow_mut().retain(|slot_k, _| !slot_k.starts_with(&prefix));
+                                                    });
+                                                    pm.bridge.create_action(
+                                                        &scoped,
+                                                        &act.plugin_id,
+                                                        &act.action_id,
+                                                        act.merged_settings_json(),
+                                                    );
+                                                }
                                             }
                                         }
                                         if let Some(ref act) = page.touchscreen_action {
@@ -2943,11 +3001,19 @@ impl MainWindow {
                                                 BRIDGE_MEDIA_STAMPS.with(|m| {
                                                     m.borrow_mut().retain(|slot_k, _| !slot_k.starts_with(&prefix));
                                                 });
-                                                pm.bridge.create_action(
+                                                let (tw, th) = prof
+                                                    .device_kind
+                                                    .touchscreen_size()
+                                                    .map(|(w, h)| (Some(w), Some(h)))
+                                                    .unwrap_or((None, None));
+                                                pm.bridge.create_action_with_device(
                                                     &scoped,
                                                     &act.plugin_id,
                                                     &act.action_id,
                                                     act.merged_settings_json(),
+                                                    tw,
+                                                    th,
+                                                    Some(prof.device_kind.dial_count()),
                                                 );
                                             }
                                         }
@@ -2967,6 +3033,7 @@ impl MainWindow {
                             slot,
                             width,
                             height,
+                            region,
                             rgba,
                         } => {
                             let active_gui_key = active_device_key_for(
@@ -2998,10 +3065,10 @@ impl MainWindow {
                                 );
                                 if is_mirrored {
                                     let parent_scoped = scoped_bridge_slot(dkey, parent_base_slot);
-                                    latest_live_frames.insert(parent_scoped, (rgba, width, height));
+                                    latest_live_frames.insert(parent_scoped, (rgba, width, height, region));
                                 }
                             } else {
-                                latest_live_frames.insert(slot, (rgba, width, height));
+                                latest_live_frames.insert(slot, (rgba, width, height, region));
                             }
                         }
                         crate::core::plugin_bridge::BridgeEvent::SetMedia { slot, media_path, size, state, .. } => {
@@ -3062,6 +3129,11 @@ impl MainWindow {
                                 (slot.clone(), state)
                             };
                             let (_, eff_base) = split_bridge_slot(&effective_slot);
+                            if eff_base == "touchscreen" {
+                                // Touch Strip actions render via volatile SetFrame; keep `appearance.icon_path`
+                                // strictly reserved for the user's Touch Strip wallpaper image.
+                                continue;
+                            }
                             let base_stamp_key = scoped_bridge_slot(&dkey, eff_base);
                             apply_bridge_slot_update(
                                 &effective_slot,
@@ -3424,6 +3496,103 @@ impl MainWindow {
                         crate::core::plugin_bridge::BridgeEvent::Notification { title, body, .. } => {
                             tracing::info!("Plugin notification: {} — {}", title, body);
                         }
+                        crate::core::plugin_bridge::BridgeEvent::SetBrightness {
+                            slot,
+                            brightness,
+                            delta,
+                        } => {
+                            let active_gui_key = active_device_key_for(
+                                &devs_bridge,
+                                &act_bridge,
+                                prof_bridge.borrow().device_kind,
+                            );
+                            let target_dkey = slot
+                                .as_deref()
+                                .and_then(|s| split_bridge_slot(s).0)
+                                .unwrap_or(&active_gui_key)
+                                .to_string();
+                            let dev_opt = devs_bridge
+                                .borrow()
+                                .iter()
+                                .find(|d| d.stable_key() == target_dkey)
+                                .cloned()
+                                .or_else(|| devs_bridge.borrow().get(*act_bridge.borrow()).cloned());
+                            if let Some(dev) = dev_opt {
+                                let skey = dev.stable_key();
+                                let cur = WindowState::load_cached().brightness_for(&skey);
+                                let next_b = if let Some(b) = brightness {
+                                    b.min(100)
+                                } else if let Some(d) = delta {
+                                    (cur as i16 + d).clamp(0, 100) as u8
+                                } else {
+                                    cur
+                                };
+                                let skey_save = skey.clone();
+                                WindowState::mutate_debounced(move |ws| {
+                                    ws.set_brightness_for(&skey_save, next_b);
+                                });
+                                nh_bridge.set_current_brightness(&skey, next_b);
+                                let _ = hw_bridge.borrow().set_brightness(&dev.dev_path, next_b);
+                            }
+                        }
+                        crate::core::plugin_bridge::BridgeEvent::HighlightDials { slot, dials } => {
+                            let active_gui_key = active_device_key_for(
+                                &devs_bridge,
+                                &act_bridge,
+                                prof_bridge.borrow().device_kind,
+                            );
+                            let matches_gui = slot
+                                .as_deref()
+                                .and_then(|s| split_bridge_slot(s).0)
+                                .map(|dk| dk == active_gui_key)
+                                .unwrap_or(true);
+                            if matches_gui {
+                                canvas_bridge.set_highlighted_dials(&dials);
+                            }
+                        }
+                        crate::core::plugin_bridge::BridgeEvent::RequestFilePicker {
+                            slot,
+                            current_path,
+                            title,
+                        } => {
+                            let dlg_title = if title.trim().is_empty() {
+                                "Select Image".to_string()
+                            } else {
+                                title
+                            };
+                            let dialog = gtk::FileDialog::builder().title(&dlg_title).build();
+                            let filter = gtk::FileFilter::new();
+                            filter.set_name(Some("Images (*.png, *.jpg, *.jpeg, *.webp, *.gif)"));
+                            for mime in [
+                                "image/png",
+                                "image/jpeg",
+                                "image/webp",
+                                "image/gif",
+                            ] {
+                                filter.add_mime_type(mime);
+                            }
+                            for pat in ["*.png", "*.jpg", "*.jpeg", "*.webp", "*.gif"] {
+                                filter.add_pattern(pat);
+                            }
+                            let filters = gio::ListStore::new::<gtk::FileFilter>();
+                            filters.append(&filter);
+                            dialog.set_filters(Some(&filters));
+                            if !current_path.is_empty() {
+                                let p = std::path::Path::new(&current_path);
+                                if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
+                                    dialog.set_initial_folder(Some(&gio::File::for_path(parent)));
+                                }
+                            }
+                            let pm_pick = pm_bridge.clone();
+                            let slot_pick = slot.clone();
+                            dialog.open(Some(&win_bridge), gio::Cancellable::NONE, move |res| {
+                                let chosen = res
+                                    .ok()
+                                    .and_then(|f| f.path())
+                                    .map(|p| resolve_possible_ellipsis_path(&p.to_string_lossy()));
+                                pm_pick.borrow().bridge.send_file_picked(&slot_pick, chosen);
+                            });
+                        }
                         _ => {}
                     }
                 }
@@ -3553,7 +3722,7 @@ impl MainWindow {
                     );
                     let cur_target = *insp_bridge.current_target.borrow();
                     let hw = hw_bridge.borrow();
-                    for (raw_slot, (rgba, width, height)) in latest_live_frames {
+                    for (raw_slot, (rgba, width, height, region)) in latest_live_frames {
                         let (opt_dkey, base_slot) = split_bridge_slot(&raw_slot);
                         let dkey = opt_dkey.unwrap_or(&active_gui_key);
                         let is_gui = dkey == active_gui_key;
@@ -3566,17 +3735,25 @@ impl MainWindow {
                             .cloned();
 
                         // Cross-page & custom-icon guard: only paint if slot still hosts an active
-                        // plugin action AND its active state does NOT have a user-chosen custom icon.
-                        // Capture active KeyAppearance so persistent labels stay rendered on hardware.
-                        let slot_appearance = if is_gui {
+                        // plugin action AND (for Key/Dial) does NOT have a user-chosen custom icon.
+                        // On Touchscreen, `icon_path` is the backdrop wallpaper (never blocks live SetFrame).
+                        let slot_meta = if is_gui {
                             let prof = prof_bridge.borrow();
-                            get_target_ref(&prof, target)
-                                .filter(|a| {
-                                    !a.plugin_id.is_empty()
-                                        && a.plugin_id != "system"
-                                        && !a.active_appearance().custom_icon_override
-                                })
-                                .map(|a| a.active_appearance().clone())
+                            // Option A: suppress masked dial frames while a Touch Strip action owns the strip
+                            if matches!(target, InspectorTarget::Dial(_))
+                                && prof.current_page().is_some_and(|p| p.has_touch_strip_action())
+                            {
+                                None
+                            } else {
+                                get_target_ref(&prof, target)
+                                    .filter(|a| {
+                                        !a.plugin_id.is_empty()
+                                            && a.plugin_id != "system"
+                                            && (target == InspectorTarget::Touchscreen
+                                                || !a.active_appearance().custom_icon_override)
+                                    })
+                                    .map(|a| (a.uuid.clone(), a.active_appearance().clone()))
+                            }
                         } else {
                             let target_kind = target_dev
                                 .as_ref()
@@ -3589,30 +3766,41 @@ impl MainWindow {
                                 dkey,
                                 target_kind,
                             )
-                            .and_then(|idx| get_target_ref(&list[idx], target))
+                            .and_then(|idx| {
+                                if matches!(target, InspectorTarget::Dial(_))
+                                    && list[idx]
+                                        .current_page()
+                                        .is_some_and(|p| p.has_touch_strip_action())
+                                {
+                                    None
+                                } else {
+                                    get_target_ref(&list[idx], target)
+                                }
+                            })
                             .filter(|a| {
                                 !a.plugin_id.is_empty()
                                     && a.plugin_id != "system"
-                                    && !a.active_appearance().custom_icon_override
+                                    && (target == InspectorTarget::Touchscreen
+                                        || !a.active_appearance().custom_icon_override)
                             })
-                            .map(|a| a.active_appearance().clone())
+                            .map(|a| (a.uuid.clone(), a.active_appearance().clone()))
                         };
-                        let Some(slot_appearance) = slot_appearance else {
+                        let Some((action_uuid, slot_appearance)) = slot_meta else {
                             continue;
                         };
 
                         if is_gui {
                             if gui_window_open {
-                                if let Some(tex) = canvas_bridge
-                                    .update_live_slot_frame(base_slot, &rgba, width, height)
-                                {
+                                if let Some(tex) = canvas_bridge.update_live_slot_frame_with_region(
+                                    base_slot, &rgba, width, height, region,
+                                ) {
                                     if target == cur_target {
                                         insp_bridge.update_live_preview_texture(&tex);
                                     }
                                 }
-                            } else {
+                            } else if region.is_none() {
                                 // Window is minimized to tray: ZERO GTK4/GPU texture uploads or
-                                // animations on the GUI — stash only the latest frame for instant
+                                // animations on the GUI — stash only the latest full frame for instant
                                 // resync when the user re-opens Ballista.
                                 hidden_frames_bridge.borrow_mut().insert(
                                     base_slot.to_string(),
@@ -3623,13 +3811,15 @@ impl MainWindow {
                         }
 
                         if let Some(dev) = target_dev {
-                            hw.push_live_frame(
+                            hw.push_live_frame_with_region(
                                 &dev.dev_path,
                                 dev.kind,
                                 base_slot,
                                 rgba,
                                 width,
                                 height,
+                                region,
+                                Some(action_uuid),
                                 Some(slot_appearance),
                             );
                         }
@@ -3894,6 +4084,42 @@ impl MainWindow {
                             dial_index,
                             delta
                         );
+                        let has_touch_strip = if is_active_deck {
+                            profile_hw
+                                .borrow()
+                                .current_page()
+                                .is_some_and(|p| p.has_touch_strip_action())
+                        } else {
+                            let list = profiles_hw.borrow();
+                            find_profile_idx_for_device(
+                                &list,
+                                &active_by_dev_hw.borrow(),
+                                &dev_key,
+                                dev.kind,
+                            )
+                            .and_then(|i| list[i].current_page())
+                            .is_some_and(|p| p.has_touch_strip_action())
+                        };
+                        if has_touch_strip {
+                            if nh_hw.has_slot(&dev_key, "touchscreen") {
+                                let (cmds, updated) =
+                                    nh_hw.handle_touch_strip_dial_rotate(&dev_key, dial_index, delta);
+                                disp_hw(dev_key, "touchscreen".into(), cmds, updated);
+                            } else {
+                                pm_hw.borrow().bridge.send_touch_strip_event(
+                                    &scoped_bridge_slot(&dev_key, "touchscreen"),
+                                    "dial_turn",
+                                    Some(dial_index),
+                                    Some(delta),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            }
+                            continue;
+                        }
                         let slot_str = format!("dial_{dial_index}");
                         if nh_hw.has_slot(&dev_key, &slot_str) {
                             let (cmds, updated) = nh_hw.handle_dial_rotate(&dev_key, &slot_str, delta);
@@ -3914,6 +4140,42 @@ impl MainWindow {
                         );
                         if is_active_deck {
                             canvas_hw.set_dial_pressed(dial_index, true);
+                        }
+                        let has_touch_strip = if is_active_deck {
+                            profile_hw
+                                .borrow()
+                                .current_page()
+                                .is_some_and(|p| p.has_touch_strip_action())
+                        } else {
+                            let list = profiles_hw.borrow();
+                            find_profile_idx_for_device(
+                                &list,
+                                &active_by_dev_hw.borrow(),
+                                &dev_key,
+                                dev.kind,
+                            )
+                            .and_then(|i| list[i].current_page())
+                            .is_some_and(|p| p.has_touch_strip_action())
+                        };
+                        if has_touch_strip {
+                            if nh_hw.has_slot(&dev_key, "touchscreen") {
+                                let (cmds, updated) =
+                                    nh_hw.handle_touch_strip_dial_press(&dev_key, dial_index, true);
+                                disp_hw(dev_key, "touchscreen".into(), cmds, updated);
+                            } else {
+                                pm_hw.borrow().bridge.send_touch_strip_event(
+                                    &scoped_bridge_slot(&dev_key, "touchscreen"),
+                                    "dial_press",
+                                    Some(dial_index),
+                                    Some(0),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            }
+                            continue;
                         }
                         let slot_str = format!("dial_{dial_index}");
                         if nh_hw.has_slot(&dev_key, &slot_str) {
@@ -3936,6 +4198,42 @@ impl MainWindow {
                         if is_active_deck {
                             canvas_hw.set_dial_pressed(dial_index, false);
                         }
+                        let has_touch_strip = if is_active_deck {
+                            profile_hw
+                                .borrow()
+                                .current_page()
+                                .is_some_and(|p| p.has_touch_strip_action())
+                        } else {
+                            let list = profiles_hw.borrow();
+                            find_profile_idx_for_device(
+                                &list,
+                                &active_by_dev_hw.borrow(),
+                                &dev_key,
+                                dev.kind,
+                            )
+                            .and_then(|i| list[i].current_page())
+                            .is_some_and(|p| p.has_touch_strip_action())
+                        };
+                        if has_touch_strip {
+                            if nh_hw.has_slot(&dev_key, "touchscreen") {
+                                let (cmds, updated) =
+                                    nh_hw.handle_touch_strip_dial_press(&dev_key, dial_index, false);
+                                disp_hw(dev_key, "touchscreen".into(), cmds, updated);
+                            } else {
+                                pm_hw.borrow().bridge.send_touch_strip_event(
+                                    &scoped_bridge_slot(&dev_key, "touchscreen"),
+                                    "dial_release",
+                                    Some(dial_index),
+                                    Some(0),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            }
+                            continue;
+                        }
                         let slot_str = format!("dial_{dial_index}");
                         if nh_hw.has_slot(&dev_key, &slot_str) {
                             let (cmds, updated) = nh_hw.handle_dial_press(&dev_key, &slot_str, false);
@@ -3948,16 +4246,56 @@ impl MainWindow {
                             );
                         }
                     }
-                    HardwareEvent::TouchTap { slot, x, y } => {
+                    HardwareEvent::TouchTap { slot, x, y, is_long } => {
                         tracing::info!(
-                            "Physical Stream Deck Touch Tap [{}]: slot {}, x {}, y {}",
+                            "Physical Stream Deck Touch Tap [{}]: slot {}, x {}, y {}, long={}",
                             dev.name,
                             slot,
                             x,
-                            y
+                            y,
+                            is_long
                         );
                         if is_active_deck {
                             canvas_hw.pulse_dial_press(slot, 115);
+                        }
+                        let has_touch_strip = if is_active_deck {
+                            profile_hw
+                                .borrow()
+                                .current_page()
+                                .is_some_and(|p| p.has_touch_strip_action())
+                        } else {
+                            let list = profiles_hw.borrow();
+                            find_profile_idx_for_device(
+                                &list,
+                                &active_by_dev_hw.borrow(),
+                                &dev_key,
+                                dev.kind,
+                            )
+                            .and_then(|i| list[i].current_page())
+                            .is_some_and(|p| p.has_touch_strip_action())
+                        };
+                        if has_touch_strip {
+                            let (tw, th) = dev.kind.touchscreen_size().unwrap_or((800, 100));
+                            let norm_x = (x as f64 / (tw.max(1) as f64)).clamp(0.0, 1.0);
+                            let norm_y = (y as f64 / (th.max(1) as f64)).clamp(0.0, 1.0);
+                            if nh_hw.has_slot(&dev_key, "touchscreen") {
+                                let (cmds, updated) =
+                                    nh_hw.handle_touch_tap(&dev_key, "touchscreen", norm_x, norm_y);
+                                disp_hw(dev_key, "touchscreen".into(), cmds, updated);
+                            } else {
+                                pm_hw.borrow().bridge.send_touch_strip_event(
+                                    &scoped_bridge_slot(&dev_key, "touchscreen"),
+                                    if is_long { "long_tap" } else { "tap" },
+                                    Some(slot),
+                                    None,
+                                    Some(x),
+                                    Some(y),
+                                    Some(norm_x),
+                                    Some(norm_y),
+                                    Some(is_long),
+                                );
+                            }
+                            continue;
                         }
                         let slot_str = format!("dial_{slot}");
                         let local_x = (x as f64 - (slot as f64 * 200.0)).clamp(0.0, 200.0);
@@ -3981,13 +4319,15 @@ impl MainWindow {
                             dev.name,
                             is_right
                         );
-                        let is_swipe_active = if is_active_deck {
+                        let (is_folder_exit, swipe_mode, has_touch_strip) = if is_active_deck {
                             let p = profile_hw.borrow();
-                            p.is_current_folder_swipe_exit()
-                                || p.current_page()
-                                    .and_then(|pg| pg.touchscreen_action.as_ref())
-                                    .map(|a| a.action_id != "disabled")
-                                    .unwrap_or(true)
+                            let pg = p.current_page();
+                            (
+                                p.is_current_folder_swipe_exit(),
+                                pg.map(|g| g.effective_touchscreen_swipe_mode())
+                                    .unwrap_or(crate::models::TouchscreenSwipeMode::SwitchPages),
+                                pg.is_some_and(|g| g.has_touch_strip_action()),
+                            )
                         } else {
                             let list = profiles_hw.borrow();
                             find_profile_idx_for_device(
@@ -3997,15 +4337,41 @@ impl MainWindow {
                                 dev.kind,
                             )
                             .map(|i| {
-                                list[i].is_current_folder_swipe_exit()
-                                    || list[i]
-                                        .current_page()
-                                        .and_then(|pg| pg.touchscreen_action.as_ref())
-                                        .map(|a| a.action_id != "disabled")
-                                        .unwrap_or(true)
+                                let pg = list[i].current_page();
+                                (
+                                    list[i].is_current_folder_swipe_exit(),
+                                    pg.map(|g| g.effective_touchscreen_swipe_mode())
+                                        .unwrap_or(crate::models::TouchscreenSwipeMode::SwitchPages),
+                                    pg.is_some_and(|g| g.has_touch_strip_action()),
+                                )
                             })
-                            .unwrap_or(true)
+                            .unwrap_or((false, crate::models::TouchscreenSwipeMode::SwitchPages, false))
                         };
+                        if !is_folder_exit
+                            && swipe_mode == crate::models::TouchscreenSwipeMode::SendToAction
+                            && has_touch_strip
+                        {
+                            if nh_hw.has_slot(&dev_key, "touchscreen") {
+                                let (cmds, updated) =
+                                    nh_hw.handle_touch_strip_swipe(&dev_key, is_right);
+                                disp_hw(dev_key, "touchscreen".into(), cmds, updated);
+                            } else {
+                                pm_hw.borrow().bridge.send_touch_strip_event(
+                                    &scoped_bridge_slot(&dev_key, "touchscreen"),
+                                    if is_right { "swipe_right" } else { "swipe_left" },
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            }
+                            continue;
+                        }
+                        let is_swipe_active = is_folder_exit
+                            || swipe_mode == crate::models::TouchscreenSwipeMode::SwitchPages;
                         if is_swipe_active {
                             let p_names: Vec<String> = profiles_hw
                                 .borrow()
@@ -4526,7 +4892,8 @@ impl MainWindow {
                             .map(|a| {
                                 !a.plugin_id.is_empty()
                                     && a.plugin_id != "system"
-                                    && !a.active_appearance().custom_icon_override
+                                    && (target == InspectorTarget::Touchscreen
+                                        || !a.active_appearance().custom_icon_override)
                             })
                             .unwrap_or(false);
                         if valid {
@@ -5507,15 +5874,18 @@ impl MainWindow {
                                 };
                                 mutate_target_appearance(page, target, st, |app| {
                                     app.icon_path = Some(path_str.clone());
-                                    app.custom_icon_override = true;
-                                    // Clear plugin-managed bg tint & auto-labels so custom icon renders cleanly
-                                    if is_plugin_action {
-                                        app.bg_color = None;
-                                        if !app.custom_title_override {
-                                            app.title.clear();
-                                            app.top_label = None;
-                                            app.center_label = None;
-                                            app.bottom_label = None;
+                                    // On Touchscreen, `icon_path` is the backdrop wallpaper underneath live SetFrame content
+                                    if target != InspectorTarget::Touchscreen {
+                                        app.custom_icon_override = true;
+                                        // Clear plugin-managed bg tint & auto-labels so custom icon renders cleanly
+                                        if is_plugin_action {
+                                            app.bg_color = None;
+                                            if !app.custom_title_override {
+                                                app.title.clear();
+                                                app.top_label = None;
+                                                app.center_label = None;
+                                                app.bottom_label = None;
+                                            }
                                         }
                                     }
                                 });
@@ -5871,7 +6241,7 @@ impl MainWindow {
             persist_args();
         });
 
-        // Touch Strip Swipe Dropdown Selection
+        // Touch Strip Swipe Dropdown Selection (stored on Page so it NEVER overwrites an assigned plugin's action_id)
         let prof_swipe_dd = profile.clone();
         let insp_swipe_dd = inspector.clone();
         let persist_swipe_dd = persist_profiles.clone();
@@ -5880,14 +6250,26 @@ impl MainWindow {
                 return;
             }
             let sel = dd.selected();
+            let mode = match sel {
+                1 => crate::models::TouchscreenSwipeMode::Disabled,
+                2 => crate::models::TouchscreenSwipeMode::SendToAction,
+                _ => crate::models::TouchscreenSwipeMode::SwitchPages,
+            };
             {
                 let mut prof = prof_swipe_dd.borrow_mut();
                 if let Some(page) = prof.current_page_mut() {
-                    let action = page.get_or_create_touchscreen();
-                    if sel == 1 {
-                        action.action_id = "disabled".into();
-                    } else {
-                        action.action_id = "switch_pages".into();
+                    page.touchscreen_swipe_mode = Some(mode);
+                    // Keep legacy system placeholder coherent when no Touch Strip plugin is installed
+                    if !page.has_touch_strip_action() {
+                        if let Some(ref mut act) = page.touchscreen_action {
+                            if act.plugin_id == "system" {
+                                act.action_id = if mode == crate::models::TouchscreenSwipeMode::Disabled {
+                                    "disabled".into()
+                                } else {
+                                    "switch_pages".into()
+                                };
+                            }
+                        }
                     }
                 }
             }
@@ -5896,6 +6278,7 @@ impl MainWindow {
 
         // Delete (Clear Action) Button
         let prof_del_key = profile.clone();
+        let profs_del_key = profiles.clone();
         let canvas_del_key = canvas.clone();
         let insp_del_key = inspector.clone();
         let hw_del = hardware_manager.clone();
@@ -5942,23 +6325,58 @@ impl MainWindow {
                 pm.clear_live_config_rows(&scoped_slot);
                 old_fid
             };
+            let mut restored_dials_after_strip_delete = false;
             {
                 let mut prof = prof_del_key.borrow_mut();
                 if let Some(page) = prof.current_page_mut() {
                     match target {
                         InspectorTarget::Key(k) => { page.keys.remove(&k); },
                         InspectorTarget::Dial(d) => { page.dial_actions.remove(&d); },
-                        InspectorTarget::Touchscreen => { page.touchscreen_action = None; },
+                        InspectorTarget::Touchscreen => {
+                            let was_strip = page.has_touch_strip_action();
+                            if was_strip {
+                                page.clear_touch_strip_action_preserving_wallpaper();
+                                restored_dials_after_strip_delete = !page.dial_actions.is_empty();
+                            } else {
+                                page.touchscreen_action = None;
+                            }
+                        }
                     }
                 }
                 if let Some(ref fid) = deleted_folder_id {
                     prof.prune_folder_tree_if_unreferenced(fid);
                 }
             }
+            if target == InspectorTarget::Touchscreen {
+                canvas_del_key.set_highlighted_dials(&[]);
+            }
+            if restored_dials_after_strip_delete {
+                let prof_snap = prof_del_key.borrow().clone();
+                let p_names: Vec<String> = profs_del_key
+                    .borrow()
+                    .iter()
+                    .filter(|p| p.device_kind == prof_snap.device_kind)
+                    .map(|p| p.name.clone())
+                    .collect();
+                let cur_b = WindowState::load_cached().brightness_for(&dkey);
+                sync_device_runtime(
+                    &dkey,
+                    &prof_snap,
+                    p_names,
+                    cur_b,
+                    &pm_del_key.borrow(),
+                    &nh_del_key,
+                );
+            }
             persist_del();
             let prof = prof_del_key.borrow();
             canvas_del_key.render_profile_page(&prof);
-            insp_del_key.set_key_action(None);
+            insp_del_key.set_key_action(get_target_ref(&prof, target));
+            if target == InspectorTarget::Touchscreen {
+                if let Some(pg) = prof.current_page() {
+                    insp_del_key.sync_touchscreen_swipe_mode(pg.effective_touchscreen_swipe_mode());
+                }
+            }
             drop(prof);
             Self::sync_hardware(&devs_del, *act_del.borrow(), &hw_del, &prof_del_key.borrow());
         });
@@ -6018,13 +6436,19 @@ impl MainWindow {
 
                 let check = {
                     let prof = prof_ps.borrow();
-                    can_paste_target(
-                        target,
-                        dev_kind,
-                        get_target_ref(&prof, target),
-                        prof.is_current_page_locked(),
-                        Some(&entry),
-                    )
+                    if matches!(target, InspectorTarget::Dial(_))
+                        && prof.current_page().is_some_and(|p| p.has_touch_strip_action())
+                    {
+                        Err("Dials are controlled by the active Touch Strip action")
+                    } else {
+                        can_paste_target(
+                            target,
+                            dev_kind,
+                            get_target_ref(&prof, target),
+                            prof.is_current_page_locked(),
+                            Some(&entry),
+                        )
+                    }
                 };
                 if let Err(reason) = check {
                     toast_ps(reason);
@@ -6066,26 +6490,53 @@ impl MainWindow {
                 };
 
                 // 2. Materialize cloned action (fresh UUID, fresh Multi-Action step IDs, deep-cloned folder tree)
+                let mut masked_dial_indices: Vec<usize> = Vec::new();
                 let pasted_clone = {
                     let mut prof = prof_ps.borrow_mut();
-                    let pasted = prof.materialize_clipboard_action(&entry);
-                    let clone_for_rebind = pasted.clone();
+                    let mut pasted = prof.materialize_clipboard_action(&entry);
                     if let Some(page) = prof.current_page_mut() {
                         match target {
                             InspectorTarget::Key(k) => {
-                                page.keys.insert(k, pasted);
+                                page.keys.insert(k, pasted.clone());
                             }
                             InspectorTarget::Dial(d) => {
-                                page.dial_actions.insert(d, pasted);
+                                page.dial_actions.insert(d, pasted.clone());
                             }
-                            InspectorTarget::Touchscreen => {}
+                            InspectorTarget::Touchscreen => {
+                                if let Some(prev) = page.touchscreen_action.as_ref() {
+                                    let prev_app = prev.active_appearance();
+                                    if pasted.appearance.bg_color.is_none() {
+                                        pasted.appearance.bg_color = prev_app.bg_color.clone();
+                                    }
+                                    if pasted.appearance.icon_path.is_none() {
+                                        pasted.appearance.icon_path = prev_app.icon_path.clone();
+                                    }
+                                    if let Some(st) = pasted.states.first_mut() {
+                                        st.bg_color = pasted.appearance.bg_color.clone();
+                                        st.icon_path = pasted.appearance.icon_path.clone();
+                                    }
+                                }
+                                masked_dial_indices = page.dial_actions.keys().copied().collect();
+                                page.touchscreen_action = Some(pasted.clone());
+                            }
                         }
                     }
                     if let Some(ref old_fid) = old_folder_id {
                         prof.prune_folder_tree_if_unreferenced(old_fid);
                     }
-                    clone_for_rebind
+                    pasted
                 };
+
+                if target == InspectorTarget::Touchscreen && !masked_dial_indices.is_empty() {
+                    let pm = pm_ps.borrow();
+                    for d_idx in masked_dial_indices {
+                        let d_slot = format!("dial_{d_idx}");
+                        let d_scoped = scoped_bridge_slot(&dkey, &d_slot);
+                        nh_ps.destroy_slot(&dkey, &d_slot);
+                        pm.bridge.destroy_action(&d_scoped);
+                        pm.clear_live_config_rows(&d_scoped);
+                    }
+                }
 
                 // 3. Rebind live native or external plugin runtime on the destination device
                 if nh_ps.is_native_plugin(&pasted_clone.plugin_id) {
@@ -6103,12 +6554,28 @@ impl MainWindow {
                         sync_multi_action_virtual_slots(&dkey, &slot, &pasted_clone, &pm_ps.borrow());
                     }
                 } else if !pasted_clone.plugin_id.is_empty() && pasted_clone.plugin_id != "system" {
-                    pm_ps.borrow().bridge.create_action(
-                        &scoped_slot,
-                        &pasted_clone.plugin_id,
-                        &pasted_clone.action_id,
-                        pasted_clone.merged_settings_json(),
-                    );
+                    if target == InspectorTarget::Touchscreen {
+                        let (tw, th) = dev_kind
+                            .touchscreen_size()
+                            .map(|(w, h)| (Some(w), Some(h)))
+                            .unwrap_or((None, None));
+                        pm_ps.borrow().bridge.create_action_with_device(
+                            &scoped_slot,
+                            &pasted_clone.plugin_id,
+                            &pasted_clone.action_id,
+                            pasted_clone.merged_settings_json(),
+                            tw,
+                            th,
+                            Some(dev_kind.dial_count()),
+                        );
+                    } else {
+                        pm_ps.borrow().bridge.create_action(
+                            &scoped_slot,
+                            &pasted_clone.plugin_id,
+                            &pasted_clone.action_id,
+                            pasted_clone.merged_settings_json(),
+                        );
+                    }
                 }
 
                 // 4. Select destination slot, refresh UI, persist profiles.json, and push to hardware
@@ -6158,8 +6625,19 @@ impl MainWindow {
             let paste_ctx = paste_target_slot.clone();
             let insp_ctx_cmd = inspector.clone();
 
+            let prof_ctx_cmd = profile.clone();
             canvas.set_slot_context_callbacks(
-                move |target| {
+                move |raw_target| {
+                    let target = if matches!(raw_target, InspectorTarget::Dial(_))
+                        && prof_ctx
+                            .borrow()
+                            .current_page()
+                            .is_some_and(|p| p.has_touch_strip_action())
+                    {
+                        InspectorTarget::Touchscreen
+                    } else {
+                        raw_target
+                    };
                     // Highlight & inspect the right-clicked slot cleanly so context target is unmistakable
                     let prev_target = *insp_ctx.current_target.borrow();
                     canvas_ctx.container.grab_focus();
@@ -6181,6 +6659,11 @@ impl MainWindow {
                     let dest_act = get_target_ref(&prof, target);
                     if prev_target != target {
                         insp_ctx.set_key_action(dest_act);
+                        if target == InspectorTarget::Touchscreen {
+                            if let Some(pg) = prof.current_page() {
+                                insp_ctx.sync_touchscreen_swipe_mode(pg.effective_touchscreen_swipe_mode());
+                            }
+                        }
                     }
 
                     let locked = prof.is_current_page_locked();
@@ -6206,17 +6689,29 @@ impl MainWindow {
                         can_delete: !locked && can_keyboard_delete_target(target, dest_act),
                     }
                 },
-                move |target, cmd| match cmd {
-                    SlotContextCommand::Copy => {
-                        copy_ctx(target);
-                    }
-                    SlotContextCommand::Paste => {
-                        paste_ctx(target);
-                    }
-                    SlotContextCommand::Delete => {
-                        insp_ctx_cmd.set_target(target);
-                        if insp_ctx_cmd.delete_button.is_sensitive() {
-                            insp_ctx_cmd.delete_button.emit_clicked();
+                move |raw_target, cmd| {
+                    let target = if matches!(raw_target, InspectorTarget::Dial(_))
+                        && prof_ctx_cmd
+                            .borrow()
+                            .current_page()
+                            .is_some_and(|p| p.has_touch_strip_action())
+                    {
+                        InspectorTarget::Touchscreen
+                    } else {
+                        raw_target
+                    };
+                    match cmd {
+                        SlotContextCommand::Copy => {
+                            copy_ctx(target);
+                        }
+                        SlotContextCommand::Paste => {
+                            paste_ctx(target);
+                        }
+                        SlotContextCommand::Delete => {
+                            insp_ctx_cmd.set_target(target);
+                            if insp_ctx_cmd.delete_button.is_sensitive() {
+                                insp_ctx_cmd.delete_button.emit_clicked();
+                            }
                         }
                     }
                 },
@@ -6708,17 +7203,25 @@ impl MainWindow {
         }
 
         // Rotary Dials Click:
-        // "when the dial is clicked, it touchscreen area is selected"
+        // When a panoramic Touch Strip action owns the strip (Option A), clicking a dial selects
+        // the Touch Strip action itself; otherwise selects that individual Dial & Card.
         let can_dial = canvas.clone();
         let insp_dial = inspector.clone();
         let prof_dial = profile.clone();
         canvas.set_dial_click_callback(move |dial_idx| {
             can_dial.container.grab_focus();
-            can_dial.select_dial_and_touch(dial_idx);
-            insp_dial.set_target(InspectorTarget::Dial(dial_idx));
             let prof = prof_dial.borrow();
             if let Some(page) = prof.current_page() {
-                insp_dial.set_key_action(page.dial_actions.get(&dial_idx));
+                if page.has_touch_strip_action() {
+                    can_dial.select_touchscreen_panoramic();
+                    insp_dial.set_target(InspectorTarget::Touchscreen);
+                    insp_dial.set_key_action(page.touchscreen_action.as_ref());
+                    insp_dial.sync_touchscreen_swipe_mode(page.effective_touchscreen_swipe_mode());
+                } else {
+                    can_dial.select_dial_and_touch(dial_idx);
+                    insp_dial.set_target(InspectorTarget::Dial(dial_idx));
+                    insp_dial.set_key_action(page.dial_actions.get(&dial_idx));
+                }
             }
         });
 
@@ -6732,7 +7235,54 @@ impl MainWindow {
         let prof_dial_press = profile.clone();
         canvas.set_dial_press_callback(move |dial_idx| {
             can_dial_press.pulse_dial_press(dial_idx, 135);
-            let dkey = active_device_key_for(&devs_dial_press, &act_dial_press, prof_dial_press.borrow().device_kind);
+            let prof_b = prof_dial_press.borrow();
+            let dkey = active_device_key_for(&devs_dial_press, &act_dial_press, prof_b.device_kind);
+            let has_touch_strip = prof_b
+                .current_page()
+                .is_some_and(|p| p.has_touch_strip_action());
+            drop(prof_b);
+            if has_touch_strip {
+                if nh_dial_press.has_slot(&dkey, "touchscreen") {
+                    let (cmds, updated) =
+                        nh_dial_press.handle_touch_strip_dial_press(&dkey, dial_idx, true);
+                    disp_dial_press(dkey.clone(), "touchscreen".into(), cmds, updated);
+                    let nh_up = nh_dial_press.clone();
+                    let disp_up = disp_dial_press.clone();
+                    let dkey_up = dkey.clone();
+                    glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || {
+                        let (c2, u2) = nh_up.handle_touch_strip_dial_press(&dkey_up, dial_idx, false);
+                        disp_up(dkey_up, "touchscreen".into(), c2, u2);
+                    });
+                } else {
+                    let scoped = scoped_bridge_slot(&dkey, "touchscreen");
+                    pm_dial_press.borrow().bridge.send_touch_strip_event(
+                        &scoped,
+                        "dial_press",
+                        Some(dial_idx),
+                        Some(0),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                    let pm_up = pm_dial_press.clone();
+                    glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || {
+                        pm_up.borrow().bridge.send_touch_strip_event(
+                            &scoped,
+                            "dial_release",
+                            Some(dial_idx),
+                            Some(0),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                    });
+                }
+                return;
+            }
             let slot_str = format!("dial_{dial_idx}");
             if nh_dial_press.has_slot(&dkey, &slot_str) {
                 let (cmds, updated) = nh_dial_press.handle_dial_press(&dkey, &slot_str, true);
@@ -6766,6 +7316,48 @@ impl MainWindow {
             let prof = prof_capsule.borrow();
             if let Some(page) = prof.current_page() {
                 insp_capsule.set_key_action(page.touchscreen_action.as_ref());
+                insp_capsule.sync_touchscreen_swipe_mode(page.effective_touchscreen_swipe_mode());
+            }
+        });
+
+        // Touchscreen Capsule Double-Click: software Touch Tap for testing Touch Strip actions in GUI
+        let pm_strip_tap = plugin_manager.clone();
+        let nh_strip_tap = native_host.clone();
+        let disp_strip_tap = dispatch_native.clone();
+        let devs_strip_tap = devices.clone();
+        let act_strip_tap = active_device_idx.clone();
+        let prof_strip_tap = profile.clone();
+        canvas.set_touch_strip_tap_callback(move |norm_x, norm_y| {
+            let prof_b = prof_strip_tap.borrow();
+            if !prof_b
+                .current_page()
+                .is_some_and(|p| p.has_touch_strip_action())
+            {
+                return;
+            }
+            let kind = prof_b.device_kind;
+            let dkey = active_device_key_for(&devs_strip_tap, &act_strip_tap, kind);
+            drop(prof_b);
+            let (tw, th) = kind.touchscreen_size().unwrap_or((800, 100));
+            let px = (norm_x * tw as f64).round().clamp(0.0, tw.saturating_sub(1) as f64) as u16;
+            let py = (norm_y * th as f64).round().clamp(0.0, th.saturating_sub(1) as f64) as u16;
+            let dial_slot = ((px / 200) as usize).min(kind.dial_count().saturating_sub(1));
+            if nh_strip_tap.has_slot(&dkey, "touchscreen") {
+                let (cmds, updated) =
+                    nh_strip_tap.handle_touch_tap(&dkey, "touchscreen", norm_x, norm_y);
+                disp_strip_tap(dkey, "touchscreen".into(), cmds, updated);
+            } else {
+                pm_strip_tap.borrow().bridge.send_touch_strip_event(
+                    &scoped_bridge_slot(&dkey, "touchscreen"),
+                    "tap",
+                    Some(dial_slot),
+                    None,
+                    Some(px),
+                    Some(py),
+                    Some(norm_x),
+                    Some(norm_y),
+                    Some(false),
+                );
             }
         });
 
@@ -6776,22 +7368,11 @@ impl MainWindow {
             let insp_swipe = inspector.clone();
             let pm_swipe = plugin_manager.clone();
             let nh_swipe = native_host.clone();
+            let disp_swipe = dispatch_native.clone();
             let hw_swipe = hw.clone();
             let devs_swipe = devices.clone();
             let act_swipe = active_device_idx.clone();
             swipe_gesture.connect_swipe(move |_g, vx, _vy| {
-                let is_swipe_active = {
-                    let p = prof_swipe.borrow();
-                    p.is_current_folder_swipe_exit()
-                        || p.current_page()
-                            .and_then(|pg| pg.touchscreen_action.as_ref())
-                            .map(|a| a.action_id != "disabled")
-                            .unwrap_or(true)
-                };
-                if !is_swipe_active {
-                    return;
-                }
-
                 let is_right = if vx > 50.0 {
                     true
                 } else if vx < -50.0 {
@@ -6799,6 +7380,46 @@ impl MainWindow {
                 } else {
                     return;
                 };
+                let (is_folder_exit, swipe_mode, has_touch_strip, dev_kind) = {
+                    let p = prof_swipe.borrow();
+                    let pg = p.current_page();
+                    (
+                        p.is_current_folder_swipe_exit(),
+                        pg.map(|g| g.effective_touchscreen_swipe_mode())
+                            .unwrap_or(crate::models::TouchscreenSwipeMode::SwitchPages),
+                        pg.is_some_and(|g| g.has_touch_strip_action()),
+                        p.device_kind,
+                    )
+                };
+                if !is_folder_exit
+                    && swipe_mode == crate::models::TouchscreenSwipeMode::SendToAction
+                    && has_touch_strip
+                {
+                    let dkey = active_device_key_for(&devs_swipe, &act_swipe, dev_kind);
+                    if nh_swipe.has_slot(&dkey, "touchscreen") {
+                        let (cmds, updated) = nh_swipe.handle_touch_strip_swipe(&dkey, is_right);
+                        disp_swipe(dkey, "touchscreen".into(), cmds, updated);
+                    } else {
+                        pm_swipe.borrow().bridge.send_touch_strip_event(
+                            &scoped_bridge_slot(&dkey, "touchscreen"),
+                            if is_right { "swipe_right" } else { "swipe_left" },
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                    return;
+                }
+                let is_swipe_active = is_folder_exit
+                    || swipe_mode == crate::models::TouchscreenSwipeMode::SwitchPages;
+                if !is_swipe_active {
+                    return;
+                }
+
                 let mut p = prof_swipe.borrow_mut();
                 if !p.handle_touch_swipe(is_right) {
                     return;
@@ -6832,7 +7453,32 @@ impl MainWindow {
         let prof_rot = profile.clone();
         canvas.set_dial_rotate_callback(move |dial_idx, delta| {
             tracing::info!("Software Dial Rotate: dial {}, delta {}", dial_idx, delta);
-            let dkey = active_device_key_for(&devs_rot, &act_rot, prof_rot.borrow().device_kind);
+            let prof_b = prof_rot.borrow();
+            let dkey = active_device_key_for(&devs_rot, &act_rot, prof_b.device_kind);
+            let has_touch_strip = prof_b
+                .current_page()
+                .is_some_and(|p| p.has_touch_strip_action());
+            drop(prof_b);
+            if has_touch_strip {
+                if nh_rot.has_slot(&dkey, "touchscreen") {
+                    let (cmds, updated) =
+                        nh_rot.handle_touch_strip_dial_rotate(&dkey, dial_idx, delta);
+                    disp_rot(dkey, "touchscreen".into(), cmds, updated);
+                } else {
+                    pm_rot.borrow().bridge.send_touch_strip_event(
+                        &scoped_bridge_slot(&dkey, "touchscreen"),
+                        "dial_turn",
+                        Some(dial_idx),
+                        Some(delta),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+                return;
+            }
             let slot_str = format!("dial_{dial_idx}");
             if nh_rot.has_slot(&dkey, &slot_str) {
                 let (cmds, updated) = nh_rot.handle_dial_rotate(&dkey, &slot_str, delta);
@@ -7260,27 +7906,30 @@ fn sync_device_runtime(
                 );
             }
         }
-        for (d, act) in &page.dial_actions {
-            if !act.plugin_id.is_empty()
-                && act.plugin_id != "system"
-                && !native_host.is_native_plugin(&act.plugin_id)
-            {
-                let scoped = scoped_bridge_slot(device_key, &format!("dial_{d}"));
-                let app = act.active_appearance();
-                let stamp = app
-                    .icon_path
-                    .as_deref()
-                    .and_then(super::canvas::file_content_stamp);
-                BRIDGE_MEDIA_STAMPS.with(|m| {
-                    m.borrow_mut()
-                        .insert(format!("{scoped}#s0"), (app.icon_path.clone(), app.icon_scale, stamp));
-                });
-                pm.bridge.create_action(
-                    &scoped,
-                    &act.plugin_id,
-                    &act.action_id,
-                    act.merged_settings_json(),
-                );
+        let has_touch_strip = page.has_touch_strip_action();
+        if !has_touch_strip {
+            for (d, act) in &page.dial_actions {
+                if !act.plugin_id.is_empty()
+                    && act.plugin_id != "system"
+                    && !native_host.is_native_plugin(&act.plugin_id)
+                {
+                    let scoped = scoped_bridge_slot(device_key, &format!("dial_{d}"));
+                    let app = act.active_appearance();
+                    let stamp = app
+                        .icon_path
+                        .as_deref()
+                        .and_then(super::canvas::file_content_stamp);
+                    BRIDGE_MEDIA_STAMPS.with(|m| {
+                        m.borrow_mut()
+                            .insert(format!("{scoped}#s0"), (app.icon_path.clone(), app.icon_scale, stamp));
+                    });
+                    pm.bridge.create_action(
+                        &scoped,
+                        &act.plugin_id,
+                        &act.action_id,
+                        act.merged_settings_json(),
+                    );
+                }
             }
         }
         if let Some(ref act) = page.touchscreen_action {
@@ -7298,11 +7947,19 @@ fn sync_device_runtime(
                     m.borrow_mut()
                         .insert(format!("{scoped}#s0"), (app.icon_path.clone(), app.icon_scale, stamp));
                 });
-                pm.bridge.create_action(
+                let (tw, th) = profile
+                    .device_kind
+                    .touchscreen_size()
+                    .map(|(w, h)| (Some(w), Some(h)))
+                    .unwrap_or((None, None));
+                pm.bridge.create_action_with_device(
                     &scoped,
                     &act.plugin_id,
                     &act.action_id,
                     act.merged_settings_json(),
+                    tw,
+                    th,
+                    Some(profile.device_kind.dial_count()),
                 );
             }
         }
@@ -7414,12 +8071,14 @@ fn is_paste_shortcut(keyval: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bo
 }
 
 fn can_copy_target(target: InspectorTarget, action: Option<&KeyAction>) -> bool {
-    if !matches!(target, InspectorTarget::Key(_) | InspectorTarget::Dial(_)) {
-        return false;
-    }
-    match action {
-        Some(act) => act.action_id != "ballista.folder_back",
-        None => false,
+    match (target, action) {
+        (InspectorTarget::Key(_) | InspectorTarget::Dial(_), Some(act)) => {
+            act.action_id != "ballista.folder_back"
+        }
+        (InspectorTarget::Touchscreen, Some(act)) => {
+            !act.plugin_id.is_empty() && act.plugin_id != "system"
+        }
+        _ => false,
     }
 }
 
@@ -7444,7 +8103,10 @@ fn can_paste_target(
             crate::native_sdk::SlotSurface::Dial
         }
         InspectorTarget::Touchscreen => {
-            return Err("Paste is only supported on keys and dials");
+            if !device_kind.has_touchscreen() {
+                return Err("This device does not have a Touch Strip");
+            }
+            crate::native_sdk::SlotSurface::Touchscreen
         }
     };
 
@@ -7469,7 +8131,7 @@ fn can_paste_target(
                 Err("This action can only be placed on a Dial")
             }
             crate::native_sdk::SlotSurface::Touchscreen => {
-                Err("This action is not supported on this surface")
+                Err("Only Touch Strip actions can be pasted onto the Touch Strip")
             }
         };
     }
@@ -7508,12 +8170,14 @@ fn is_text_input_focused(window: &adw::ApplicationWindow) -> bool {
 }
 
 fn can_keyboard_delete_target(target: InspectorTarget, action: Option<&KeyAction>) -> bool {
-    if !matches!(target, InspectorTarget::Key(_) | InspectorTarget::Dial(_)) {
-        return false;
-    }
-    match action {
-        Some(act) => act.action_id != "ballista.folder_back",
-        None => false,
+    match (target, action) {
+        (InspectorTarget::Key(_) | InspectorTarget::Dial(_), Some(act)) => {
+            act.action_id != "ballista.folder_back"
+        }
+        (InspectorTarget::Touchscreen, Some(act)) => {
+            !act.plugin_id.is_empty() && act.plugin_id != "system"
+        }
+        _ => false,
     }
 }
 
@@ -7547,10 +8211,12 @@ mod keyboard_delete_tests {
             "Scene",
         );
         let folder_back = KeyAction::new("ballista", "Ballista", "ballista.folder_back", "Back");
+        let system_strip = KeyAction::new("system", "System", "touchscreen", "");
 
         assert!(can_keyboard_delete_target(InspectorTarget::Key(0), Some(&scene)));
         assert!(can_keyboard_delete_target(InspectorTarget::Dial(1), Some(&scene)));
-        assert!(!can_keyboard_delete_target(InspectorTarget::Touchscreen, Some(&scene)));
+        assert!(can_keyboard_delete_target(InspectorTarget::Touchscreen, Some(&scene)));
+        assert!(!can_keyboard_delete_target(InspectorTarget::Touchscreen, Some(&system_strip)));
         assert!(!can_keyboard_delete_target(InspectorTarget::Key(0), None));
         assert!(!can_keyboard_delete_target(InspectorTarget::Key(0), Some(&folder_back)));
     }
@@ -7614,15 +8280,67 @@ mod keyboard_delete_tests {
         let existing_key = KeyAction::new("test", "Test", "existing", "Old");
 
         // Copy rules
+        let system_strip = KeyAction::new("system", "System", "touchscreen", "");
+        let touch_pulse = KeyAction::new(
+            "com_oparada_TouchBarInfo",
+            "TouchPulse",
+            "com_oparada_TouchBarInfo::TouchBarInfoAction",
+            "TouchPulse",
+        );
         assert!(can_copy_target(InspectorTarget::Key(0), Some(&obs_scene)));
         assert!(can_copy_target(InspectorTarget::Dial(1), Some(&obs_scene)));
+        assert!(can_copy_target(InspectorTarget::Touchscreen, Some(&touch_pulse)));
+        assert!(!can_copy_target(InspectorTarget::Touchscreen, Some(&system_strip)));
         assert!(!can_copy_target(InspectorTarget::Key(0), None));
         assert!(!can_copy_target(InspectorTarget::Key(0), Some(&folder_back)));
-        assert!(!can_copy_target(InspectorTarget::Touchscreen, Some(&obs_scene)));
 
         let dual_clip = prof.copy_slot_action(&obs_scene, crate::native_sdk::TargetCaps::KEYS_AND_DIALS);
         let key_only_clip = prof.copy_slot_action(&obs_scene, crate::native_sdk::TargetCaps::KEYS_ONLY);
         let dial_only_clip = prof.copy_slot_action(&obs_scene, crate::native_sdk::TargetCaps::DIALS_ONLY);
+        let strip_only_clip =
+            prof.copy_slot_action(&touch_pulse, crate::native_sdk::TargetCaps::TOUCH_STRIP_ONLY);
+
+        // Touch Strip clipboard pastes ONLY onto touchscreen devices and rejects keys/dials/non-touch decks
+        assert!(can_paste_target(
+            InspectorTarget::Touchscreen,
+            DeviceKind::StreamDeckPlus,
+            None,
+            false,
+            Some(&strip_only_clip),
+        )
+        .is_ok());
+        assert!(can_paste_target(
+            InspectorTarget::Touchscreen,
+            DeviceKind::StreamDeckPlusXL,
+            None,
+            false,
+            Some(&strip_only_clip),
+        )
+        .is_ok());
+        assert!(can_paste_target(
+            InspectorTarget::Touchscreen,
+            DeviceKind::StreamDeckXL,
+            None,
+            false,
+            Some(&strip_only_clip),
+        )
+        .is_err());
+        assert!(can_paste_target(
+            InspectorTarget::Touchscreen,
+            DeviceKind::StreamDeckPlus,
+            None,
+            false,
+            Some(&dual_clip),
+        )
+        .is_err());
+        assert!(can_paste_target(
+            InspectorTarget::Dial(0),
+            DeviceKind::StreamDeckPlus,
+            None,
+            false,
+            Some(&strip_only_clip),
+        )
+        .is_err());
 
         // Paste succeeds on both EMPTY and OCCUPIED keys and dials across devices
         assert!(can_paste_target(

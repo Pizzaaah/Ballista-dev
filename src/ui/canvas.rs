@@ -800,16 +800,25 @@ pub struct Canvas {
     pub touch_overlay: Rc<RefCell<Option<Overlay>>>,
     pub touch_sizer: Rc<RefCell<Option<Box>>>,
     pub touch_wallpaper_pic: Rc<RefCell<Option<Picture>>>,
+    pub touch_live_pic: Rc<RefCell<Option<Picture>>>,
+    pub touch_strip_native_da: Rc<RefCell<Option<DrawingArea>>>,
+    pub touch_strip_drop_veil: Rc<RefCell<Option<Box>>>,
+    pub touch_strip_active: Rc<Cell<bool>>,
+    touch_strip_visual_sig: Rc<RefCell<Option<String>>>,
+    touch_strip_live_guard: Rc<RefCell<Option<LiveFrameGuard>>>,
+    touch_strip_rgba_buf: Rc<RefCell<Option<(u32, u32, Vec<u8>)>>>,
     pub dials_row_box: Rc<RefCell<Option<Box>>>,
     pub neo_info_label: Rc<RefCell<Option<Label>>>,
     pub dial_draw_areas: Rc<RefCell<Vec<DrawingArea>>>,
     pub dial_drop_hovered: Rc<RefCell<Vec<Rc<Cell<bool>>>>>,
     pub dial_pressed_states: Rc<RefCell<Vec<Rc<Cell<bool>>>>>,
+    pub dial_highlight_states: Rc<RefCell<Vec<Rc<Cell<bool>>>>>,
     pub selected_dial_idx: Rc<RefCell<Option<usize>>>,
     pub on_dial_rotate: Rc<RefCell<Option<std::boxed::Box<dyn Fn(usize, i32)>>>>,
     pub on_dial_clicked: Rc<RefCell<Option<std::boxed::Box<dyn Fn(usize)>>>>,
     pub on_dial_pressed: Rc<RefCell<Option<std::boxed::Box<dyn Fn(usize)>>>>,
     pub on_touch_capsule_clicked: Rc<RefCell<Option<std::boxed::Box<dyn Fn()>>>>,
+    pub on_touch_strip_tapped: Rc<RefCell<Option<std::boxed::Box<dyn Fn(f64, f64)>>>>,
     pub on_action_dropped: Rc<RefCell<Option<std::boxed::Box<dyn Fn(crate::ui::inspector::InspectorTarget, crate::ui::sidebar::SelectedAction)>>>>,
     pub on_slot_moved: Rc<RefCell<Option<std::boxed::Box<dyn Fn(crate::ui::inspector::InspectorTarget, crate::ui::inspector::InspectorTarget)>>>>,
     pub slot_context_popover: gtk::Popover,
@@ -982,16 +991,25 @@ impl Canvas {
             touch_overlay: Rc::new(RefCell::new(None)),
             touch_sizer: Rc::new(RefCell::new(None)),
             touch_wallpaper_pic: Rc::new(RefCell::new(None)),
+            touch_live_pic: Rc::new(RefCell::new(None)),
+            touch_strip_native_da: Rc::new(RefCell::new(None)),
+            touch_strip_drop_veil: Rc::new(RefCell::new(None)),
+            touch_strip_active: Rc::new(Cell::new(false)),
+            touch_strip_visual_sig: Rc::new(RefCell::new(None)),
+            touch_strip_live_guard: Rc::new(RefCell::new(None)),
+            touch_strip_rgba_buf: Rc::new(RefCell::new(None)),
             dials_row_box: Rc::new(RefCell::new(None)),
             neo_info_label: Rc::new(RefCell::new(None)),
             dial_draw_areas: Rc::new(RefCell::new(Vec::new())),
             dial_drop_hovered: Rc::new(RefCell::new(Vec::new())),
             dial_pressed_states: Rc::new(RefCell::new(Vec::new())),
+            dial_highlight_states: Rc::new(RefCell::new(Vec::new())),
             selected_dial_idx: Rc::new(RefCell::new(None)),
             on_dial_rotate: Rc::new(RefCell::new(None)),
             on_dial_clicked: Rc::new(RefCell::new(None)),
             on_dial_pressed: Rc::new(RefCell::new(None)),
             on_touch_capsule_clicked: Rc::new(RefCell::new(None)),
+            on_touch_strip_tapped: Rc::new(RefCell::new(None)),
             on_action_dropped: Rc::new(RefCell::new(None)),
             on_slot_moved: Rc::new(RefCell::new(None)),
             slot_context_popover,
@@ -1092,6 +1110,10 @@ impl Canvas {
                 if let Some(da) = self.touch_native_canvases.borrow().get(idx) {
                     da.queue_draw();
                 }
+            }
+        } else if slot == "touchscreen" {
+            if let Some(ref da) = *self.touch_strip_native_da.borrow() {
+                da.queue_draw();
             }
         }
     }
@@ -1301,11 +1323,19 @@ impl Canvas {
         *self.touch_overlay.borrow_mut() = None;
         *self.touch_sizer.borrow_mut() = None;
         *self.touch_wallpaper_pic.borrow_mut() = None;
+        *self.touch_live_pic.borrow_mut() = None;
+        *self.touch_strip_native_da.borrow_mut() = None;
+        *self.touch_strip_drop_veil.borrow_mut() = None;
+        self.touch_strip_active.set(false);
+        *self.touch_strip_visual_sig.borrow_mut() = None;
+        *self.touch_strip_live_guard.borrow_mut() = None;
+        *self.touch_strip_rgba_buf.borrow_mut() = None;
         *self.dials_row_box.borrow_mut() = None;
         *self.neo_info_label.borrow_mut() = None;
         self.dial_draw_areas.borrow_mut().clear();
         self.dial_drop_hovered.borrow_mut().clear();
         self.dial_pressed_states.borrow_mut().clear();
+        self.dial_highlight_states.borrow_mut().clear();
         for (_, src) in self.key_release_timers.borrow_mut().drain() {
             src.remove();
         }
@@ -1777,6 +1807,7 @@ impl Canvas {
         let total_dials = kind.dial_count();
         let dial_drop_hovered: Vec<Rc<Cell<bool>>> = (0..total_dials).map(|_| Rc::new(Cell::new(false))).collect();
         let dial_pressed_states: Vec<Rc<Cell<bool>>> = (0..total_dials).map(|_| Rc::new(Cell::new(false))).collect();
+        let dial_highlight_states: Vec<Rc<Cell<bool>>> = (0..total_dials).map(|_| Rc::new(Cell::new(false))).collect();
         let mut touch_drop_veils: Vec<Box> = Vec::new();
         let mut touch_drop_icons: Vec<gtk::Image> = Vec::new();
         *self.key_drag_meta.borrow_mut() = vec![SlotDragMeta::default(); rows * cols];
@@ -1817,6 +1848,73 @@ impl Canvas {
             touch_wallpaper_pic.set_visible(false);
             touch_wallpaper_pic.set_can_target(false);
             touch_overlay.add_overlay(&touch_wallpaper_pic);
+
+            // Full-width panoramic live frame Picture (for Touch Strip actions like TouchPulse)
+            let touch_live_pic = Picture::new();
+            touch_live_pic.set_can_shrink(true);
+            touch_live_pic.set_content_fit(gtk::ContentFit::Fill);
+            touch_live_pic.set_hexpand(true);
+            touch_live_pic.set_vexpand(true);
+            touch_live_pic.set_halign(gtk::Align::Fill);
+            touch_live_pic.set_valign(gtk::Align::Fill);
+            touch_live_pic.set_visible(false);
+            touch_live_pic.set_can_target(false);
+            touch_overlay.add_overlay(&touch_live_pic);
+
+            // Full-width panoramic built-in native Cairo renderer canvas
+            let touch_strip_native_da = DrawingArea::new();
+            touch_strip_native_da.set_hexpand(true);
+            touch_strip_native_da.set_vexpand(true);
+            touch_strip_native_da.set_halign(gtk::Align::Fill);
+            touch_strip_native_da.set_valign(gtk::Align::Fill);
+            touch_strip_native_da.set_visible(false);
+            touch_strip_native_da.set_can_target(false);
+            {
+                let nh_strip = self.native_host.clone();
+                let dkey_strip = self.active_device_key.clone();
+                touch_strip_native_da.set_draw_func(move |_area, cr, width, height| {
+                    if width <= 0 || height <= 0 {
+                        return;
+                    }
+                    if let Some(ref host) = *nh_strip.borrow() {
+                        let dkey = dkey_strip.borrow();
+                        let _ = host.render_slot_visual(
+                            &dkey,
+                            "touchscreen",
+                            cr,
+                            width as f64,
+                            height as f64,
+                        );
+                    }
+                });
+            }
+            touch_overlay.add_overlay(&touch_strip_native_da);
+
+            // Full-width drop target veil shown when hovering a Touch Strip action over the capsule
+            let touch_strip_drop_veil = Box::new(Orientation::Horizontal, 8);
+            touch_strip_drop_veil.add_css_class("deck-touch-strip-drop-veil");
+            touch_strip_drop_veil.set_hexpand(true);
+            touch_strip_drop_veil.set_vexpand(true);
+            touch_strip_drop_veil.set_halign(gtk::Align::Fill);
+            touch_strip_drop_veil.set_valign(gtk::Align::Fill);
+            touch_strip_drop_veil.set_visible(false);
+            touch_strip_drop_veil.set_can_target(false);
+            {
+                let inner_hint = Box::new(Orientation::Horizontal, 6);
+                inner_hint.set_halign(gtk::Align::Center);
+                inner_hint.set_valign(gtk::Align::Center);
+                inner_hint.set_hexpand(true);
+                inner_hint.set_vexpand(true);
+                inner_hint.set_can_target(false);
+                let plus_ico = gtk::Image::from_icon_name("list-add-symbolic");
+                plus_ico.set_pixel_size(18);
+                plus_ico.add_css_class("deck-drop-plus");
+                let lbl = Label::new(Some("Drop Touch Strip Action"));
+                lbl.add_css_class("deck-touch-strip-drop-label");
+                inner_hint.append(&plus_ico);
+                inner_hint.append(&lbl);
+                touch_strip_drop_veil.append(&inner_hint);
+            }
 
             let touch_capsule = Box::new(Orientation::Horizontal, 0);
             touch_capsule.set_homogeneous(true);
@@ -2012,6 +2110,22 @@ impl Canvas {
                     glib::Type::STRING,
                     gtk::gdk::DragAction::COPY | gtk::gdk::DragAction::MOVE,
                 );
+                {
+                    let drag_caps_acc = self.active_drag_caps.clone();
+                    let strip_active_acc = self.touch_strip_active.clone();
+                    let locked_seg_acc = self.is_page_locked.clone();
+                    drop_target.connect_accept(move |_target, _drop| {
+                        if locked_seg_acc.get() || strip_active_acc.get() {
+                            return false;
+                        }
+                        if let Some(caps) = drag_caps_acc.get() {
+                            if !caps.supports(crate::native_sdk::SlotSurface::Dial) {
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                }
                 let veil_enter = slot_drop_veil.clone();
                 let icon_enter = slot_drop_plus.clone();
                 let dial_hov_enter = dial_drop_hovered.get(slot_idx).cloned();
@@ -2161,36 +2275,119 @@ impl Canvas {
             }
 
             touch_overlay.add_overlay(&touch_capsule);
+            touch_overlay.add_overlay(&touch_strip_drop_veil);
 
             // Click controller on touch_overlay:
-            // "when the touchscreen is clicks, no matter where, the whole screen is selected as one whole button"
+            // Single-click selects Touchscreen panoramic; double-click when Touch Strip action is active sends software Touch Tap!
             let capsule_click = gtk::GestureClick::new();
             let on_capsule_click_ref = self.on_touch_capsule_clicked.clone();
-            capsule_click.connect_pressed(move |_g, _n, _x, _y| {
+            let on_strip_tap_ref = self.on_touch_strip_tapped.clone();
+            let strip_active_click = self.touch_strip_active.clone();
+            let overlay_for_click = touch_overlay.clone();
+            capsule_click.connect_pressed(move |_g, n_press, x, y| {
                 if let Some(ref cb) = *on_capsule_click_ref.borrow() {
                     cb();
                 }
+                if n_press == 2 && strip_active_click.get() {
+                    let w = (overlay_for_click.width() as f64).max(1.0);
+                    let h = (overlay_for_click.height() as f64).max(1.0);
+                    let nx = (x / w).clamp(0.0, 1.0);
+                    let ny = (y / h).clamp(0.0, 1.0);
+                    if let Some(ref tcb) = *on_strip_tap_ref.borrow() {
+                        tcb(nx, ny);
+                    }
+                }
             });
             touch_overlay.add_controller(capsule_click);
+            self.attach_slot_context_menu(
+                &touch_overlay,
+                crate::ui::inspector::InspectorTarget::Touchscreen,
+            );
 
-            // Drag and Drop Target for Actions dropped onto Touchscreen Panoramic
+            // Drag and Drop Target for Touch Strip Actions dropped onto Touchscreen Panoramic.
+            // Uses Capture phase + connect_accept so dragging a Touch Strip action over an existing
+            // or empty Touch Strip intercepts cleanly above the per-dial touch segments.
             let touch_drop = gtk::DropTarget::new(glib::Type::STRING, gtk::gdk::DragAction::COPY);
+            touch_drop.set_propagation_phase(gtk::PropagationPhase::Capture);
+            {
+                let locked_touch_acc = self.is_page_locked.clone();
+                let drag_caps_touch_acc = self.active_drag_caps.clone();
+                let drag_src_touch_acc = self.dragging_source.clone();
+                let strip_active_touch_acc = self.touch_strip_active.clone();
+                touch_drop.connect_accept(move |_target, _drop| {
+                    if locked_touch_acc.get() || drag_src_touch_acc.borrow().is_some() {
+                        return false;
+                    }
+                    let Some(caps) = drag_caps_touch_acc.get() else {
+                        return false;
+                    };
+                    caps.supports(crate::native_sdk::SlotSurface::Touchscreen)
+                        && (strip_active_touch_acc.get()
+                            || !caps.supports(crate::native_sdk::SlotSurface::Dial))
+                });
+            }
             let locked_touch_enter = self.is_page_locked.clone();
+            let drag_caps_touch_enter = self.active_drag_caps.clone();
+            let drag_src_touch_enter = self.dragging_source.clone();
+            let strip_veil_enter = touch_strip_drop_veil.clone();
             touch_drop.connect_enter(move |_target, _x, _y| {
                 if locked_touch_enter.get() {
+                    return gtk::gdk::DragAction::empty();
+                }
+                let src = *drag_src_touch_enter.borrow();
+                if src.is_some()
+                    || !can_accept_drag_on_target(
+                        drag_caps_touch_enter.get(),
+                        src,
+                        crate::ui::inspector::InspectorTarget::Touchscreen,
+                        None,
+                    )
+                {
+                    return gtk::gdk::DragAction::empty();
+                }
+                strip_veil_enter.set_visible(true);
+                gtk::gdk::DragAction::COPY
+            });
+            let locked_touch_motion = self.is_page_locked.clone();
+            let drag_caps_touch_motion = self.active_drag_caps.clone();
+            let drag_src_touch_motion = self.dragging_source.clone();
+            touch_drop.connect_motion(move |_target, _x, _y| {
+                if locked_touch_motion.get() {
+                    return gtk::gdk::DragAction::empty();
+                }
+                let src = *drag_src_touch_motion.borrow();
+                if src.is_some()
+                    || !can_accept_drag_on_target(
+                        drag_caps_touch_motion.get(),
+                        src,
+                        crate::ui::inspector::InspectorTarget::Touchscreen,
+                        None,
+                    )
+                {
                     gtk::gdk::DragAction::empty()
                 } else {
                     gtk::gdk::DragAction::COPY
                 }
             });
+            let strip_veil_leave = touch_strip_drop_veil.clone();
+            touch_drop.connect_leave(move |_target| {
+                strip_veil_leave.set_visible(false);
+            });
             let locked_touch_drop = self.is_page_locked.clone();
             let dropped_cb_touch = self.on_action_dropped.clone();
+            let drag_caps_touch_drop = self.active_drag_caps.clone();
+            let strip_veil_drop = touch_strip_drop_veil.clone();
             touch_drop.connect_drop(move |_target, value, _x, _y| {
+                strip_veil_drop.set_visible(false);
+                drag_caps_touch_drop.set(None);
                 if locked_touch_drop.get() {
                     return false;
                 }
                 if let Ok(json_str) = value.get::<String>() {
                     if let Ok(action) = serde_json::from_str::<crate::ui::sidebar::SelectedAction>(&json_str) {
+                        if !action.caps.supports(crate::native_sdk::SlotSurface::Touchscreen) {
+                            return false;
+                        }
                         if let Some(ref cb) = *dropped_cb_touch.borrow() {
                             cb(crate::ui::inspector::InspectorTarget::Touchscreen, action);
                             return true;
@@ -2211,6 +2408,9 @@ impl Canvas {
             *self.touch_overlay.borrow_mut() = Some(touch_overlay);
             *self.touch_sizer.borrow_mut() = Some(touch_sizer);
             *self.touch_wallpaper_pic.borrow_mut() = Some(touch_wallpaper_pic);
+            *self.touch_live_pic.borrow_mut() = Some(touch_live_pic);
+            *self.touch_strip_native_da.borrow_mut() = Some(touch_strip_native_da);
+            *self.touch_strip_drop_veil.borrow_mut() = Some(touch_strip_drop_veil);
         }
 
         // 2b. Stream Deck Plus (4 dials), Stream Deck Plus XL (6 dials), Stream Deck Studio (2 dials):
@@ -2260,6 +2460,10 @@ impl Canvas {
                     .get(dial_idx)
                     .cloned()
                     .unwrap_or_else(|| Rc::new(Cell::new(false)));
+                let is_highlighted_cell = dial_highlight_states
+                    .get(dial_idx)
+                    .cloned()
+                    .unwrap_or_else(|| Rc::new(Cell::new(false)));
 
                 // Drag and Drop Target for Sidebar Actions (COPY) & Canvas Move/Swap (MOVE) onto Rotary Dial
                 let dial_drop = gtk::DropTarget::new(
@@ -2274,9 +2478,10 @@ impl Canvas {
                 let drag_caps_enter = self.active_drag_caps.clone();
                 let dial_meta_enter = self.dial_drag_meta.clone();
                 let locked_dial_enter = self.is_page_locked.clone();
+                let strip_active_dial_enter = self.touch_strip_active.clone();
                 let d_enter = dial_idx;
                 dial_drop.connect_enter(move |_target, _x, _y| {
-                    if locked_dial_enter.get() {
+                    if locked_dial_enter.get() || strip_active_dial_enter.get() {
                         return gtk::gdk::DragAction::empty();
                     }
                     let src = *drag_state_enter.borrow();
@@ -2314,9 +2519,10 @@ impl Canvas {
                 let drag_caps_dial_motion = self.active_drag_caps.clone();
                 let dial_meta_dial_motion = self.dial_drag_meta.clone();
                 let locked_dial_motion = self.is_page_locked.clone();
+                let strip_active_dial_motion = self.touch_strip_active.clone();
                 let d_dial_motion = dial_idx;
                 dial_drop.connect_motion(move |_target, _x, _y| {
-                    if locked_dial_motion.get() {
+                    if locked_dial_motion.get() || strip_active_dial_motion.get() {
                         return gtk::gdk::DragAction::empty();
                     }
                     let src = *drag_state_dial_motion.borrow();
@@ -2354,6 +2560,7 @@ impl Canvas {
                 let da_drop_done = da.clone();
                 let touch_veil_done = touch_drop_veils.get(dial_idx).cloned();
                 let locked_dial_drop = self.is_page_locked.clone();
+                let strip_active_dial_drop = self.touch_strip_active.clone();
                 let d_num = dial_idx;
                 dial_drop.connect_drop(move |_target, value, _x, _y| {
                     drop_hov_done.set(false);
@@ -2361,7 +2568,7 @@ impl Canvas {
                     if let Some(ref veil) = touch_veil_done {
                         veil.set_visible(false);
                     }
-                    if locked_dial_drop.get() {
+                    if locked_dial_drop.get() || strip_active_dial_drop.get() {
                         return false;
                     }
                     let cur_caps = drag_caps_dial_drop.get();
@@ -2404,6 +2611,7 @@ impl Canvas {
                 let is_hovered_draw = is_hovered.clone();
                 let is_drop_draw = is_drop_hov.clone();
                 let is_pressed_draw = is_pressed_cell.clone();
+                let is_hl_draw = is_highlighted_cell.clone();
                 let d_idx = dial_idx;
 
                 crate::ui::theme::register_redraw_on_theme_change(&da);
@@ -2417,6 +2625,7 @@ impl Canvas {
                     let is_hov = is_hovered_draw.get();
                     let is_drop = is_drop_draw.get();
                     let is_pressed = is_pressed_draw.get();
+                    let is_hl = is_hl_draw.get();
                     let r = if is_pressed { base_r * 0.90 } else { base_r };
 
                     let (acc_r, acc_g, acc_b) = crate::ui::theme::accent_rgba();
@@ -2424,7 +2633,7 @@ impl Canvas {
                     let is_midnight = crate::ui::theme::is_midnight();
                     let is_dark = crate::ui::theme::is_dark();
 
-                    // 1. Outer circular glow ring (selection, drop hover, or physical press)
+                    // 1. Outer circular glow ring (selection, highlight, drop hover, or physical press)
                     if is_drop {
                         cr.set_source_rgba(acc_r, acc_g, acc_b, 0.48);
                         cr.set_line_width(7.0);
@@ -2433,6 +2642,11 @@ impl Canvas {
                     } else if is_pressed {
                         cr.set_source_rgba(br_r, br_g, br_b, 0.55);
                         cr.set_line_width(5.5);
+                        cr.arc(cx, cy, r + 2.0, 0.0, 2.0 * std::f64::consts::PI);
+                        let _ = cr.stroke();
+                    } else if is_hl {
+                        cr.set_source_rgba(br_r, br_g, br_b, 0.62);
+                        cr.set_line_width(6.5);
                         cr.arc(cx, cy, r + 2.0, 0.0, 2.0 * std::f64::consts::PI);
                         let _ = cr.stroke();
                     } else if is_sel {
@@ -2488,7 +2702,7 @@ impl Canvas {
                     }
 
                     // 3. Knob circular rim
-                    if is_drop || is_pressed {
+                    if is_drop || is_pressed || is_hl {
                         cr.set_source_rgba(br_r, br_g, br_b, 1.0);
                         cr.set_line_width(2.5);
                     } else if is_sel {
@@ -2701,6 +2915,26 @@ impl Canvas {
         *self.key_icons.borrow_mut() = key_icons;
         *self.dial_drop_hovered.borrow_mut() = dial_drop_hovered;
         *self.dial_pressed_states.borrow_mut() = dial_pressed_states;
+        *self.dial_highlight_states.borrow_mut() = dial_highlight_states;
+    }
+
+    pub fn set_touch_strip_tap_callback<F: Fn(f64, f64) + 'static>(&self, f: F) {
+        *self.on_touch_strip_tapped.borrow_mut() = Some(std::boxed::Box::new(f));
+    }
+
+    /// Highlights a specific set of rotary dials (e.g., when expanding Section A/B/C in a Touch Strip plugin).
+    pub fn set_highlighted_dials(&self, dials: &[usize]) {
+        let states = self.dial_highlight_states.borrow();
+        let das = self.dial_draw_areas.borrow();
+        for (i, cell) in states.iter().enumerate() {
+            let want = dials.contains(&i);
+            if cell.get() != want {
+                cell.set(want);
+                if let Some(da) = das.get(i) {
+                    da.queue_draw();
+                }
+            }
+        }
     }
 
     pub fn set_dial_rotate_callback<F: Fn(usize, i32) + 'static>(&self, f: F) {
@@ -3577,8 +3811,76 @@ impl Canvas {
                 touch_guards.resize(touch_segs.len(), None);
             }
 
-            // Layer 2 (Top): Dial Actions ALWAYS render on top of the Touch Strip wallpaper/background
-            {
+            // Layer 2 (Top): Exclusive Panoramic Touch Strip Action OR Per-Dial Actions
+            let has_touch_strip = page.has_touch_strip_action();
+            self.touch_strip_active.set(has_touch_strip);
+            if !same_page || !has_touch_strip {
+                self.set_highlighted_dials(&[]);
+            }
+            if let Some(ref tc) = *self.touch_capsule.borrow() {
+                tc.set_visible(!has_touch_strip);
+            }
+            if has_touch_strip {
+                if let Some(ref strip_act) = page.touchscreen_action {
+                    let is_native_strip = native_host_opt
+                        .as_ref()
+                        .map(|h| {
+                            h.is_native_plugin(&strip_act.plugin_id)
+                                && h.has_slot(&active_dkey, "touchscreen")
+                        })
+                        .unwrap_or(false);
+                    if let Some(ref nda) = *self.touch_strip_native_da.borrow() {
+                        nda.set_visible(is_native_strip);
+                        if is_native_strip {
+                            nda.queue_draw();
+                        }
+                    }
+                    if let Some(ref live_pic) = *self.touch_live_pic.borrow() {
+                        if is_native_strip {
+                            live_pic.set_visible(false);
+                            *self.touch_strip_visual_sig.borrow_mut() = Some("native".to_string());
+                            *self.touch_strip_live_guard.borrow_mut() = None;
+                        } else {
+                            let cur_guard = LiveFrameGuard {
+                                action_uuid: strip_act.uuid.clone(),
+                                current_state: strip_act.current_state,
+                                custom_icon_override: false,
+                                icon_path: None,
+                                icon_stamp: None,
+                                icon_name: strip_act.parameters.get("icon_name").cloned(),
+                                icon_scale: 100,
+                            };
+                            let keep_live = should_preserve_live_frame(
+                                same_page,
+                                self.touch_strip_visual_sig.borrow().as_deref(),
+                                self.touch_strip_live_guard.borrow().as_ref(),
+                                &cur_guard,
+                            );
+                            if !keep_live {
+                                *self.touch_strip_visual_sig.borrow_mut() = None;
+                                *self.touch_strip_rgba_buf.borrow_mut() = None;
+                                live_pic.set_paintable(Option::<&gtk::gdk::Paintable>::None);
+                                live_pic.set_visible(false);
+                                *self.touch_strip_live_guard.borrow_mut() = Some(cur_guard);
+                            }
+                        }
+                    }
+                }
+            } else {
+                if let Some(ref nda) = *self.touch_strip_native_da.borrow() {
+                    nda.set_visible(false);
+                }
+                if let Some(ref live_pic) = *self.touch_live_pic.borrow() {
+                    live_pic.set_paintable(Option::<&gtk::gdk::Paintable>::None);
+                    live_pic.set_visible(false);
+                }
+                *self.touch_strip_visual_sig.borrow_mut() = None;
+                *self.touch_strip_live_guard.borrow_mut() = None;
+                *self.touch_strip_rgba_buf.borrow_mut() = None;
+                self.set_highlighted_dials(&[]);
+            }
+
+            if !has_touch_strip {
                 let kind = *self.current_kind.borrow();
                 let btn_size = self.current_btn_size.get();
                 let spacing = match kind {
@@ -3768,9 +4070,83 @@ impl Canvas {
         width: u32,
         height: u32,
     ) -> Option<gtk::gdk::Texture> {
+        self.update_live_slot_frame_with_region(base_slot, rgba, width, height, None)
+    }
+
+    pub fn update_live_slot_frame_with_region(
+        &self,
+        base_slot: &str,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        region: Option<(u16, u16)>,
+    ) -> Option<gtk::gdk::Texture> {
         use gtk::prelude::Cast;
         let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
         if width == 0 || height == 0 || rgba.len() != expected {
+            return None;
+        }
+
+        if base_slot == "touchscreen" {
+            if let Some(ref nda) = *self.touch_strip_native_da.borrow() {
+                if nda.is_visible() {
+                    nda.set_visible(false);
+                }
+            }
+            if let Some(ref live_pic) = *self.touch_live_pic.borrow() {
+                let (tex_w, tex_h, tex_bytes) = if let Some((rx, ry)) = region {
+                    let mut buf_guard = self.touch_strip_rgba_buf.borrow_mut();
+                    let (tw, th) = self
+                        .current_kind
+                        .borrow()
+                        .touchscreen_size()
+                        .unwrap_or((800, 100));
+                    let entry = buf_guard.get_or_insert_with(|| {
+                        (tw, th, vec![0u8; (tw as usize) * (th as usize) * 4])
+                    });
+                    let (cw, ch, ref mut full) = *entry;
+                    let rx32 = (rx as u32).min(cw);
+                    let ry32 = (ry as u32).min(ch);
+                    let copy_w = width.min(cw.saturating_sub(rx32));
+                    let copy_h = height.min(ch.saturating_sub(ry32));
+                    for row in 0..copy_h {
+                        let src_off = (row * width * 4) as usize;
+                        let dst_off = (((ry32 + row) * cw + rx32) * 4) as usize;
+                        let len = (copy_w * 4) as usize;
+                        if src_off + len <= rgba.len() && dst_off + len <= full.len() {
+                            full[dst_off..dst_off + len].copy_from_slice(&rgba[src_off..src_off + len]);
+                        }
+                    }
+                    (cw, ch, glib::Bytes::from(&full[..]))
+                } else {
+                    *self.touch_strip_rgba_buf.borrow_mut() = Some((width, height, rgba.to_vec()));
+                    (width, height, glib::Bytes::from(rgba))
+                };
+
+                let texture: gtk::gdk::Texture = gtk::gdk::MemoryTexture::new(
+                    tex_w as i32,
+                    tex_h as i32,
+                    gtk::gdk::MemoryFormat::R8g8b8a8,
+                    &tex_bytes,
+                    (tex_w * 4) as usize,
+                )
+                .upcast();
+
+                let need_layout_setup =
+                    self.touch_strip_visual_sig.borrow().as_deref() != Some("__live_frame__");
+                if need_layout_setup {
+                    live_pic.set_content_fit(gtk::ContentFit::Fill);
+                    live_pic.set_halign(gtk::Align::Fill);
+                    live_pic.set_valign(gtk::Align::Fill);
+                    live_pic.set_size_request(-1, -1);
+                    *self.touch_strip_visual_sig.borrow_mut() = Some("__live_frame__".to_string());
+                }
+                live_pic.set_paintable(Some(&texture));
+                if !live_pic.is_visible() {
+                    live_pic.set_visible(true);
+                }
+                return Some(texture);
+            }
             return None;
         }
 
