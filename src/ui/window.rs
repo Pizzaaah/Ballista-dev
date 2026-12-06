@@ -2689,7 +2689,7 @@ impl MainWindow {
             let bridge_accent = plugin_manager.borrow().bridge.clone();
             let initial_accent = crate::ui::theme::accent_hex();
             bridge_accent.broadcast_accent_color(&initial_accent);
-            adw::StyleManager::default().connect_accent_color_rgba_notify(move |_| {
+            crate::ui::theme::connect_accent_color_notify(move || {
                 let hex = crate::ui::theme::accent_hex();
                 bridge_accent.broadcast_accent_color(&hex);
             });

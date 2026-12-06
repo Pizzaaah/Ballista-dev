@@ -37,6 +37,22 @@ pub fn register_redraw_on_theme_change(widget: &impl IsA<gtk::Widget>) {
     });
 }
 
+/// Fallback accent RGB (Adwaita Blue `#3584e4`) used on libadwaita 1.5 systems
+/// (e.g. Ubuntu 24.04 LTS / Linux Mint 22.x) where `AdwStyleManager::accent-color-rgba`
+/// is not available.
+const FALLBACK_ACCENT_RGB: (f64, f64, f64) = (0.208, 0.518, 0.894);
+
+/// Subscribe to live system accent color changes when running on libadwaita >= 1.6.
+/// Safely no-ops on libadwaita 1.5 systems where `accent-color-rgba` does not exist.
+pub fn connect_accent_color_notify<F: Fn() + 'static>(callback: F) {
+    let style_manager = adw::StyleManager::default();
+    if style_manager.find_property("accent-color-rgba").is_some() {
+        style_manager.connect_notify_local(Some("accent-color-rgba"), move |_, _| {
+            callback();
+        });
+    }
+}
+
 /// Initialize the base stylesheet and apply the persisted application theme at startup.
 pub fn init_theme() {
     if let Some(display) = gdk::Display::default() {
@@ -67,10 +83,10 @@ pub fn init_theme() {
     STYLE_WATCHED.with(|watched| {
         if !watched.get() {
             watched.set(true);
-            let style_manager = adw::StyleManager::default();
-            style_manager.connect_accent_color_rgba_notify(|_| {
+            connect_accent_color_notify(|| {
                 queue_registered_redraws();
             });
+            let style_manager = adw::StyleManager::default();
             style_manager.connect_dark_notify(|_| {
                 queue_registered_redraws();
             });
@@ -138,9 +154,15 @@ pub fn is_dark() -> bool {
 }
 
 /// Returns the live system accent color as normalized RGB `(0.0..=1.0, 0.0..=1.0, 0.0..=1.0)`.
+/// Queries `AdwStyleManager::accent-color-rgba` dynamically on libadwaita >= 1.6 and
+/// falls back to Adwaita Blue (`#3584e4`) on libadwaita 1.5.
 pub fn accent_rgba() -> (f64, f64, f64) {
-    let rgba = adw::StyleManager::default().accent_color_rgba();
-    (rgba.red() as f64, rgba.green() as f64, rgba.blue() as f64)
+    let style_manager = adw::StyleManager::default();
+    if style_manager.find_property("accent-color-rgba").is_some() {
+        let rgba: gdk::RGBA = style_manager.property("accent-color-rgba");
+        return (rgba.red() as f64, rgba.green() as f64, rgba.blue() as f64);
+    }
+    FALLBACK_ACCENT_RGB
 }
 
 /// Returns the live system/Ballista accent color as a `#RRGGBB` hex string (safe from any thread).

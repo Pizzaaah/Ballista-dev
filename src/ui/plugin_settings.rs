@@ -413,7 +413,9 @@ fn open_live_settings_dialog(
                     }
                     cr.set_expression(Some(&search_expr));
                     cr.set_enable_search(row.options.len() > 8);
-                    cr.set_search_match_mode(gtk::StringFilterMatchMode::Substring);
+                    if cr.find_property("search-match-mode").is_some() {
+                        cr.set_property("search-match-mode", gtk::StringFilterMatchMode::Substring);
+                    }
                     cr.set_model(Some(&model));
                     if row.selected < row.options.len() {
                         cr.set_selected(row.selected as u32);
