@@ -1,5 +1,10 @@
 # Changelogs
 
+## 0.1.17
+- Added **Inline Companion Controls** (`inline: true` on `BridgeConfigRow`, hard-capped at 1 inline companion per row) so plugins can place a trailing button or control directly beside a preceding row in the Property Inspector (e.g. `[ Available Devices ▾ ] [ Enable ]`) — and as an inline suffix button on Libadwaita rows in Global Plugin Settings and Multi-Action step dialogs — while keeping independent indices, sensitivity, and in-place live patching.
+- Fixed empty row titles (`title: ""`) in the Property Inspector leaving behind a stray `":"`, rendering a clean blank alignment spacer instead.
+- Added Libadwaita 1.5 build compatibility (Ubuntu 24.04 LTS / Linux Mint 22.x) with runtime detection for Libadwaita 1.6+ features.
+
 ## 0.1.16
 - Added full-width panoramic **Touch Strip action support** (`touch_strip` / `supports_touch_strip` surface capability with a dedicated **`TOUCH STRIP`** badge) for Stream Deck + (`800×100`) and Stream Deck + XL (`1200×100` with 90° CCW hardware transform), kept cleanly distinct from legacy per-dial touchscreen cards.
 - Implemented **Exclusive Dial Ownership**: assigning a panoramic Touch Strip action routes all physical dials, short/long touch taps, and optional swipe gestures (`Switch Pages`, `Disabled`, or `Send to Touch Strip Action`) exclusively to the Touch Strip action while preserving underlying per-dial actions and strip wallpapers non-destructively for instant restoration on removal.

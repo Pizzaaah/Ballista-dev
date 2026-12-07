@@ -546,6 +546,7 @@ pub fn make_row(index: usize, row_type: &str, title: &str) -> BridgeConfigRow {
         suggested: false,
         expanded: false,
         depth: 0,
+        inline: false,
     }
 }
 

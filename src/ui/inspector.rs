@@ -1477,11 +1477,8 @@ impl PropertyInspector {
                             let row_box = Box::new(Orientation::Horizontal, 10);
                             let mut subtitle_below: Option<Label> = None;
 
-                            let caption_text = if row.title().ends_with(':') {
-                                row.title().to_string()
-                            } else {
-                                format!("{}:", row.title())
-                            };
+                            let caption_text =
+                                crate::core::plugin_bridge::format_inspector_caption(row.title());
                             let caption = Label::new(Some(&caption_text));
                             caption.set_size_request(100, -1);
                             caption.set_xalign(0.0);
@@ -2096,6 +2093,8 @@ impl PropertyInspector {
             return;
         }
 
+        let inline_flags = crate::core::plugin_bridge::compute_inline_attachments(&visible_rows);
+
         // Smart in-place patch check: avoid destroying widgets (losing Entry focus / Scale drag!) when structure matches
         let can_patch = {
             let prev_slot = self.rendered_live_slot.borrow();
@@ -2110,6 +2109,7 @@ impl PropertyInspector {
                         && a.title == b.title
                         && a.depth == b.depth
                         && a.expanded == b.expanded
+                        && a.inline == b.inline
                         && (a.row_type != "SegmentedRow" || a.options == b.options)
                         && (a.row_type != "CalloutRow"
                             || (a.button_icon == b.button_icon && a.button_label == b.button_label))
@@ -2120,7 +2120,12 @@ impl PropertyInspector {
             self.is_live_syncing.set(true);
             let prev_rows = self.rendered_live_rows.borrow().clone();
             let widgets = self.rendered_live_widgets.borrow();
-            for ((prev, row), widget) in prev_rows.iter().zip(visible_rows.iter()).zip(widgets.iter()) {
+            for (((prev, row), widget), &is_inline) in prev_rows
+                .iter()
+                .zip(visible_rows.iter())
+                .zip(widgets.iter())
+                .zip(inline_flags.iter())
+            {
                 widget.set_sensitive(row.sensitive);
                 match row.row_type.as_str() {
                     "ComboRow" => {
@@ -2141,7 +2146,11 @@ impl PropertyInspector {
                             if sw.is_active() != row.active {
                                 sw.set_active(row.active);
                             }
-                            patch_row_subtitle(widget, &row.subtitle);
+                            if is_inline {
+                                sw.set_tooltip_text((!row.subtitle.is_empty()).then_some(row.subtitle.as_str()));
+                            } else {
+                                patch_row_subtitle(widget, &row.subtitle);
+                            }
                         }
                     }
                     "EntryRow" => {
@@ -2179,7 +2188,11 @@ impl PropertyInspector {
                             if prev.color != row.color {
                                 cb.set_rgba(&hex_to_rgba(&row.color));
                             }
-                            patch_row_subtitle(widget, &row.subtitle);
+                            if is_inline {
+                                cb.set_tooltip_text((!row.subtitle.is_empty()).then_some(row.subtitle.as_str()));
+                            } else {
+                                patch_row_subtitle(widget, &row.subtitle);
+                            }
                         }
                     }
                     "ButtonRow" => {
@@ -2189,10 +2202,16 @@ impl PropertyInspector {
                             }
                             if row.suggested {
                                 btn.add_css_class("suggested-action");
+                                btn.remove_css_class("flat");
                             } else {
                                 btn.remove_css_class("suggested-action");
+                                btn.add_css_class("flat");
                             }
-                            patch_row_subtitle(widget, &row.subtitle);
+                            if is_inline {
+                                btn.set_tooltip_text((!row.subtitle.is_empty()).then_some(row.subtitle.as_str()));
+                            } else {
+                                patch_row_subtitle(widget, &row.subtitle);
+                            }
                         }
                     }
                     "FontRow" => {
@@ -2201,7 +2220,11 @@ impl PropertyInspector {
                                 let fd = pango::FontDescription::from_string(&row.text);
                                 fb.set_font_desc(&fd);
                             }
-                            patch_row_subtitle(widget, &row.subtitle);
+                            if is_inline {
+                                fb.set_tooltip_text((!row.subtitle.is_empty()).then_some(row.subtitle.as_str()));
+                            } else {
+                                patch_row_subtitle(widget, &row.subtitle);
+                            }
                         }
                     }
                     "SegmentedRow" => {
@@ -2217,6 +2240,11 @@ impl PropertyInspector {
                                 }
                                 child = c.next_sibling();
                                 idx += 1;
+                            }
+                            if is_inline {
+                                seg_box.set_tooltip_text((!row.subtitle.is_empty()).then_some(row.subtitle.as_str()));
+                            } else {
+                                patch_row_subtitle(widget, &row.subtitle);
                             }
                         }
                     }
@@ -2254,11 +2282,14 @@ impl PropertyInspector {
         self.action_info_box.set_visible(false);
         self.is_live_syncing.set(true);
 
-        for row in &visible_rows {
+        let mut last_host_box: Option<Box> = None;
+
+        for (vis_idx, row) in visible_rows.iter().enumerate() {
             let slot_clone = slot.to_string();
             let row_idx = row.index;
 
             if row.row_type == "CalloutRow" {
+                last_host_box = None;
                 let card = Box::new(Orientation::Horizontal, 12);
                 card.add_css_class("inspector-callout-card");
                 card.set_hexpand(true);
@@ -2322,6 +2353,7 @@ impl PropertyInspector {
             }
 
             if row.row_type == "ExpanderRow" {
+                last_host_box = None;
                 let exp_btn = Button::new();
                 exp_btn.add_css_class("flat");
                 exp_btn.add_css_class("inspector-expander-row");
@@ -2386,6 +2418,7 @@ impl PropertyInspector {
             }
 
             if row.row_type == "SectionHeader" {
+                last_host_box = None;
                 let hdr = Label::new(Some(&row.title));
                 hdr.set_xalign(0.0);
                 hdr.add_css_class("inspector-section-header");
@@ -2397,24 +2430,38 @@ impl PropertyInspector {
                 continue;
             }
 
-            let row_box = Box::new(Orientation::Horizontal, 10);
-            if row.depth > 0 {
-                row_box.set_margin_start((row.depth as i32) * 14);
-            }
+            let is_inline = inline_flags[vis_idx];
+            let row_box = if is_inline {
+                last_host_box
+                    .clone()
+                    .unwrap_or_else(|| Box::new(Orientation::Horizontal, 10))
+            } else {
+                let b = Box::new(Orientation::Horizontal, 10);
+                if row.depth > 0 {
+                    b.set_margin_start((row.depth as i32) * 14);
+                }
+                b
+            };
             let mut subtitle_below: Option<Label> = None;
 
-            let caption_text = if row.title.ends_with(':') {
-                row.title.clone()
+            let caption_text = crate::core::plugin_bridge::format_inspector_caption(&row.title);
+            if is_inline {
+                if !caption_text.is_empty() {
+                    let inline_caption = Label::new(Some(&caption_text));
+                    inline_caption.set_margin_start(4);
+                    inline_caption.set_xalign(0.0);
+                    inline_caption.set_valign(gtk::Align::Center);
+                    row_box.append(&inline_caption);
+                }
             } else {
-                format!("{}:", row.title)
-            };
-            let caption = Label::new(Some(&caption_text));
-            caption.set_size_request(120, -1);
-            caption.set_xalign(0.0);
-            caption.set_wrap(true);
-            caption.set_wrap_mode(pango::WrapMode::WordChar);
-            caption.set_max_width_chars(18);
-            row_box.append(&caption);
+                let caption = Label::new(Some(&caption_text));
+                caption.set_size_request(120, -1);
+                caption.set_xalign(0.0);
+                caption.set_wrap(true);
+                caption.set_wrap_mode(pango::WrapMode::WordChar);
+                caption.set_max_width_chars(18);
+                row_box.append(&caption);
+            }
 
             let sync_flag = self.is_live_syncing.clone();
 
@@ -2428,8 +2475,8 @@ impl PropertyInspector {
                         "string",
                     );
                     let dd = DropDown::new(Some(model), Some(search_expr));
-                    dd.set_size_request(280, -1);
-                    apply_ellipsized_dropdown_factory(&dd, 30);
+                    dd.set_size_request(if is_inline { 160 } else { 280 }, -1);
+                    apply_ellipsized_dropdown_factory(&dd, if is_inline { 18 } else { 30 });
                     dd.set_enable_search(row.options.len() > 8);
                     dd.set_sensitive(row.sensitive);
                     if row.selected < row.options.len() {
@@ -2455,6 +2502,9 @@ impl PropertyInspector {
                     sw.set_active(row.active);
                     sw.set_valign(gtk::Align::Center);
                     sw.set_sensitive(row.sensitive);
+                    if is_inline && !row.subtitle.is_empty() {
+                        sw.set_tooltip_text(Some(&row.subtitle));
+                    }
 
                     let on_row_changed = self.on_config_row_changed.clone();
                     sw.connect_active_notify(move |s| {
@@ -2470,14 +2520,16 @@ impl PropertyInspector {
                     row_box.append(&sw);
                     self.rendered_live_widgets.borrow_mut().push(sw.upcast());
 
-                    subtitle_below = Some(make_row_subtitle_label(&row.subtitle));
+                    if !is_inline {
+                        subtitle_below = Some(make_row_subtitle_label(&row.subtitle));
+                    }
                 }
                 "EntryRow" => {
                     let entry = Entry::new();
                     entry.set_text(&row.text);
                     entry.set_editable(row.editable);
                     entry.set_sensitive(row.sensitive);
-                    entry.set_size_request(280, -1);
+                    entry.set_size_request(if is_inline { 160 } else { 280 }, -1);
 
                     let on_row_changed = self.on_config_row_changed.clone();
                     entry.connect_changed(move |e| {
@@ -2499,7 +2551,7 @@ impl PropertyInspector {
                     entry.set_show_peek_icon(true);
                     entry.set_editable(row.editable);
                     entry.set_sensitive(row.sensitive);
-                    entry.set_size_request(280, -1);
+                    entry.set_size_request(if is_inline { 160 } else { 280 }, -1);
 
                     let on_row_changed = self.on_config_row_changed.clone();
                     entry.connect_changed(move |e| {
@@ -2547,7 +2599,7 @@ impl PropertyInspector {
                     scale.set_value_pos(gtk::PositionType::Right);
                     scale.set_value(row.value);
                     scale.set_sensitive(row.sensitive);
-                    scale.set_size_request(280, -1);
+                    scale.set_size_request(if is_inline { 160 } else { 280 }, -1);
                     scale.set_valign(gtk::Align::Center);
 
                     let on_row_changed = self.on_config_row_changed.clone();
@@ -2570,6 +2622,9 @@ impl PropertyInspector {
                     color_btn.set_rgba(&hex_to_rgba(&row.color));
                     color_btn.set_valign(gtk::Align::Center);
                     color_btn.set_sensitive(row.sensitive);
+                    if is_inline && !row.subtitle.is_empty() {
+                        color_btn.set_tooltip_text(Some(&row.subtitle));
+                    }
 
                     let on_row_changed = self.on_config_row_changed.clone();
                     color_btn.connect_rgba_notify(move |cb_btn| {
@@ -2586,7 +2641,9 @@ impl PropertyInspector {
                     row_box.append(&color_btn);
                     self.rendered_live_widgets.borrow_mut().push(color_btn.upcast());
 
-                    subtitle_below = Some(make_row_subtitle_label(&row.subtitle));
+                    if !is_inline {
+                        subtitle_below = Some(make_row_subtitle_label(&row.subtitle));
+                    }
                 }
                 "ButtonRow" => {
                     let btn = if !row.button_label.is_empty() {
@@ -2603,6 +2660,9 @@ impl PropertyInspector {
                     } else {
                         btn.add_css_class("flat");
                     }
+                    if is_inline && !row.subtitle.is_empty() {
+                        btn.set_tooltip_text(Some(&row.subtitle));
+                    }
 
                     let on_btn = self.on_config_button_clicked.clone();
                     btn.connect_clicked(move |_| {
@@ -2614,7 +2674,9 @@ impl PropertyInspector {
                     row_box.append(&btn);
                     self.rendered_live_widgets.borrow_mut().push(btn.upcast());
 
-                    subtitle_below = Some(make_row_subtitle_label(&row.subtitle));
+                    if !is_inline {
+                        subtitle_below = Some(make_row_subtitle_label(&row.subtitle));
+                    }
                 }
                 "FontRow" => {
                     let fd_dialog = FontDialog::builder().title("Select Font").build();
@@ -2628,7 +2690,10 @@ impl PropertyInspector {
                     font_btn.set_use_font(false);
                     font_btn.set_use_size(false);
                     font_btn.set_sensitive(row.sensitive);
-                    font_btn.set_size_request(220, -1);
+                    font_btn.set_size_request(if is_inline { 140 } else { 220 }, -1);
+                    if is_inline && !row.subtitle.is_empty() {
+                        font_btn.set_tooltip_text(Some(&row.subtitle));
+                    }
 
                     let on_row_changed = self.on_config_row_changed.clone();
                     font_btn.connect_font_desc_notify(move |fb| {
@@ -2646,12 +2711,17 @@ impl PropertyInspector {
                     row_box.append(&font_btn);
                     self.rendered_live_widgets.borrow_mut().push(font_btn.upcast());
 
-                    subtitle_below = Some(make_row_subtitle_label(&row.subtitle));
+                    if !is_inline {
+                        subtitle_below = Some(make_row_subtitle_label(&row.subtitle));
+                    }
                 }
                 "SegmentedRow" => {
                     let seg_box = Box::new(Orientation::Horizontal, 0);
                     seg_box.add_css_class("linked");
                     seg_box.set_sensitive(row.sensitive);
+                    if is_inline && !row.subtitle.is_empty() {
+                        seg_box.set_tooltip_text(Some(&row.subtitle));
+                    }
                     let mut first_btn: Option<gtk::ToggleButton> = None;
                     for (opt_i, opt_label) in row.options.iter().enumerate() {
                         let tb = gtk::ToggleButton::with_label(opt_label);
@@ -2677,7 +2747,9 @@ impl PropertyInspector {
                     row_box.append(&seg_box);
                     self.rendered_live_widgets.borrow_mut().push(seg_box.upcast());
 
-                    subtitle_below = Some(make_row_subtitle_label(&row.subtitle));
+                    if !is_inline {
+                        subtitle_below = Some(make_row_subtitle_label(&row.subtitle));
+                    }
                 }
                 _ => {
                     let sub = Label::new(Some(&row.subtitle));
@@ -2692,13 +2764,19 @@ impl PropertyInspector {
                 }
             }
 
-            if let Some(sub_lbl) = subtitle_below {
-                let row_wrapper = Box::new(Orientation::Vertical, 3);
-                row_wrapper.append(&row_box);
-                row_wrapper.append(&sub_lbl);
-                self.dynamic_settings_box.append(&row_wrapper);
+            if !is_inline {
+                if let Some(sub_lbl) = subtitle_below {
+                    let row_wrapper = Box::new(Orientation::Vertical, 3);
+                    row_wrapper.append(&row_box);
+                    row_wrapper.append(&sub_lbl);
+                    self.dynamic_settings_box.append(&row_wrapper);
+                } else {
+                    self.dynamic_settings_box.append(&row_box);
+                }
+                last_host_box = Some(row_box);
             } else {
-                self.dynamic_settings_box.append(&row_box);
+                // Hard cap: at most 1 inline companion per row
+                last_host_box = None;
             }
         }
 

@@ -55,6 +55,46 @@ pub struct BridgeConfigRow {
     /// Optional nesting depth (0 = top-level, 1+ = nested inside an `ExpanderRow`).
     #[serde(default)]
     pub depth: u32,
+    /// Place this control inline to the right of the previous row (capped at 1 inline companion per row).
+    #[serde(default)]
+    pub inline: bool,
+}
+
+/// Formats an inspector left-column caption label without leaving a stray `":"` for empty titles.
+pub fn format_inspector_caption(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else if trimmed.ends_with(':') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}:")
+    }
+}
+
+/// Computes which visible rows attach inline to the right of the previous standard row.
+/// Hard-capped at 1 inline companion per row; structural rows (`CalloutRow`, `ExpanderRow`,
+/// `SectionHeader`) neither host nor attach inline.
+pub fn compute_inline_attachments(rows: &[BridgeConfigRow]) -> Vec<bool> {
+    let mut attached = Vec::with_capacity(rows.len());
+    let mut host_available = false;
+    for row in rows {
+        let is_structural = matches!(
+            row.row_type.as_str(),
+            "CalloutRow" | "ExpanderRow" | "SectionHeader"
+        );
+        if is_structural {
+            attached.push(false);
+            host_available = false;
+        } else if row.inline && host_available {
+            attached.push(true);
+            host_available = false;
+        } else {
+            attached.push(false);
+            host_available = true;
+        }
+    }
+    attached
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
@@ -1485,5 +1525,74 @@ mod tests {
         bridge.send_key_event("deck::key_1", true);
         bridge.destroy_action("deck::key_1");
         assert!(!bridge.key_hold_states.lock().unwrap().contains_key("deck::key_1"));
+    }
+
+    #[test]
+    fn inspector_caption_omits_colon_when_title_empty() {
+        assert_eq!(format_inspector_caption(""), "");
+        assert_eq!(format_inspector_caption("   "), "");
+        assert_eq!(format_inspector_caption("Available Devices"), "Available Devices:");
+        assert_eq!(format_inspector_caption("Available Devices:"), "Available Devices:");
+    }
+
+    #[test]
+    fn inline_config_rows_cap_at_single_companion_and_skip_structural_rows() {
+        let mk = |index: usize, row_type: &str, inline: bool| BridgeConfigRow {
+            index,
+            row_type: row_type.to_string(),
+            title: String::new(),
+            subtitle: String::new(),
+            visible: true,
+            sensitive: true,
+            editable: true,
+            options: Vec::new(),
+            selected: 0,
+            active: false,
+            text: String::new(),
+            value: 0.0,
+            min: 0.0,
+            max: 100.0,
+            step: 1.0,
+            digits: 0,
+            color: String::new(),
+            button_icon: String::new(),
+            button_label: String::new(),
+            suggested: false,
+            expanded: false,
+            depth: 0,
+            inline,
+        };
+
+        // ComboRow + inline Enable button + extra inline button (3rd item capped onto new row)
+        let rows = vec![
+            mk(0, "ComboRow", false),
+            mk(1, "ButtonRow", true),
+            mk(2, "ButtonRow", true),
+        ];
+        assert_eq!(compute_inline_attachments(&rows), vec![false, true, false]);
+
+        // Structural rows never host or attach inline; first row with inline=true falls back to standalone
+        let rows2 = vec![
+            mk(0, "ButtonRow", true),
+            mk(1, "ButtonRow", true),
+            mk(2, "SectionHeader", false),
+            mk(3, "ButtonRow", true),
+            mk(4, "ExpanderRow", true),
+            mk(5, "ButtonRow", true),
+        ];
+        assert_eq!(
+            compute_inline_attachments(&rows2),
+            vec![false, true, false, false, false, false]
+        );
+
+        // Serde backwards-compatibility: missing "inline" defaults to false, explicit true deserializes
+        let legacy_json = r#"{"index":0,"type":"ButtonRow","title":""}"#;
+        let legacy: BridgeConfigRow = serde_json::from_str(legacy_json).expect("legacy row");
+        assert!(!legacy.inline);
+
+        let inline_json = r#"{"index":1,"type":"ButtonRow","title":"","button_label":"Enable","inline":true}"#;
+        let inline_row: BridgeConfigRow = serde_json::from_str(inline_json).expect("inline row");
+        assert!(inline_row.inline);
+        assert_eq!(inline_row.button_label, "Enable");
     }
 }

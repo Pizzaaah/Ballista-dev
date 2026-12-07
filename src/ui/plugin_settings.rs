@@ -21,6 +21,37 @@ enum SettingsDialogTarget {
     ActionSlot { virtual_slot: String },
 }
 
+enum HostSettingsRow {
+    Action(ActionRow),
+    Entry(EntryRow),
+}
+
+impl HostSettingsRow {
+    fn add_suffix(&self, widget: &impl IsA<gtk::Widget>) {
+        match self {
+            Self::Action(row) => row.add_suffix(widget),
+            Self::Entry(row) => row.add_suffix(widget),
+        }
+    }
+}
+
+/// In Adwaita `PreferencesGroup` modals, an inline `ButtonRow` attaches cleanly as a suffix
+/// onto the preceding row (capped at 1 inline suffix per row).
+fn compute_inline_suffix_buttons(rows: &[BridgeConfigRow]) -> Vec<bool> {
+    let mut flags = Vec::with_capacity(rows.len());
+    let mut host_available = false;
+    for row in rows {
+        if row.inline && row.row_type == "ButtonRow" && host_available {
+            flags.push(true);
+            host_available = false;
+        } else {
+            flags.push(false);
+            host_available = true;
+        }
+    }
+    flags
+}
+
 pub fn open_plugin_settings_dialog(
     parent: &impl IsA<gtk::Window>,
     plugin_id: &str,
@@ -191,6 +222,7 @@ fn open_live_settings_dialog(
 
     let render_rows = Rc::new(move |rows: &[BridgeConfigRow]| {
         let visible_rows: Vec<BridgeConfigRow> = rows.iter().filter(|r| r.visible).cloned().collect();
+        let inline_flags = compute_inline_suffix_buttons(&visible_rows);
 
         // Check if we can update in-place without destroying focused text entries / buttons
         let can_patch = {
@@ -200,14 +232,21 @@ fn open_live_settings_dialog(
                 && widgets.len() == visible_rows.len()
                 && !visible_rows.is_empty()
                 && prev.iter().zip(visible_rows.iter()).all(|(a, b)| {
-                    a.index == b.index && a.row_type == b.row_type && a.title == b.title
+                    a.index == b.index
+                        && a.row_type == b.row_type
+                        && a.title == b.title
+                        && a.inline == b.inline
                 })
         };
 
         if can_patch {
             syncing_ref.set(true);
             let widgets = rendered_widgets_ref.borrow();
-            for (row, widget) in visible_rows.iter().zip(widgets.iter()) {
+            for ((row, widget), &is_inline) in visible_rows
+                .iter()
+                .zip(widgets.iter())
+                .zip(inline_flags.iter())
+            {
                 widget.set_sensitive(row.sensitive);
                 match row.row_type.as_str() {
                     "EntryRow" => {
@@ -282,7 +321,9 @@ fn open_live_settings_dialog(
                             } else {
                                 btn.remove_css_class("suggested-action");
                             }
-                            if let Some(ar) = btn
+                            if is_inline {
+                                btn.set_tooltip_text((!row.subtitle.is_empty()).then_some(row.subtitle.as_str()));
+                            } else if let Some(ar) = btn
                                 .ancestor(ActionRow::static_type())
                                 .and_then(|w| w.downcast::<ActionRow>().ok())
                             {
@@ -324,8 +365,10 @@ fn open_live_settings_dialog(
         group.set_description(Some(&group_desc_str));
 
         syncing_ref.set(true);
+        let mut last_host_row: Option<HostSettingsRow> = None;
 
-        for row in &visible_rows {
+        for (vis_idx, row) in visible_rows.iter().enumerate() {
+            let is_inline = inline_flags[vis_idx];
             let tgt_cb = target_render.clone();
             let row_idx = row.index;
             let pm_cb = pm_render.clone();
@@ -350,6 +393,7 @@ fn open_live_settings_dialog(
                     });
 
                     group.add(&er);
+                    last_host_row = Some(HostSettingsRow::Entry(er.clone()));
                     rendered_widgets_ref.borrow_mut().push(er.upcast());
                 }
                 "PasswordRow" => {
@@ -368,6 +412,7 @@ fn open_live_settings_dialog(
                     });
 
                     group.add(&pr);
+                    last_host_row = Some(HostSettingsRow::Entry(pr.clone().upcast::<EntryRow>()));
                     rendered_widgets_ref.borrow_mut().push(pr.upcast());
                 }
                 "SwitchRow" => {
@@ -396,6 +441,7 @@ fn open_live_settings_dialog(
                     });
 
                     group.add(&sr);
+                    last_host_row = Some(HostSettingsRow::Action(sr.clone().upcast::<ActionRow>()));
                     rendered_widgets_ref.borrow_mut().push(sr.upcast());
                 }
                 "ComboRow" => {
@@ -439,6 +485,7 @@ fn open_live_settings_dialog(
                     });
 
                     group.add(&cr);
+                    last_host_row = Some(HostSettingsRow::Action(cr.clone().upcast::<ActionRow>()));
                     rendered_widgets_ref.borrow_mut().push(cr.upcast());
                 }
                 "SpinRow" => {
@@ -469,6 +516,7 @@ fn open_live_settings_dialog(
                     });
 
                     group.add(&sp);
+                    last_host_row = Some(HostSettingsRow::Action(sp.clone().upcast::<ActionRow>()));
                     rendered_widgets_ref.borrow_mut().push(sp.upcast());
                 }
                 "ScaleRow" => {
@@ -505,6 +553,7 @@ fn open_live_settings_dialog(
 
                     ar.add_suffix(&scale);
                     group.add(&ar);
+                    last_host_row = Some(HostSettingsRow::Action(ar));
                     rendered_widgets_ref.borrow_mut().push(scale.upcast());
                 }
                 "ColorRow" => {
@@ -529,15 +578,10 @@ fn open_live_settings_dialog(
 
                     ar.add_suffix(&cb);
                     group.add(&ar);
+                    last_host_row = Some(HostSettingsRow::Action(ar));
                     rendered_widgets_ref.borrow_mut().push(cb.upcast());
                 }
                 "ButtonRow" => {
-                    let ar = ActionRow::new();
-                    ar.set_title(&glib::markup_escape_text(&row.title));
-                    if !row.subtitle.is_empty() {
-                        ar.set_subtitle(&glib::markup_escape_text(&row.subtitle));
-                    }
-
                     let btn = if !row.button_label.is_empty() {
                         Button::with_label(&row.button_label)
                     } else if !row.button_icon.is_empty() {
@@ -555,8 +599,25 @@ fn open_live_settings_dialog(
                         send_btn(&pm_cb, &tgt_cb, row_idx);
                     });
 
+                    if is_inline {
+                        if let Some(host) = last_host_row.take() {
+                            if !row.subtitle.is_empty() {
+                                btn.set_tooltip_text(Some(&row.subtitle));
+                            }
+                            host.add_suffix(&btn);
+                            rendered_widgets_ref.borrow_mut().push(btn.upcast());
+                            continue;
+                        }
+                    }
+
+                    let ar = ActionRow::new();
+                    ar.set_title(&glib::markup_escape_text(&row.title));
+                    if !row.subtitle.is_empty() {
+                        ar.set_subtitle(&glib::markup_escape_text(&row.subtitle));
+                    }
                     ar.add_suffix(&btn);
                     group.add(&ar);
+                    last_host_row = Some(HostSettingsRow::Action(ar));
                     rendered_widgets_ref.borrow_mut().push(btn.upcast());
                 }
                 _ => {
@@ -566,6 +627,7 @@ fn open_live_settings_dialog(
                         ar.set_subtitle(&glib::markup_escape_text(&row.subtitle));
                     }
                     group.add(&ar);
+                    last_host_row = Some(HostSettingsRow::Action(ar.clone()));
                     rendered_widgets_ref.borrow_mut().push(ar.upcast());
                 }
             }
