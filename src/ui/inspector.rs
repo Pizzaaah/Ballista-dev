@@ -1784,8 +1784,8 @@ impl PropertyInspector {
                 self.preview_icon.set_visible(false);
             } else if let Some(icon) = icon_path {
                 if std::path::Path::new(icon).exists() {
-                    if icon.to_lowercase().ends_with(".gif") {
-                        if let Some(texture) = crate::ui::canvas::create_rounded_texture(icon, icon_w, icon_h, 10.0, true) {
+                    if crate::core::animation::GifAnimation::is_animated_media(icon) {
+                        if let Some(texture) = crate::ui::canvas::create_rounded_texture(icon, icon_w, icon_h, radius, true) {
                             self.preview_icon.set_paintable(Some(&texture));
                         }
 
@@ -1847,9 +1847,11 @@ impl PropertyInspector {
                         });
 
                         let path_clone = icon.to_string();
-                        let dim = icon_w as u32;
+                        let rw = icon_w as u32;
+                        let rh = icon_h as u32;
+                        let r_clone = radius;
                         std::thread::spawn(move || {
-                            if let Some(raw_frames) = crate::core::animation::GifAnimation::load_key_gif_raw(&path_clone, dim, 10.0) {
+                            if let Some(raw_frames) = crate::core::animation::GifAnimation::load_rect_animation_raw(&path_clone, rw, rh, r_clone) {
                                 let _ = sender.send_blocking(raw_frames);
                             }
                         });

@@ -3577,7 +3577,7 @@ impl Canvas {
                                     icon.set_size_request(-1, -1);
 
                                     if let Some(path) = icon_path {
-                                        if path.to_lowercase().ends_with(".gif") && std::path::Path::new(path).exists() {
+                                        if crate::core::animation::GifAnimation::is_animated_media(path) {
                                             // 1. Immediately show first frame with zero UI hitch
                                             if let Some(texture) = create_rounded_texture(path, icon_sz, icon_sz, 11.0, true) {
                                                 icon.set_paintable(Some(&texture));
@@ -3768,8 +3768,83 @@ impl Canvas {
                         let wp_sig = Some(format!("{path}:{:?}:{inner_w}x{inner_h}", file_content_stamp(path)));
 
                         if *self.touch_wallpaper_sig.borrow() != wp_sig {
-                            if path.to_lowercase().ends_with(".gif") {
-                                pic.set_filename(Some(path));
+                            if let Some(src) = self.active_ui_animations.borrow_mut().remove(&usize::MAX) {
+                                src.remove();
+                            }
+                            if crate::core::animation::GifAnimation::is_animated_media(path) {
+                                if let Some(texture) = create_rounded_texture(path, inner_w, inner_h, 11.0, false) {
+                                    pic.set_paintable(Some(&texture));
+                                } else {
+                                    pic.set_filename(Some(path));
+                                }
+
+                                let (sender, receiver) =
+                                    async_channel::bounded::<Vec<crate::core::animation::RawGifFrame>>(1);
+                                let pic_clone = pic.clone();
+                                let active_anims = self.active_ui_animations.clone();
+                                let sig_check = self.touch_wallpaper_sig.clone();
+                                let expected_sig = wp_sig.clone();
+
+                                glib::spawn_future_local(async move {
+                                    if let Ok(raw_frames) = receiver.recv().await {
+                                        if *sig_check.borrow() != expected_sig {
+                                            return;
+                                        }
+                                        if raw_frames.len() > 1 {
+                                            use gtk::prelude::Cast;
+                                            let mut textures: Vec<(gtk::gdk::Texture, u32)> =
+                                                Vec::with_capacity(raw_frames.len());
+                                            for f in raw_frames {
+                                                let bytes = glib::Bytes::from_owned(f.rgba);
+                                                let texture = gtk::gdk::MemoryTexture::new(
+                                                    f.width as i32,
+                                                    f.height as i32,
+                                                    gtk::gdk::MemoryFormat::R8g8b8a8,
+                                                    &bytes,
+                                                    (f.width * 4) as usize,
+                                                );
+                                                textures.push((texture.upcast(), f.delay_ms));
+                                            }
+                                            let frames_rc = std::rc::Rc::new(textures);
+                                            let frame_idx = std::rc::Rc::new(std::cell::Cell::new(0usize));
+                                            let delay = frames_rc[0].1.max(40);
+                                            let pic_anim = pic_clone.clone();
+                                            let frames_anim = frames_rc.clone();
+                                            let idx_anim = frame_idx.clone();
+                                            let source_id = glib::timeout_add_local(
+                                                std::time::Duration::from_millis(delay as u64),
+                                                move || {
+                                                    if !pic_anim.is_mapped() {
+                                                        return glib::ControlFlow::Continue;
+                                                    }
+                                                    let next_i = (idx_anim.get() + 1) % frames_anim.len();
+                                                    idx_anim.set(next_i);
+                                                    pic_anim.set_paintable(Some(&frames_anim[next_i].0));
+                                                    glib::ControlFlow::Continue
+                                                },
+                                            );
+                                            if let Some(old) = active_anims.borrow_mut().insert(usize::MAX, source_id) {
+                                                old.remove();
+                                            }
+                                        }
+                                    }
+                                });
+
+                                let path_clone = path.to_string();
+                                let rw = inner_w as u32;
+                                let rh = inner_h as u32;
+                                std::thread::spawn(move || {
+                                    if let Some(raw_frames) =
+                                        crate::core::animation::GifAnimation::load_rect_animation_raw(
+                                            &path_clone,
+                                            rw,
+                                            rh,
+                                            11.0,
+                                        )
+                                    {
+                                        let _ = sender.send_blocking(raw_frames);
+                                    }
+                                });
                             } else if let Some(texture) = create_rounded_texture(path, inner_w, inner_h, 11.0, false) {
                                 pic.set_paintable(Some(&texture));
                             } else if let Ok(pb) = gdk_pixbuf::Pixbuf::from_file_at_scale(path, inner_w, inner_h, false) {
@@ -3782,10 +3857,16 @@ impl Canvas {
                         }
                         pic.set_visible(true);
                     } else {
+                        if let Some(src) = self.active_ui_animations.borrow_mut().remove(&usize::MAX) {
+                            src.remove();
+                        }
                         *self.touch_wallpaper_sig.borrow_mut() = None;
                         pic.set_visible(false);
                     }
                 } else {
+                    if let Some(src) = self.active_ui_animations.borrow_mut().remove(&usize::MAX) {
+                        src.remove();
+                    }
                     *self.touch_wallpaper_sig.borrow_mut() = None;
                     pic.set_visible(false);
                 }

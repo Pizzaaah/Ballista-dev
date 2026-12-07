@@ -2,7 +2,7 @@
 
 <h2 align="center"><strong>NOTICE: EARLY STAGES OF DEVELOPMENT</strong></h2>
 
-**Ballista** is a fast, modern, native Linux companion studio and hardware engine for **Elgato Stream Deck** devices, built in **Rust** with **GTK4** and **Libadwaita**. It delivers full multi-device control across all **17 official Elgato Stream Deck USB Product IDs** alongside native **Elgato Network Dock (CORA LAN)** discovery, interactive rotary dials, full-width panoramic **Touch Strip actions**, live **30 FPS & animated GIF** rendering, dynamic themes, a built-in **4-stage self-updater**, and the integrated **Ballista Market** plugin store.
+**Ballista** is a fast, modern, native Linux companion studio and hardware engine for **Elgato Stream Deck** devices, built in **Rust** with **GTK4** and **Libadwaita**. It delivers full multi-device control across all **17 official Elgato Stream Deck USB Product IDs** alongside native **Elgato Network Dock (CORA LAN)** discovery, interactive rotary dials, full-width panoramic **Touch Strip actions**, live **30 FPS frames, host-driven transitions & animated GIF/WebP/APNG** rendering, dynamic themes, a built-in **4-stage self-updater**, and the integrated **Ballista Market** plugin store.
 
 Ballista features a dual-runtime plugin architecture: run zero-overhead **Ballista Native** Rust plugins alongside existing **StreamController** Python plugins via a standalone compatibility bridge — with no external StreamController installation required.
 
@@ -64,11 +64,11 @@ Ballista communicates directly with Stream Deck hardware over two native transpo
 - **Zero-Bloat Native Performance**: Compiled Rust binary (`lto = "thin"`) using GTK4, Libadwaita, Cairo, and Pango for instantaneous UI responsiveness and low idle memory footprint.
 - **Drag-and-Drop Action Assignment & Surface Guards**: Drag actions from the searchable sidebar directly onto LCD keys, rotary dials, or the full-width Touch Strip with live capability-checked drop veils (`KEY`, `DIAL`, `TOUCH STRIP`).
 - **Cross-Device Copy, Paste & Keyboard Shortcuts**: Right-click context menus and shortcuts (`Ctrl+C`, `Ctrl+V`, `Delete` / `BackSpace`, `Ctrl+F`, `Escape`, `Ctrl+,`) work seamlessly across any connected Stream Deck, profile, page, or nested folder — including deep-cloning full multi-page folder trees and regenerating isolated Multi-Action step IDs.
-- **Live Canvas Preview**: Every LCD key, animated GIF, live `SetFrame` animation, marquee label, per-dial card, and panoramic Touch Strip mirrors physical hardware state in real time.
+- **Live Canvas Preview**: Every LCD key, animated GIF/WebP/APNG, live `SetFrame` animation, host-driven transition, marquee label, per-dial card, and panoramic Touch Strip mirrors physical hardware state in real time.
 
-#### 2. Icon Animations, 30 FPS Live Frames & Rich Typography
-- **Animated GIF Icons & Touch Strip Wallpapers**: Plays multi-frame animated `.gif` files (up to 240 frames) natively on LCD keys, Stream Deck + / + XL Touch Strip wallpapers, multi-state actions, Multi-Action `"Use Action Icon"` steps, and **Ballista Store** screenshot galleries — pre-encoded per device format with instant cleanup on page switch or sleep.
-- **30 FPS Zero-Disk Live Animations (`SetFrame`)**: Plugins stream live VU meters, audio spectrum visualizers, animated status gauges, and panoramic Touch Strip dashboards directly into Ballista's hardware pipeline with zero disk writes, off-main-thread decoding, FNV-1a hardware JPEG frame caching, alpha compositing over custom key colors or sliced Touch Strip wallpapers, and persistent user label overlays.
+#### 2. Icon Animations, 30 FPS Live Frames, Host Transitions & Rich Typography
+- **Animated GIF, WebP & APNG Icons & Touch Strip Wallpapers**: Plays multi-frame animated `.gif`, `.webp`, `.apng`, and animated `.png` files (up to 240 frames) natively on LCD keys, Stream Deck + / + XL Touch Strip wallpapers, multi-state actions, Multi-Action `"Use Action Icon"` steps, and **Ballista Store** screenshot galleries — pre-encoded per device format with alpha-over-black compositing and instant cleanup on page switch or sleep.
+- **30 FPS Live Frames & Host-Driven Transitions (`SetFrame` / `SetMedia`)**: Plugins stream live VU meters, audio spectrum visualizers, animated status gauges, and panoramic Touch Strip dashboards directly into Ballista's hardware pipeline with zero disk writes, off-main-thread decoding, FNV-1a hardware JPEG frame caching, alpha compositing over custom key colors or sliced Touch Strip wallpapers, persistent user label overlays, and 10 built-in host-driven transitions (`crossfade`, `slide_*`, `pop`, `flip_x`/`y`, `wipe_*`) composited at 60 FPS on Studio Canvas and ~30 FPS on hardware.
 - **Independent Top / Center / Bottom Labels & Multi-Line `Enter` Support**: Configure **Top**, **Center**, and **Bottom** label slots completely independently (text, visibility eye toggle, font family, font size, and color) with a compact auto-growing multi-line text input and smooth per-line horizontal marquee scrolling (only overflowing lines scroll while short lines stay anchored).
 - **Full Static Image Format Support & Multi-State Protection**: Renders PNG, JPEG, WebP, BMP, and SVG icons with customizable scaling, custom background colors, and per-state custom icon override protection for toggle actions.
 
@@ -79,13 +79,14 @@ Ballista communicates directly with Stream Deck hardware over two native transpo
 - **Rich Collapsible Inspector Controls**: Supports nested `ExpanderRow` sections, native GTK4 `FontRow` font pickers, `#RRGGBBAA` color pickers, `SegmentedRow`, `CalloutRow`, and native GTK4 file pickers (`RequestFilePicker`) for complex dashboards like **TouchPulse**.
 
 #### 4. Dual-Runtime Plugin Engine & Built-In Ballista Market
-- **Ballista Native Plugins (Rust)**: Zero-overhead compiled binaries communicating over newline-delimited JSONL with full key hold detection, multi-state support, live system accent sync (`theme_changed`), 30 FPS `SetFrame` rendering, panoramic Touch Strips, and **live hot-restarting** when updated from the Store.
+- **Ballista Native Plugins (Rust)**: Zero-overhead compiled binaries communicating over newline-delimited JSONL with full key hold detection, multi-state support, live system accent sync (`theme_changed`), device grid/resolution metadata, `device_sleep` lifecycle notifications, 30 FPS `SetFrame` rendering, host-driven transitions, panoramic Touch Strips, and **live hot-restarting** when updated from the Store.
 - **StreamController Compatibility Bridge**: Self-contained Python virtual environment (`~/.local/share/ballista/venv`) that runs StreamController plugins — including panoramic Touch Strip plugins like **TouchPulse** and smart-home plugins like **Govee Controller** — out of the box with no StreamController installation required.
 - **One-Click Ballista Market & Local Sideloading**: Browse Spotlight banners, filter by category, preview PNG/WebP/animated GIF screenshot lightboxes, receive automatic Store update badges, or sideload local `.zip` archives via **Install Local**.
 
 #### 5. Built-In Core Action Suite
-Out of the box, Ballista includes 10 native built-in actions with consistent monochrome symbolic sidebar icons:
-- **System Metrics** (CPU, RAM, GPU, VRAM, and temperature telemetry with auto heat-color indicators)
+Out of the box, Ballista includes 11 native built-in actions with consistent monochrome symbolic sidebar icons:
+- **System Metrics** (CPU, RAM, GPU, VRAM, temperature telemetry with auto heat-color indicators, and **System Uptime** with boot timestamp)
+- **Calendar** (cross-DE live schedule widget supporting GNOME/EDS D-Bus, KDE Plasma Akonadi/`konsolekalendar`, and universal `.ics`/URL feeds with paged key carousels, vertical-scrolling dial cards, and 60 FPS spring-physics animations)
 - **Run Command** (execute shell commands and scripts)
 - **Clock** (live digital time and date display)
 - **Media** (MPRIS playback, volume dials, toggleable `Show Track Info`, and smart **Auto-Stitching `2×2` & `3×3` Pure Album Art Grids** governed by a top-left Master Key)
@@ -106,7 +107,7 @@ Out of the box, Ballista includes 10 native built-in actions with consistent mon
 
 ### System Requirements & Dependencies
 
-Ballista requires a modern Linux distribution with **GTK 4 (>= 4.10)**, **Libadwaita (>= 1.6)**, **libusb 1.0**, **Rust/Cargo** (for building from source), and **Python 3** (for the standalone StreamController compatibility bridge).
+Ballista requires a modern Linux distribution with **GTK 4 (>= 4.10)**, **Libadwaita (>= 1.5)**, **libusb 1.0**, **Rust/Cargo** (for building from source), and **Python 3** (for the standalone StreamController compatibility bridge).
 
 #### Distribution Package Commands
 

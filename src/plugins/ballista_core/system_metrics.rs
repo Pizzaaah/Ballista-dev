@@ -11,7 +11,6 @@ use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const BASE_METRIC_OPTIONS: &[&str] = &["CPU Usage", "RAM Usage", "CPU Temperature", "Disk Usage (/)"];
 const ALL_METRIC_OPTIONS: &[&str] = &[
     "CPU Usage",
     "RAM Usage",
@@ -20,7 +19,11 @@ const ALL_METRIC_OPTIONS: &[&str] = &[
     "GPU Usage",
     "GPU VRAM",
     "GPU Temperature",
+    "System Uptime",
 ];
+const BASE_METRIC_IDS: &[usize] = &[0, 1, 2, 3, 7];
+const ALL_METRIC_IDS: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7];
+const UPTIME_METRIC_ID: usize = 7;
 const STYLE_OPTIONS: &[&str] = &["Percentage", "Live Graph", "Radial Gauge"];
 const REFRESH_OPTIONS: &[&str] = &["0.5s", "1s", "2s", "5s"];
 const MAX_HISTORY: usize = 64;
@@ -29,12 +32,20 @@ fn is_gpu_metric(metric_idx: usize) -> bool {
     (4..=6).contains(&metric_idx)
 }
 
-fn metric_options_for(has_gpu: bool) -> &'static [&'static str] {
+fn is_uptime_metric(metric_idx: usize) -> bool {
+    metric_idx == UPTIME_METRIC_ID
+}
+
+fn available_metric_ids(has_gpu: bool) -> &'static [usize] {
     if has_gpu {
-        ALL_METRIC_OPTIONS
+        ALL_METRIC_IDS
     } else {
-        BASE_METRIC_OPTIONS
+        BASE_METRIC_IDS
     }
+}
+
+fn metric_label_for_id(metric_id: usize) -> &'static str {
+    ALL_METRIC_OPTIONS.get(metric_id).copied().unwrap_or("CPU Usage")
 }
 
 #[derive(Debug, Clone)]
@@ -335,8 +346,10 @@ impl SystemMetricsAction {
             } else {
                 0 // Fall back to CPU Usage if GPU telemetry is unavailable on this host
             }
+        } else if configured < ALL_METRIC_OPTIONS.len() {
+            configured
         } else {
-            configured.min(BASE_METRIC_OPTIONS.len() - 1)
+            0
         }
     }
 
@@ -464,7 +477,7 @@ impl SystemMetricsAction {
                     self.detail_label.clear();
                 }
             }
-            _ => {
+            6 => {
                 // GPU Temperature (°C)
                 self.sub_label = "GPU TEMP".to_string();
                 if let Some(gpu) = GpuMonitor::global().sample_for(&self.gpu_id) {
@@ -480,6 +493,19 @@ impl SystemMetricsAction {
                 } else {
                     self.current_pct = 0.0;
                     self.display_value = "--°C".to_string();
+                    self.detail_label.clear();
+                }
+            }
+            _ => {
+                // System Uptime from /proc/uptime (fallback: libc::sysinfo)
+                self.sub_label = "UPTIME".to_string();
+                self.current_pct = 0.0;
+                if let Some(secs) = read_system_uptime_secs() {
+                    let (primary, secondary) = format_uptime_readout(secs);
+                    self.display_value = primary;
+                    self.detail_label = secondary;
+                } else {
+                    self.display_value = "N/A".to_string();
                     self.detail_label.clear();
                 }
             }
@@ -499,12 +525,15 @@ impl SystemMetricsAction {
             3 => "DISK",
             4 => "GPU",
             5 => "VRAM",
-            _ => "GPU °C",
+            6 => "GPU °C",
+            _ => "UPTIME",
         }
     }
 
     fn active_rgb(&self) -> (f64, f64, f64) {
-        if self.auto_heat {
+        if is_uptime_metric(self.metric_idx) {
+            (0.133, 0.773, 0.369) // #22c55e — matches healthy metrics across the deck
+        } else if self.auto_heat {
             if self.current_pct >= 85.0 {
                 (0.937, 0.267, 0.267) // #ef4444 red
             } else if self.current_pct >= 60.0 {
@@ -524,6 +553,56 @@ impl SystemMetricsAction {
         let pad_x = 10.0;
         let dot_y = h - 7.5;
 
+        if is_uptime_metric(self.metric_idx) {
+            // Dedicated clean widescreen System Uptime card
+            let bar_w = 3.5;
+            draw_pill(cr, pad_x, 12.0, bar_w, h - 28.0, 2.0);
+            cr.set_source_rgba(ar, ag, ab, 0.95);
+            let _ = cr.fill();
+
+            let tx = pad_x + 12.0;
+            let tw = (w - tx - pad_x).max(40.0);
+            draw_cairo_text(
+                cr,
+                "UPTIME",
+                tx,
+                11.0,
+                (h * 0.135).clamp(9.5, 13.5),
+                (ar, ag, ab),
+                true,
+                pango::Alignment::Left,
+                tw,
+            );
+            let val_sz = if self.display_value.chars().count() > 7 {
+                (h * 0.27).clamp(16.0, 26.0)
+            } else {
+                (h * 0.32).clamp(18.0, 30.0)
+            };
+            draw_cairo_text(
+                cr,
+                &self.display_value,
+                tx,
+                h * 0.30,
+                val_sz,
+                (1.0, 1.0, 1.0),
+                true,
+                pango::Alignment::Left,
+                tw,
+            );
+            if !self.detail_label.is_empty() {
+                draw_cairo_text(
+                    cr,
+                    &self.detail_label,
+                    tx,
+                    h * 0.67,
+                    (h * 0.125).clamp(9.0, 12.5),
+                    (0.70, 0.72, 0.80),
+                    false,
+                    pango::Alignment::Left,
+                    tw,
+                );
+            }
+        } else {
         match self.style_idx {
             2 => {
                 // Widescreen Radial Gauge Left + Rich Telemetry Right
@@ -756,15 +835,21 @@ impl SystemMetricsAction {
                 }
             }
         }
+        }
 
-        // Bottom metric pager dots (rotate dial to switch CPU / RAM / TEMP / DISK [/ GPU])
-        let dot_count = metric_options_for(GpuMonitor::global().has_gpu()).len();
-        let dot_gap = if dot_count > 4 { 8.5 } else { 10.0 };
+        // Bottom metric pager dots (rotate dial to switch CPU / RAM / TEMP / DISK [/ GPU] / UPTIME)
+        let avail_ids = available_metric_ids(GpuMonitor::global().has_gpu());
+        let dot_count = avail_ids.len();
+        let active_pos = avail_ids
+            .iter()
+            .position(|&id| id == self.metric_idx)
+            .unwrap_or(0);
+        let dot_gap = if dot_count > 5 { 8.0 } else { 10.0 };
         let total_dots_w = (dot_count.saturating_sub(1)) as f64 * dot_gap;
         let start_dx = (w - total_dots_w) / 2.0;
         for i in 0..dot_count {
             let dx = start_dx + i as f64 * dot_gap;
-            if i == self.metric_idx {
+            if i == active_pos {
                 cr.set_source_rgba(ar, ag, ab, 0.98);
                 cr.arc(dx, dot_y, 2.7, 0.0, 2.0 * std::f64::consts::PI);
             } else {
@@ -792,6 +877,11 @@ impl BallistaAction for SystemMetricsAction {
     }
 
     fn on_key_down(&mut self, ctx: &mut ActionContext) {
+        if is_uptime_metric(self.metric_idx) {
+            self.sample();
+            ctx.mark_dirty();
+            return;
+        }
         self.style_idx = (self.style_idx + 1) % STYLE_OPTIONS.len();
         ctx.set_setting("style", json!(self.style_idx));
         ctx.push(HostCommand::RefreshConfigRows);
@@ -814,8 +904,14 @@ impl BallistaAction for SystemMetricsAction {
             }
         }
         self.last_rotate_switch = Some(now);
-        let n = metric_options_for(GpuMonitor::global().has_gpu()).len() as i32;
-        let next = (self.metric_idx as i32 + if delta > 0 { 1 } else { -1 }).rem_euclid(n) as usize;
+        let avail_ids = available_metric_ids(GpuMonitor::global().has_gpu());
+        let cur_pos = avail_ids
+            .iter()
+            .position(|&id| id == self.metric_idx)
+            .unwrap_or(0) as i32;
+        let next_pos = (cur_pos + if delta > 0 { 1 } else { -1 })
+            .rem_euclid(avail_ids.len() as i32) as usize;
+        let next = avail_ids[next_pos];
         self.configured_metric_idx = next;
         self.metric_idx = next;
         self.history.clear();
@@ -861,10 +957,10 @@ impl BallistaAction for SystemMetricsAction {
 
         self.sample();
 
-        // Live Graph mode (style_idx == 1) scrolls history on every tick; Percentage & Radial Gauge
-        // modes skip redundant Cairo renders + USB writes when the visible readout hasn't changed.
+        // Live Graph mode (style_idx == 1) scrolls history on every tick; Percentage, Radial Gauge,
+        // and Uptime modes skip redundant Cairo renders + USB writes when the visible readout hasn't changed.
         let visual_changed = forced_dirty
-            || self.style_idx == 1
+            || (self.style_idx == 1 && !is_uptime_metric(self.metric_idx))
             || self.display_value != prev_val
             || self.sub_label != prev_sub
             || self.detail_label != prev_detail
@@ -883,7 +979,9 @@ impl BallistaAction for SystemMetricsAction {
         match row_idx {
             0 => {
                 if let Some(sel) = change.selected {
-                    ctx.set_setting("metric", json!(sel));
+                    let avail = available_metric_ids(GpuMonitor::global().has_gpu());
+                    let metric_id = avail.get(sel).copied().unwrap_or(0);
+                    ctx.set_setting("metric", json!(metric_id));
                 }
             }
             1 => {
@@ -949,6 +1047,65 @@ impl BallistaAction for SystemMetricsAction {
         let min_d = w.min(h).max(24.0);
 
         let metric_short = self.metric_short_label();
+
+        if is_uptime_metric(self.metric_idx) {
+            let pad_x = (w * 0.10).max(6.0);
+            let tag_sz = (min_d * 0.145).clamp(9.0, 15.0);
+            draw_cairo_text(
+                cr,
+                "UPTIME",
+                4.0,
+                (h * 0.10).max(5.0),
+                tag_sz,
+                (ar, ag, ab),
+                true,
+                pango::Alignment::Center,
+                w - 8.0,
+            );
+
+            let val_sz = if self.display_value.chars().count() > 6 {
+                (min_d * 0.21).clamp(11.0, 24.0)
+            } else {
+                (min_d * 0.25).clamp(12.0, 28.0)
+            };
+            draw_cairo_text(
+                cr,
+                &self.display_value,
+                4.0,
+                (h * 0.43) - val_sz * 0.62,
+                val_sz,
+                (1.0, 1.0, 1.0),
+                true,
+                pango::Alignment::Center,
+                w - 8.0,
+            );
+
+            let bar_h = (min_d * 0.065).clamp(4.0, 7.0);
+            let bar_y = h - bar_h - (h * 0.11).max(6.0);
+            let bar_w = (w - pad_x * 2.0).max(16.0);
+
+            if !self.detail_label.is_empty() {
+                let sub_sz = (min_d * 0.105).clamp(8.0, 11.5);
+                let sub_y = (bar_y - sub_sz - (h * 0.075).max(5.0)).max(h * 0.56);
+                draw_cairo_text(
+                    cr,
+                    &self.detail_label,
+                    4.0,
+                    sub_y,
+                    sub_sz,
+                    (0.72, 0.74, 0.82),
+                    false,
+                    pango::Alignment::Center,
+                    w - 8.0,
+                );
+            }
+
+            draw_pill(cr, pad_x, bar_y, bar_w, bar_h, bar_h / 2.0);
+            cr.set_source_rgba(ar, ag, ab, 0.92);
+            let _ = cr.fill();
+
+            return true;
+        }
 
         match self.style_idx {
             1 => {
@@ -1172,6 +1329,7 @@ pub fn draw_cairo_text(
     cr.set_source_rgb(rgb.0, rgb.1, rgb.2);
     cr.move_to(x, y);
     pc::show_layout(cr, &layout);
+    cr.new_path();
 }
 
 pub fn parse_hex(hex: &str) -> Option<(f64, f64, f64)> {
@@ -1296,17 +1454,81 @@ fn read_disk_usage(path: &str) -> Option<(f64, f64, f64)> {
     Some((used_bytes / gb, total_bytes / gb, pct))
 }
 
+fn read_system_uptime_secs() -> Option<u64> {
+    if let Ok(content) = fs::read_to_string("/proc/uptime") {
+        if let Some(first) = content.split_whitespace().next() {
+            if let Ok(secs) = first.parse::<f64>() {
+                if secs.is_finite() && secs >= 0.0 {
+                    return Some(secs as u64);
+                }
+            }
+        }
+    }
+    let mut info: libc::sysinfo = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::sysinfo(&mut info) };
+    if rc == 0 && info.uptime >= 0 {
+        Some(info.uptime as u64)
+    } else {
+        None
+    }
+}
+
+fn format_uptime_readout(secs: u64) -> (String, String) {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    let rem_s = secs % 60;
+
+    let primary = if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {mins:02}m")
+    } else if mins > 0 {
+        format!("{mins}m")
+    } else {
+        format!("{rem_s}s")
+    };
+
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    let boot_ts = now.saturating_sub(secs as i64);
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&boot_ts, &mut tm) };
+    const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let wday = WDAYS.get(tm.tm_wday as usize).copied().unwrap_or("");
+    let secondary = if days > 0 {
+        format!("Up {wday} {:02}:{:02}", tm.tm_hour, tm.tm_min)
+    } else if hours > 0 {
+        format!("Since {:02}:{:02}", tm.tm_hour, tm.tm_min)
+    } else if mins > 0 {
+        format!("{mins}m {rem_s:02}s")
+    } else {
+        "Just booted".to_string()
+    };
+
+    (primary, secondary)
+}
+
 pub(crate) fn build_config_rows_with_gpus(
     ctx: &ConfigContext,
     gpus: &[GpuSample],
 ) -> Vec<BridgeConfigRow> {
     let def_style = SystemMetricsAction::default_style_for(ctx.surface);
     let has_gpu = !gpus.is_empty();
-    let metric_opts = metric_options_for(has_gpu);
+    let avail_ids = available_metric_ids(has_gpu);
+    let saved_metric_id = ctx.get_usize("metric", 0);
+    let selected_pos = avail_ids
+        .iter()
+        .position(|&id| id == saved_metric_id)
+        .unwrap_or(0);
+    let active_metric_id = avail_ids[selected_pos];
+    let is_uptime = is_uptime_metric(active_metric_id);
 
     let mut r0 = make_row(0, "ComboRow", "Metric");
-    r0.options = metric_opts.iter().map(|s| s.to_string()).collect();
-    r0.selected = ctx.get_usize("metric", 0).min(r0.options.len() - 1);
+    r0.options = avail_ids
+        .iter()
+        .map(|&id| metric_label_for_id(id).to_string())
+        .collect();
+    r0.selected = selected_pos;
 
     let mut rows = vec![r0];
 
@@ -1329,13 +1551,14 @@ pub(crate) fn build_config_rows_with_gpus(
         let mut r_gpu = make_row(5, "ComboRow", "GPU Device");
         r_gpu.options = gpu_opts;
         r_gpu.selected = gpu_sel;
-        r_gpu.visible = is_gpu_metric(rows[0].selected);
+        r_gpu.visible = is_gpu_metric(active_metric_id);
         rows.push(r_gpu);
     }
 
     let mut r1 = make_row(1, "ComboRow", "Display Style");
     r1.options = STYLE_OPTIONS.iter().map(|s| s.to_string()).collect();
     r1.selected = ctx.get_usize("style", def_style).min(r1.options.len() - 1);
+    r1.visible = !is_uptime;
 
     let mut r2 = make_row(2, "ComboRow", "Refresh Interval");
     r2.options = REFRESH_OPTIONS.iter().map(|s| s.to_string()).collect();
@@ -1343,10 +1566,11 @@ pub(crate) fn build_config_rows_with_gpus(
 
     let mut r3 = make_row(3, "SwitchRow", "Auto Heat Color");
     r3.active = ctx.get_bool("auto_heat", true);
+    r3.visible = !is_uptime;
 
     let mut r4 = make_row(4, "ColorRow", "Accent Color");
     r4.color = ctx.get_str("accent_color", "#9146ff");
-    r4.visible = !r3.active;
+    r4.visible = !is_uptime && !r3.active;
 
     rows.push(r1);
     rows.push(r2);
@@ -1356,9 +1580,9 @@ pub(crate) fn build_config_rows_with_gpus(
     if ctx.surface == SlotSurface::Dial {
         let mut r_info = make_row(6, "ActionRow", "Dial Controls");
         r_info.subtitle = if has_gpu {
-            "Rotate: Switch Metric (CPU / RAM / Temp / Disk / GPU) · Press: Cycle View".into()
+            "Rotate: Switch Metric (CPU / RAM / Temp / Disk / GPU / Uptime) · Press: Cycle View".into()
         } else {
-            "Rotate: Switch Metric (CPU / RAM / Temp / Disk) · Press: Cycle View".into()
+            "Rotate: Switch Metric (CPU / RAM / Temp / Disk / Uptime) · Press: Cycle View".into()
         };
         rows.push(r_info);
     }
@@ -2067,13 +2291,14 @@ mod tests {
             }
         }
 
-        // 0 GPUs: GPU metrics completely hidden, no GPU Device row
+        // 0 GPUs: GPU metrics completely hidden, System Uptime preserved at end, no GPU Device row
         let empty_settings = HashMap::new();
         let rows_no_gpu = build_config_rows_with_gpus(&make_ctx(&empty_settings, &profiles), &[]);
-        assert_eq!(rows_no_gpu[0].options.len(), 4);
+        assert_eq!(rows_no_gpu[0].options.len(), 5);
+        assert_eq!(rows_no_gpu[0].options[4], "System Uptime");
         assert!(!rows_no_gpu.iter().any(|r| r.title == "GPU Device"));
 
-        // 1 GPU: 7 metric options exposed, GPU Device row stays hidden (primary auto-selected)
+        // 1 GPU: 8 metric options exposed (GPU metrics keep logical IDs 4..=6, Uptime at 7)
         let gpu_a = GpuSample {
             id: "drm:card1".into(),
             pci_slot: Some("0000:12:00.0".into()),
@@ -2089,11 +2314,21 @@ mod tests {
         gpu_metric_settings.insert("metric".into(), json!(4));
         let rows_one_gpu =
             build_config_rows_with_gpus(&make_ctx(&gpu_metric_settings, &profiles), &[gpu_a.clone()]);
-        assert_eq!(rows_one_gpu[0].options.len(), 7);
+        assert_eq!(rows_one_gpu[0].options.len(), 8);
         assert_eq!(rows_one_gpu[0].options[4], "GPU Usage");
         assert_eq!(rows_one_gpu[0].options[5], "GPU VRAM");
         assert_eq!(rows_one_gpu[0].options[6], "GPU Temperature");
+        assert_eq!(rows_one_gpu[0].options[7], "System Uptime");
         assert!(!rows_one_gpu.iter().any(|r| r.title == "GPU Device"));
+
+        // System Uptime (logical ID 7) selects cleanly on both GPU and non-GPU systems and hides style/heat/accent rows
+        let mut uptime_settings = HashMap::new();
+        uptime_settings.insert("metric".into(), json!(7));
+        let rows_uptime_no_gpu = build_config_rows_with_gpus(&make_ctx(&uptime_settings, &profiles), &[]);
+        assert_eq!(rows_uptime_no_gpu[0].selected, 4);
+        assert!(!rows_uptime_no_gpu.iter().find(|r| r.title == "Display Style").unwrap().visible);
+        assert!(!rows_uptime_no_gpu.iter().find(|r| r.title == "Auto Heat Color").unwrap().visible);
+        assert!(!rows_uptime_no_gpu.iter().find(|r| r.title == "Accent Color").unwrap().visible);
 
         // 2 GPUs: GPU Device row hidden when CPU metric selected, visible when GPU metric selected
         let gpu_b = GpuSample {
@@ -2134,7 +2369,7 @@ mod tests {
         let dial_surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 200, 100).unwrap();
         let dial_cr = cairo::Context::new(&dial_surface).unwrap();
 
-        for metric in 4..=6 {
+        for metric in [4, 5, 6, 7] {
             for style in 0..=2 {
                 let mut act = SystemMetricsAction::new();
                 act.metric_idx = metric;
@@ -2145,5 +2380,14 @@ mod tests {
                 assert!(act.render_visual_for_surface(&dial_cr, 200.0, 100.0, SlotSurface::Dial));
             }
         }
+    }
+
+    #[test]
+    fn uptime_readout_formats_seconds_minutes_hours_and_days() {
+        assert_eq!(format_uptime_readout(42).0, "42s");
+        assert_eq!(format_uptime_readout(15 * 60 + 5).0, "15m");
+        assert_eq!(format_uptime_readout(6 * 3600 + 7 * 60).0, "6h 07m");
+        assert_eq!(format_uptime_readout(4 * 86_400 + 12 * 3600 + 30 * 60).0, "4d 12h");
+        assert!(read_system_uptime_secs().is_some());
     }
 }

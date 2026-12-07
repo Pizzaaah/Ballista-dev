@@ -724,9 +724,33 @@ impl NativePluginHost {
         (Vec::new(), None)
     }
 
+    /// Returns `true` when any mounted native action currently requests a fast tick cadence
+    /// (< 150 ms), such as during smooth 60 FPS transition animations or live VU metering.
+    pub fn wants_fast_tick(&self) -> bool {
+        let guard = self.inner.lock().unwrap();
+        guard.decks.values().any(|rt| {
+            rt.instances.values().any(|inst| {
+                inst.action
+                    .tick_interval()
+                    .map(|iv| iv < std::time::Duration::from_millis(150))
+                    .unwrap_or(false)
+            })
+        })
+    }
+
     /// Runs `on_tick` for every active native instance across ALL connected devices
     /// whose `tick_interval()` has elapsed. Returns `(device_key, slot, commands)`.
     pub fn tick_due(&self) -> Vec<(String, String, Vec<HostCommand>)> {
+        // Small 2ms jitter tolerance on fast (<=50ms) intervals prevents timer phase aliasing
+        // from skipping every other animation frame when GTK wakes 0.2ms early.
+        let is_due = |elapsed: std::time::Duration, iv: std::time::Duration| -> bool {
+            if iv <= std::time::Duration::from_millis(50) {
+                elapsed + std::time::Duration::from_millis(2) >= iv
+            } else {
+                elapsed >= iv
+            }
+        };
+
         let mut guard = self.inner.lock().unwrap();
         let now = Instant::now();
 
@@ -735,7 +759,7 @@ impl NativePluginHost {
             rt.instances.values().any(|inst| {
                 inst.action
                     .tick_interval()
-                    .map(|iv| now.duration_since(inst.last_tick) >= iv)
+                    .map(|iv| is_due(now.duration_since(inst.last_tick), iv))
                     .unwrap_or(false)
             })
         });
@@ -750,7 +774,7 @@ impl NativePluginHost {
             let deck_has_due = rt.instances.values().any(|inst| {
                 inst.action
                     .tick_interval()
-                    .map(|iv| now.duration_since(inst.last_tick) >= iv)
+                    .map(|iv| is_due(now.duration_since(inst.last_tick), iv))
                     .unwrap_or(false)
             });
             if !deck_has_due {
@@ -759,7 +783,7 @@ impl NativePluginHost {
             let deck = rt.deck.clone();
             for (slot, inst) in rt.instances.iter_mut() {
                 if let Some(interval) = inst.action.tick_interval() {
-                    if now.duration_since(inst.last_tick) >= interval {
+                    if is_due(now.duration_since(inst.last_tick), interval) {
                         inst.last_tick = now;
                         let mut ctx = ActionContext::with_decks(
                             slot,

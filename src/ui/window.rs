@@ -55,6 +55,22 @@ impl VirtualStepVisual {
     }
 }
 
+struct ActiveSlotTransition {
+    dkey: String,
+    base_slot: String,
+    kind: crate::core::animation::TransitionKind,
+    start: std::time::Instant,
+    duration_ms: u32,
+    width: u32,
+    height: u32,
+    prev_rgba: std::sync::Arc<Vec<u8>>,
+    next_rgba: std::sync::Arc<Vec<u8>>,
+    action_uuid: String,
+    slot_appearance: KeyAppearance,
+    last_hw_push: Option<std::time::Instant>,
+    finalize_media_sync: bool,
+}
+
 thread_local! {
     /// Tracks the last rendered `(icon_path, icon_scale, file_content_stamp)` per scoped bridge slot
     /// (`"{device_key}::{slot}"`) so unchanged `SetMedia` echoes on page switches become true no-ops,
@@ -63,9 +79,39 @@ thread_local! {
         RefCell::new(HashMap::new());
     /// Caches the latest visual output (`SetMedia`, `SetBackgroundColor`, and live `DecodedFrame`)
     /// per virtual Multi-Action bridge slot (`"{device_key}::ma_{parent_slot}_{step_id}"`) so toggling
-    /// "Use Action Icon" mirrors static, animated `.gif`, and live-frame plugin icons immediately.
+    /// "Use Action Icon" mirrors static, animated `.gif`/`.webp`/`.apng`, and live-frame plugin icons immediately.
     static MULTI_VIRTUAL_VISUALS: RefCell<HashMap<String, VirtualStepVisual>> =
         RefCell::new(HashMap::new());
+    /// Latest full-slot RGBA8888 frame per scoped bridge slot (`"{device_key}::{base_slot}"`),
+    /// used as the starting frame for host-driven `set_frame` and `set_media` transitions.
+    static LAST_SLOT_RGBA: RefCell<HashMap<String, (std::sync::Arc<Vec<u8>>, u32, u32)>> =
+        RefCell::new(HashMap::new());
+    /// Active host-driven slot transitions driven at 60 FPS on Studio Canvas and ~30 FPS on hardware.
+    static ACTIVE_SLOT_TRANSITIONS: RefCell<HashMap<String, ActiveSlotTransition>> =
+        RefCell::new(HashMap::new());
+}
+
+fn clear_slot_transition(scoped_slot: &str) {
+    ACTIVE_SLOT_TRANSITIONS.with(|m| {
+        m.borrow_mut().remove(scoped_slot);
+    });
+    LAST_SLOT_RGBA.with(|m| {
+        m.borrow_mut().remove(scoped_slot);
+    });
+}
+
+fn clear_device_slot_transitions(device_key: &str) {
+    let prefix = format!("{device_key}::");
+    ACTIVE_SLOT_TRANSITIONS.with(|m| {
+        m.borrow_mut().retain(|k, _| !k.starts_with(&prefix));
+    });
+    LAST_SLOT_RGBA.with(|m| {
+        m.borrow_mut().retain(|k, _| !k.starts_with(&prefix));
+    });
+}
+
+fn clear_all_slot_transitions() {
+    ACTIVE_SLOT_TRANSITIONS.with(|m| m.borrow_mut().clear());
 }
 
 // Holds graceful exit callbacks so the updater modal can cleanly shut down or restart Ballista.
@@ -804,6 +850,9 @@ impl MainWindow {
         > = Rc::new(RefCell::new(HashMap::new()));
         let (multi_ui_tx, multi_ui_rx) =
             async_channel::unbounded::<(String, String, MultiActionStep)>();
+        let (fast_tick_tx, fast_tick_rx) = async_channel::bounded::<()>(1);
+        let last_hw_slot_sync: Rc<RefCell<HashMap<String, std::time::Instant>>> =
+            Rc::new(RefCell::new(HashMap::new()));
 
         let dispatch_native: NativeCommandDispatcher = {
             let prof_nat = profile.clone();
@@ -825,6 +874,8 @@ impl MainWindow {
             let stale_nat = gui_stale_while_hidden.clone();
             let hidden_frames_nat = hidden_live_frames.clone();
             let multi_tx = multi_ui_tx.clone();
+            let fast_tx_nat = fast_tick_tx.clone();
+            let last_hw_sync_nat = last_hw_slot_sync.clone();
 
             Rc::new(move |device_key, slot, cmds, updated_settings| {
                 let target = parse_slot_target(&slot);
@@ -1422,9 +1473,17 @@ impl MainWindow {
                                 WindowState::mutate_debounced(move |ws| {
                                     ws.set_brightness_for(&skey_save, next_b);
                                 });
-                                sleep_nat.borrow_mut().insert(skey.clone(), next_b == 0);
+                                let was_sleeping = sleep_nat.borrow().get(&skey).copied().unwrap_or(false);
+                                let now_sleeping = next_b == 0;
+                                sleep_nat.borrow_mut().insert(skey.clone(), now_sleeping);
                                 nh_nat.set_current_brightness(&skey, next_b);
                                 let _ = hw_nat.borrow().set_brightness(&dev.dev_path, next_b);
+                                if was_sleeping != now_sleeping {
+                                    if now_sleeping {
+                                        clear_device_slot_transitions(&skey);
+                                    }
+                                    pm_nat.borrow().bridge.send_device_sleep(&skey, now_sleeping);
+                                }
                             }
                         }
                         HostCommand::ToggleSleep => {
@@ -1438,10 +1497,13 @@ impl MainWindow {
                                     let restored = ws.brightness_for(&skey).max(10);
                                     nh_nat.set_current_brightness(&skey, restored);
                                     let _ = hw_nat.borrow().set_brightness(&dev.dev_path, restored);
+                                    pm_nat.borrow().bridge.send_device_sleep(&skey, false);
                                 } else {
                                     sleep_nat.borrow_mut().insert(skey.clone(), true);
+                                    clear_device_slot_transitions(&skey);
                                     nh_nat.set_current_brightness(&skey, 0);
                                     let _ = hw_nat.borrow().set_brightness(&dev.dev_path, 0);
+                                    pm_nat.borrow().bridge.send_device_sleep(&skey, true);
                                 }
                             }
                         }
@@ -1729,14 +1791,38 @@ impl MainWindow {
                         }
                     }
                     if !is_deck_sleeping && !sys_sleep_nat.get() {
-                        if let (Some(dev), Some(dev_prof)) = (target_dev.as_ref(), read_dev_profile()) {
-                            hw_nat.borrow().sync_single_slot(
-                                &dev.dev_path,
-                                &device_key,
-                                dev.kind,
-                                &dev_prof,
-                                &slot,
-                            );
+                        // Decouple 60 FPS Studio Canvas redraws from physical USB HID cadence (~30 FPS)
+                        // during active fast animations so USB packets never backlog; final settled
+                        // frames (`!wants_fast_tick`) always upload immediately.
+                        let is_animating = nh_nat.wants_fast_tick();
+                        let hw_key = format!("{device_key}::{slot}");
+                        let now_hw = std::time::Instant::now();
+                        let allow_hw = if !is_animating {
+                            last_hw_sync_nat.borrow_mut().insert(hw_key, now_hw);
+                            true
+                        } else {
+                            let mut map = last_hw_sync_nat.borrow_mut();
+                            let due = map
+                                .get(&hw_key)
+                                .map(|t| now_hw.duration_since(*t) >= std::time::Duration::from_millis(32))
+                                .unwrap_or(true);
+                            if due {
+                                map.insert(hw_key, now_hw);
+                            }
+                            due
+                        };
+                        if allow_hw {
+                            if let (Some(dev), Some(dev_prof)) =
+                                (target_dev.as_ref(), read_dev_profile())
+                            {
+                                hw_nat.borrow().sync_single_slot(
+                                    &dev.dev_path,
+                                    &device_key,
+                                    dev.kind,
+                                    &dev_prof,
+                                    &slot,
+                                );
+                            }
                         }
                     }
                 } else if need_full_hw_sync && !is_deck_sleeping && !sys_sleep_nat.get() {
@@ -1748,6 +1834,10 @@ impl MainWindow {
                             &dev_prof,
                         );
                     }
+                }
+
+                if nh_nat.wants_fast_tick() {
+                    let _ = fast_tx_nat.try_send(());
                 }
 
                 if let Some(sel_slot) = select_slot_after {
@@ -1917,11 +2007,18 @@ impl MainWindow {
                             let pm = pm_multi.borrow();
                             // If this virtual slot isn't live yet (e.g. first run before sync), register it first
                             if pm.get_live_config_rows(&virtual_slot).is_none() {
-                                pm.bridge.create_action(
+                                let dev_kind = devs_multi
+                                    .borrow()
+                                    .iter()
+                                    .find(|d| d.stable_key() == dkey)
+                                    .map(|d| d.kind)
+                                    .unwrap_or_else(|| prof_multi.borrow().device_kind);
+                                pm.bridge.create_action_for_device(
                                     &virtual_slot,
                                     &plugin_id,
                                     &action_id,
                                     settings,
+                                    crate::core::plugin_bridge::CreateActionDeviceInfo::from_kind(dev_kind),
                                 );
                             }
                             pm.bridge.send_key_event(&virtual_slot, true);
@@ -1940,6 +2037,58 @@ impl MainWindow {
             });
         }
 
+        // On-demand 60 FPS burst loop for silky-smooth native animations (e.g. Calendar scroll wheel)
+        // and future fast native widgets — sleeps completely (0 wakeups) whenever idle.
+        {
+            let nh_fast = native_host.clone();
+            let disp_fast = dispatch_native.clone();
+            let sys_sleep_fast = system_sleeping.clone();
+            let locked_fast = screen_locked.clone();
+            let sleep_decks_fast = deck_sleeping.clone();
+            let fast_tick_active = Rc::new(Cell::new(false));
+            glib::spawn_future_local(async move {
+                while fast_tick_rx.recv().await.is_ok() {
+                    if fast_tick_active.get() {
+                        continue;
+                    }
+                    fast_tick_active.set(true);
+                    let active_flag = fast_tick_active.clone();
+                    let nh_f = nh_fast.clone();
+                    let disp_f = disp_fast.clone();
+                    let sys_f = sys_sleep_fast.clone();
+                    let lock_f = locked_fast.clone();
+                    let sleep_f = sleep_decks_fast.clone();
+                    glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+                        if sys_f.get() || lock_f.get() || !nh_f.wants_fast_tick() {
+                            active_flag.set(false);
+                            return glib::ControlFlow::Break;
+                        }
+                        let sleeping_snap = sleep_f.borrow();
+                        for (dev_key, slot, cmds) in nh_f.tick_due() {
+                            if sleeping_snap.get(&dev_key).copied().unwrap_or(false) {
+                                continue;
+                            }
+                            let upd = if cmds
+                                .iter()
+                                .any(|c| matches!(c, crate::native_sdk::HostCommand::PersistSettings))
+                            {
+                                nh_f.get_slot_settings(&dev_key, &slot)
+                            } else {
+                                None
+                            };
+                            disp_f(dev_key, slot, cmds, upd);
+                        }
+                        if !nh_f.wants_fast_tick() {
+                            active_flag.set(false);
+                            glib::ControlFlow::Break
+                        } else {
+                            glib::ControlFlow::Continue
+                        }
+                    });
+                }
+            });
+        }
+
         // Native Plugin Periodic Tick Loop (250ms cadence across ALL connected decks simultaneously!)
         {
             let nh_tick = native_host.clone();
@@ -1947,6 +2096,7 @@ impl MainWindow {
             let sys_sleep_tick = system_sleeping.clone();
             let locked_tick = screen_locked.clone();
             let sleep_decks_tick = deck_sleeping.clone();
+            let fast_tx_tick = fast_tick_tx.clone();
             glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
                 if sys_sleep_tick.get() || locked_tick.get() {
                     return glib::ControlFlow::Continue;
@@ -1962,6 +2112,9 @@ impl MainWindow {
                         None
                     };
                     disp_tick(dev_key, slot, cmds, upd);
+                }
+                if nh_tick.wants_fast_tick() {
+                    let _ = fast_tx_tick.try_send(());
                 }
                 glib::ControlFlow::Continue
             });
@@ -2093,11 +2246,13 @@ impl MainWindow {
                                     let vslot = MultiActionStep::virtual_bridge_slot(
                                         &dkey, &slot, step_id,
                                     );
-                                    pm.bridge.create_action(
+                                    let dev_kind = prof_ms.borrow().device_kind;
+                                    pm.bridge.create_action_for_device(
                                         &vslot,
                                         plugin_id,
                                         action_id,
                                         settings.clone(),
+                                        crate::core::plugin_bridge::CreateActionDeviceInfo::from_kind(dev_kind),
                                     );
                                 }
                             }
@@ -2335,11 +2490,13 @@ impl MainWindow {
                     );
                     // Ensure the live plugin action instance exists on this virtual slot
                     if pm_cfg.borrow().get_live_config_rows(&virtual_slot).is_none() {
-                        pm_cfg.borrow().bridge.create_action(
+                        let dev_kind = prof_cfg.borrow().device_kind;
+                        pm_cfg.borrow().bridge.create_action_for_device(
                             &virtual_slot,
                             &req.plugin_id,
                             &req.action_id,
                             req.settings.clone(),
+                            crate::core::plugin_bridge::CreateActionDeviceInfo::from_kind(dev_kind),
                         );
                     }
                     super::plugin_settings::open_action_step_settings_dialog(
@@ -2511,6 +2668,7 @@ impl MainWindow {
                     }
                     pm.bridge.destroy_action(&scoped_slot);
                     pm.clear_live_config_rows(&scoped_slot);
+                    clear_slot_transition(&scoped_slot);
                 }
 
                 let mut action = KeyAction::new(&sel.plugin_id, &sel.plugin_name, &sel.action_id, &sel.action_name);
@@ -2610,28 +2768,13 @@ impl MainWindow {
                         disp_assign(dkey.clone(), s, cmds, upd);
                     }
                 } else if !sel.plugin_id.is_empty() && sel.plugin_id != "system" {
-                    if target == InspectorTarget::Touchscreen {
-                        let (tw, th) = assign_dev_kind
-                            .touchscreen_size()
-                            .map(|(w, h)| (Some(w), Some(h)))
-                            .unwrap_or((None, None));
-                        pm_assign.borrow().bridge.create_action_with_device(
-                            &scoped_slot,
-                            &sel.plugin_id,
-                            &sel.action_id,
-                            merged_settings,
-                            tw,
-                            th,
-                            Some(assign_dev_kind.dial_count()),
-                        );
-                    } else {
-                        pm_assign.borrow().bridge.create_action(
-                            &scoped_slot,
-                            &sel.plugin_id,
-                            &sel.action_id,
-                            merged_settings,
-                        );
-                    }
+                    pm_assign.borrow().bridge.create_action_for_device(
+                        &scoped_slot,
+                        &sel.plugin_id,
+                        &sel.action_id,
+                        merged_settings,
+                        crate::core::plugin_bridge::CreateActionDeviceInfo::from_kind(assign_dev_kind),
+                    );
                 }
 
                 if select_in_ui {
@@ -2712,6 +2855,243 @@ impl MainWindow {
         let win_bridge = window.clone();
         let stale_bridge = gui_stale_while_hidden.clone();
         let hidden_frames_bridge = hidden_live_frames.clone();
+        let sleep_decks_bridge = deck_sleeping.clone();
+        let sys_sleep_bridge = system_sleeping.clone();
+        let locked_bridge = screen_locked.clone();
+
+        // Self-terminating 60 FPS Canvas / ~30 FPS Hardware compositor for host-driven
+        // `set_frame` and `set_media` transitions (0 idle wakeups when no transitions are active).
+        let transition_loop_running = Rc::new(Cell::new(false));
+        let ensure_transition_loop: Rc<dyn Fn()> = {
+            let running = transition_loop_running.clone();
+            let prof_tr = prof_bridge.clone();
+            let profs_tr = profs_bridge.clone();
+            let act_by_dev_tr = act_by_dev_bridge.clone();
+            let canvas_tr = canvas_bridge.clone();
+            let insp_tr = insp_bridge.clone();
+            let hw_tr = hw_bridge.clone();
+            let devs_tr = devs_bridge.clone();
+            let act_tr = act_bridge.clone();
+            let win_tr = win_bridge.clone();
+            let stale_tr = stale_bridge.clone();
+            let hidden_tr = hidden_frames_bridge.clone();
+            let sleep_decks_tr = sleep_decks_bridge.clone();
+            let sys_sleep_tr = sys_sleep_bridge.clone();
+            let locked_tr = locked_bridge.clone();
+
+            Rc::new(move || {
+                if running.replace(true) {
+                    return;
+                }
+                let running_t = running.clone();
+                let prof_t = prof_tr.clone();
+                let profs_t = profs_tr.clone();
+                let act_by_dev_t = act_by_dev_tr.clone();
+                let canvas_t = canvas_tr.clone();
+                let insp_t = insp_tr.clone();
+                let hw_t = hw_tr.clone();
+                let devs_t = devs_tr.clone();
+                let act_t = act_tr.clone();
+                let win_t = win_tr.clone();
+                let stale_t = stale_tr.clone();
+                let hidden_t = hidden_tr.clone();
+                let sleep_decks_t = sleep_decks_tr.clone();
+                let sys_sleep_t = sys_sleep_tr.clone();
+                let locked_t = locked_tr.clone();
+
+                glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+                    if sys_sleep_t.get() || locked_t.get() {
+                        clear_all_slot_transitions();
+                        running_t.set(false);
+                        return glib::ControlFlow::Break;
+                    }
+
+                    let now = std::time::Instant::now();
+                    let active_gui_key = active_device_key_for(
+                        &devs_t,
+                        &act_t,
+                        prof_t.borrow().device_kind,
+                    );
+                    let cur_target = *insp_t.current_target.borrow();
+                    let gui_open = win_t.is_visible() && win_t.is_mapped();
+
+                    struct SteppedFrame {
+                        canonical_key: String,
+                        dkey: String,
+                        base_slot: String,
+                        width: u32,
+                        height: u32,
+                        frame_rgba: std::sync::Arc<Vec<u8>>,
+                        action_uuid: String,
+                        slot_appearance: KeyAppearance,
+                        push_hw: bool,
+                        completed: bool,
+                        finalize_media_sync: bool,
+                    }
+
+                    let mut stepped = Vec::new();
+                    let still_active = ACTIVE_SLOT_TRANSITIONS.with(|cell| {
+                        let mut map = cell.borrow_mut();
+                        let mut done_keys = Vec::new();
+                        for (k, tr) in map.iter_mut() {
+                            let elapsed = now.duration_since(tr.start).as_secs_f32() * 1000.0;
+                            let t = (elapsed / tr.duration_ms.max(1) as f32).clamp(0.0, 1.0);
+                            let completed = t >= 1.0;
+                            let frame_rgba = if completed {
+                                tr.next_rgba.clone()
+                            } else {
+                                std::sync::Arc::new(crate::core::animation::composite_transition_frame(
+                                    tr.kind,
+                                    &tr.prev_rgba,
+                                    &tr.next_rgba,
+                                    tr.width,
+                                    tr.height,
+                                    t,
+                                ))
+                            };
+                            let push_hw = completed
+                                || tr
+                                    .last_hw_push
+                                    .map(|lp| now.duration_since(lp) >= std::time::Duration::from_millis(32))
+                                    .unwrap_or(true);
+                            if push_hw {
+                                tr.last_hw_push = Some(now);
+                            }
+                            stepped.push(SteppedFrame {
+                                canonical_key: k.clone(),
+                                dkey: tr.dkey.clone(),
+                                base_slot: tr.base_slot.clone(),
+                                width: tr.width,
+                                height: tr.height,
+                                frame_rgba,
+                                action_uuid: tr.action_uuid.clone(),
+                                slot_appearance: tr.slot_appearance.clone(),
+                                push_hw,
+                                completed,
+                                finalize_media_sync: tr.finalize_media_sync,
+                            });
+                            if completed {
+                                done_keys.push(k.clone());
+                            }
+                        }
+                        for k in done_keys {
+                            map.remove(&k);
+                        }
+                        !map.is_empty()
+                    });
+
+                    let mut need_gui_media_finalize = false;
+                    let mut finalized_gui_target: Option<InspectorTarget> = None;
+                    let hw = hw_t.borrow();
+                    for sf in stepped {
+                        LAST_SLOT_RGBA.with(|m| {
+                            m.borrow_mut().insert(
+                                sf.canonical_key.clone(),
+                                (sf.frame_rgba.clone(), sf.width, sf.height),
+                            );
+                        });
+                        let is_gui = sf.dkey == active_gui_key;
+                        let target = parse_slot_target(&sf.base_slot);
+                        if is_gui {
+                            if gui_open {
+                                if sf.completed && sf.finalize_media_sync {
+                                    need_gui_media_finalize = true;
+                                    if target == cur_target {
+                                        finalized_gui_target = Some(target);
+                                    }
+                                } else if let Some(tex) = canvas_t.update_live_slot_frame(
+                                    &sf.base_slot,
+                                    &sf.frame_rgba,
+                                    sf.width,
+                                    sf.height,
+                                ) {
+                                    if target == cur_target {
+                                        insp_t.update_live_preview_texture(&tex);
+                                    }
+                                }
+                            } else if sf.completed {
+                                if sf.finalize_media_sync {
+                                    stale_t.set(true);
+                                } else {
+                                    hidden_t.borrow_mut().insert(
+                                        sf.base_slot.clone(),
+                                        (sf.frame_rgba.clone(), sf.width, sf.height),
+                                    );
+                                    stale_t.set(true);
+                                }
+                            }
+                        }
+
+                        let deck_is_sleeping = sleep_decks_t
+                            .borrow()
+                            .get(&sf.dkey)
+                            .copied()
+                            .unwrap_or(false);
+                        if sf.push_hw && !deck_is_sleeping {
+                            let target_dev = devs_t
+                                .borrow()
+                                .iter()
+                                .find(|d| d.stable_key() == sf.dkey)
+                                .cloned();
+                            if let Some(dev) = target_dev {
+                                if sf.completed && sf.finalize_media_sync {
+                                    let prof_opt = if is_gui {
+                                        Some(prof_t.borrow().clone())
+                                    } else {
+                                        let list = profs_t.borrow();
+                                        find_profile_idx_for_device(
+                                            &list,
+                                            &act_by_dev_t.borrow(),
+                                            &sf.dkey,
+                                            dev.kind,
+                                        )
+                                        .map(|idx| list[idx].clone())
+                                    };
+                                    if let Some(prof) = prof_opt {
+                                        hw.sync_single_slot(
+                                            &dev.dev_path,
+                                            &sf.dkey,
+                                            dev.kind,
+                                            &prof,
+                                            &sf.base_slot,
+                                        );
+                                    }
+                                } else {
+                                    hw.push_live_frame_with_region(
+                                        &dev.dev_path,
+                                        dev.kind,
+                                        &sf.base_slot,
+                                        sf.frame_rgba,
+                                        sf.width,
+                                        sf.height,
+                                        None,
+                                        Some(sf.action_uuid),
+                                        Some(sf.slot_appearance),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    drop(hw);
+
+                    if need_gui_media_finalize && gui_open {
+                        let prof = prof_t.borrow();
+                        canvas_t.render_profile_page(&prof);
+                        if let Some(tgt) = finalized_gui_target {
+                            if let Some(act) = get_target_ref(&prof, tgt) {
+                                insp_t.update_preview_only(act);
+                            }
+                        }
+                    }
+
+                    if !still_active {
+                        running_t.set(false);
+                        return glib::ControlFlow::Break;
+                    }
+                    glib::ControlFlow::Continue
+                });
+            })
+        };
 
         glib::spawn_future_local(async move {
             while let Ok(first_event) = bridge_receiver.recv().await {
@@ -2741,8 +3121,27 @@ impl MainWindow {
                 > = HashMap::new();
                 let mut latest_live_frames: HashMap<
                     String,
-                    (std::sync::Arc<Vec<u8>>, u32, u32, Option<(u16, u16)>),
+                    (
+                        std::sync::Arc<Vec<u8>>,
+                        u32,
+                        u32,
+                        Option<(u16, u16)>,
+                        Option<crate::core::plugin_bridge::BridgeTransition>,
+                    ),
                 > = HashMap::new();
+                let mut pending_media_transitions: Vec<(
+                    String,
+                    String,
+                    String,
+                    crate::core::animation::TransitionKind,
+                    u32,
+                    u32,
+                    u32,
+                    std::sync::Arc<Vec<u8>>,
+                    std::sync::Arc<Vec<u8>>,
+                    String,
+                    KeyAppearance,
+                )> = Vec::new();
 
                 for event in batch {
                     let mut apply_bridge_slot_update =
@@ -2961,6 +3360,9 @@ impl MainWindow {
                                 }
                                 let pm = pm_bridge.borrow();
                                 for (dkey, prof) in device_profiles {
+                                    let dev_info = crate::core::plugin_bridge::CreateActionDeviceInfo::from_kind(
+                                        prof.device_kind,
+                                    );
                                     if let Some(page) = prof.current_page() {
                                         for (k, act) in &page.keys {
                                             if act.plugin_id == plugin_id {
@@ -2969,11 +3371,12 @@ impl MainWindow {
                                                 BRIDGE_MEDIA_STAMPS.with(|m| {
                                                     m.borrow_mut().retain(|slot_k, _| !slot_k.starts_with(&prefix));
                                                 });
-                                                pm.bridge.create_action(
+                                                pm.bridge.create_action_for_device(
                                                     &scoped,
                                                     &act.plugin_id,
                                                     &act.action_id,
                                                     act.merged_settings_json(),
+                                                    dev_info,
                                                 );
                                             }
                                         }
@@ -2985,11 +3388,12 @@ impl MainWindow {
                                                     BRIDGE_MEDIA_STAMPS.with(|m| {
                                                         m.borrow_mut().retain(|slot_k, _| !slot_k.starts_with(&prefix));
                                                     });
-                                                    pm.bridge.create_action(
+                                                    pm.bridge.create_action_for_device(
                                                         &scoped,
                                                         &act.plugin_id,
                                                         &act.action_id,
                                                         act.merged_settings_json(),
+                                                        dev_info,
                                                     );
                                                 }
                                             }
@@ -3001,19 +3405,12 @@ impl MainWindow {
                                                 BRIDGE_MEDIA_STAMPS.with(|m| {
                                                     m.borrow_mut().retain(|slot_k, _| !slot_k.starts_with(&prefix));
                                                 });
-                                                let (tw, th) = prof
-                                                    .device_kind
-                                                    .touchscreen_size()
-                                                    .map(|(w, h)| (Some(w), Some(h)))
-                                                    .unwrap_or((None, None));
-                                                pm.bridge.create_action_with_device(
+                                                pm.bridge.create_action_for_device(
                                                     &scoped,
                                                     &act.plugin_id,
                                                     &act.action_id,
                                                     act.merged_settings_json(),
-                                                    tw,
-                                                    th,
-                                                    Some(prof.device_kind.dial_count()),
+                                                    dev_info,
                                                 );
                                             }
                                         }
@@ -3035,6 +3432,7 @@ impl MainWindow {
                             height,
                             region,
                             rgba,
+                            transition,
                         } => {
                             let active_gui_key = active_device_key_for(
                                 &devs_bridge,
@@ -3065,13 +3463,20 @@ impl MainWindow {
                                 );
                                 if is_mirrored {
                                     let parent_scoped = scoped_bridge_slot(dkey, parent_base_slot);
-                                    latest_live_frames.insert(parent_scoped, (rgba, width, height, region));
+                                    latest_live_frames.insert(parent_scoped, (rgba, width, height, region, transition));
                                 }
                             } else {
-                                latest_live_frames.insert(slot, (rgba, width, height, region));
+                                latest_live_frames.insert(slot, (rgba, width, height, region, transition));
                             }
                         }
-                        crate::core::plugin_bridge::BridgeEvent::SetMedia { slot, media_path, size, state, .. } => {
+                        crate::core::plugin_bridge::BridgeEvent::SetMedia {
+                            slot,
+                            media_path,
+                            size,
+                            state,
+                            transition,
+                            ..
+                        } => {
                             let new_icon = if media_path.is_empty() {
                                 None
                             } else {
@@ -3135,6 +3540,30 @@ impl MainWindow {
                                 continue;
                             }
                             let base_stamp_key = scoped_bridge_slot(&dkey, eff_base);
+                            let requested_tr = transition
+                                .as_ref()
+                                .and_then(|tr| {
+                                    crate::core::animation::TransitionKind::parse(&tr.kind).map(|k| {
+                                        (k, crate::core::animation::clamp_transition_duration_ms(tr.duration_ms))
+                                    })
+                                })
+                                .filter(|_| {
+                                    new_icon
+                                        .as_deref()
+                                        .map(|p| !crate::core::animation::GifAnimation::is_animated_media(p))
+                                        .unwrap_or(false)
+                                });
+
+                            let mut media_transition_snapshot: Option<(
+                                Option<String>,
+                                u32,
+                                Option<String>,
+                                u32,
+                                String,
+                                KeyAppearance,
+                            )> = None;
+
+                            let mut did_active_media_change = false;
                             apply_bridge_slot_update(
                                 &effective_slot,
                                 &mut |action| {
@@ -3171,11 +3600,22 @@ impl MainWindow {
                                     if same_appearance && same_file {
                                         return false;
                                     }
+                                    if is_active_state && requested_tr.is_some() {
+                                        media_transition_snapshot = Some((
+                                            action.states[target_st].icon_path.clone(),
+                                            action.states[target_st].icon_scale,
+                                            action.states[target_st].bg_color.clone(),
+                                            target_scale,
+                                            action.uuid.clone(),
+                                            action.states[target_st].clone(),
+                                        ));
+                                    }
                                     action.states[target_st].icon_path = new_icon.clone();
                                     action.states[target_st].icon_scale = target_scale;
                                     if is_active_state {
                                         action.appearance.icon_path = new_icon.clone();
                                         action.appearance.icon_scale = target_scale;
+                                        did_active_media_change = true;
                                     }
                                     BRIDGE_MEDIA_STAMPS.with(|m| {
                                         m.borrow_mut().insert(
@@ -3186,8 +3626,144 @@ impl MainWindow {
                                     // Only trigger visible canvas/HW refresh if we modified the active state
                                     is_active_state
                                 },
-                                true,
+                                requested_tr.is_none(),
                             );
+
+                            if did_active_media_change {
+                                if let (
+                                    Some((tr_kind, tr_dur)),
+                                    Some(new_path),
+                                    Some((old_icon, old_scale, old_bg, new_scale, action_uuid, mut slot_app)),
+                                ) = (requested_tr, new_icon.as_deref(), media_transition_snapshot)
+                                {
+                                    let target_kind = devs_bridge
+                                        .borrow()
+                                        .iter()
+                                        .find(|d| d.stable_key() == dkey)
+                                        .map(|d| d.kind)
+                                        .unwrap_or_else(|| prof_bridge.borrow().device_kind);
+                                    let (tw, th) = if eff_base.starts_with("dial_") {
+                                        (200u32, 100u32)
+                                    } else {
+                                        target_kind.key_image_size().unwrap_or((120, 120))
+                                    };
+                                    slot_app.icon_path = new_icon.clone();
+                                    slot_app.icon_scale = new_scale;
+                                    if let Some(next_vec) = crate::core::animation::decode_static_media_rgba(
+                                        new_path,
+                                        tw,
+                                        th,
+                                        new_scale,
+                                        old_bg.as_deref(),
+                                    ) {
+                                        let prev_arc = ACTIVE_SLOT_TRANSITIONS
+                                            .with(|m| {
+                                                m.borrow().get(&base_stamp_key).map(|tr| {
+                                                    let el = tr.start.elapsed().as_secs_f32() * 1000.0;
+                                                    let p = (el / tr.duration_ms.max(1) as f32).clamp(0.0, 1.0);
+                                                    let cur = crate::core::animation::composite_transition_frame(
+                                                        tr.kind,
+                                                        &tr.prev_rgba,
+                                                        &tr.next_rgba,
+                                                        tr.width,
+                                                        tr.height,
+                                                        p,
+                                                    );
+                                                    std::sync::Arc::new(crate::core::animation::resize_rgba_buffer(
+                                                        &cur, tr.width, tr.height, tw, th,
+                                                    ))
+                                                })
+                                            })
+                                            .or_else(|| {
+                                                LAST_SLOT_RGBA.with(|m| {
+                                                    m.borrow().get(&base_stamp_key).map(|(rgba, pw, ph)| {
+                                                        if *pw == tw && *ph == th {
+                                                            rgba.clone()
+                                                        } else {
+                                                            std::sync::Arc::new(
+                                                                crate::core::animation::resize_rgba_buffer(
+                                                                    rgba, *pw, *ph, tw, th,
+                                                                ),
+                                                            )
+                                                        }
+                                                    })
+                                                })
+                                            })
+                                            .or_else(|| {
+                                                old_icon.as_deref().and_then(|op| {
+                                                    crate::core::animation::decode_static_media_rgba(
+                                                        op,
+                                                        tw,
+                                                        th,
+                                                        old_scale,
+                                                        old_bg.as_deref(),
+                                                    )
+                                                    .map(std::sync::Arc::new)
+                                                })
+                                            })
+                                            .unwrap_or_else(|| {
+                                                let mut dark = vec![0u8; (tw as usize) * (th as usize) * 4];
+                                                for px in dark.chunks_exact_mut(4) {
+                                                    px[0] = 0x19;
+                                                    px[1] = 0x19;
+                                                    px[2] = 0x20;
+                                                    px[3] = 255;
+                                                }
+                                                std::sync::Arc::new(dark)
+                                            });
+                                        pending_media_transitions.push((
+                                            base_stamp_key,
+                                            dkey,
+                                            eff_base.to_string(),
+                                            tr_kind,
+                                            tr_dur,
+                                            tw,
+                                            th,
+                                            prev_arc,
+                                            std::sync::Arc::new(next_vec),
+                                            action_uuid,
+                                            slot_app,
+                                        ));
+                                    } else {
+                                        // Decoding failed (e.g. SVG) — fall back to standard immediate refresh
+                                        if dkey == active_gui_key {
+                                            gui_visual_dirty = true;
+                                            if parse_slot_target(eff_base) == *insp_bridge.current_target.borrow() {
+                                                gui_preview_dirty = true;
+                                            }
+                                        }
+                                        if let Some(dev) = devs_bridge.borrow().iter().find(|d| d.stable_key() == dkey).cloned() {
+                                            let prof_snap = if dkey == active_gui_key {
+                                                Some(prof_bridge.borrow().clone())
+                                            } else {
+                                                let list = profs_bridge.borrow();
+                                                find_profile_idx_for_device(
+                                                    &list,
+                                                    &act_by_dev_bridge.borrow(),
+                                                    &dkey,
+                                                    dev.kind,
+                                                )
+                                                .map(|i| list[i].clone())
+                                            };
+                                            if let Some(p) = prof_snap {
+                                                let entry = dirty_hw_slots
+                                                    .entry(dkey)
+                                                    .or_insert_with(|| (dev, p.clone(), std::collections::HashSet::new()));
+                                                entry.1 = p;
+                                                entry.2.insert(eff_base.to_string());
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    // Non-transition SetMedia cancels any stale in-flight transition on this slot
+                                    ACTIVE_SLOT_TRANSITIONS.with(|m| {
+                                        m.borrow_mut().remove(&base_stamp_key);
+                                    });
+                                    LAST_SLOT_RGBA.with(|m| {
+                                        m.borrow_mut().remove(&base_stamp_key);
+                                    });
+                                }
+                            }
                         }
                         crate::core::plugin_bridge::BridgeEvent::SetLabel {
                             slot,
@@ -3562,16 +4138,17 @@ impl MainWindow {
                             };
                             let dialog = gtk::FileDialog::builder().title(&dlg_title).build();
                             let filter = gtk::FileFilter::new();
-                            filter.set_name(Some("Images (*.png, *.jpg, *.jpeg, *.webp, *.gif)"));
+                            filter.set_name(Some("Images (*.png, *.apng, *.jpg, *.jpeg, *.webp, *.gif)"));
                             for mime in [
                                 "image/png",
+                                "image/apng",
                                 "image/jpeg",
                                 "image/webp",
                                 "image/gif",
                             ] {
                                 filter.add_mime_type(mime);
                             }
-                            for pat in ["*.png", "*.jpg", "*.jpeg", "*.webp", "*.gif"] {
+                            for pat in ["*.png", "*.apng", "*.jpg", "*.jpeg", "*.webp", "*.gif"] {
                                 filter.add_pattern(pat);
                             }
                             let filters = gio::ListStore::new::<gtk::FileFilter>();
@@ -3712,8 +4289,52 @@ impl MainWindow {
                     }
                 }
 
+                // Start queued host-driven `SetMedia` transitions (60 FPS Canvas / ~30 FPS Hardware)
+                let mut started_any_transition = false;
+                if !pending_media_transitions.is_empty() {
+                    let now = std::time::Instant::now();
+                    ACTIVE_SLOT_TRANSITIONS.with(|m| {
+                        let mut map = m.borrow_mut();
+                        for (
+                            canonical_key,
+                            dkey,
+                            base_slot,
+                            kind,
+                            duration_ms,
+                            width,
+                            height,
+                            prev_rgba,
+                            next_rgba,
+                            action_uuid,
+                            slot_appearance,
+                        ) in pending_media_transitions
+                        {
+                            map.insert(
+                                canonical_key,
+                                ActiveSlotTransition {
+                                    dkey,
+                                    base_slot,
+                                    kind,
+                                    start: now,
+                                    duration_ms,
+                                    width,
+                                    height,
+                                    prev_rgba,
+                                    next_rgba,
+                                    action_uuid,
+                                    slot_appearance,
+                                    last_hw_push: None,
+                                    finalize_media_sync: true,
+                                },
+                            );
+                            started_any_transition = true;
+                        }
+                    });
+                }
+
                 // High-frequency volatile live frames (SetFrame): zero disk persistence,
                 // zero full-page GTK re-render, zero texture-cache churn, direct single-slot USB push.
+                // Optional `transition` triggers smooth host-driven 60 FPS Canvas / ~30 FPS HW interpolation.
                 if !latest_live_frames.is_empty() {
                     let active_gui_key = active_device_key_for(
                         &devs_bridge,
@@ -3722,7 +4343,7 @@ impl MainWindow {
                     );
                     let cur_target = *insp_bridge.current_target.borrow();
                     let hw = hw_bridge.borrow();
-                    for (raw_slot, (rgba, width, height, region)) in latest_live_frames {
+                    for (raw_slot, (rgba, width, height, region, transition)) in latest_live_frames {
                         let (opt_dkey, base_slot) = split_bridge_slot(&raw_slot);
                         let dkey = opt_dkey.unwrap_or(&active_gui_key);
                         let is_gui = dkey == active_gui_key;
@@ -3789,6 +4410,96 @@ impl MainWindow {
                             continue;
                         };
 
+                        let canonical_key = scoped_bridge_slot(dkey, base_slot);
+                        let parsed_tr = if region.is_none() {
+                            transition.as_ref().and_then(|tr| {
+                                crate::core::animation::TransitionKind::parse(&tr.kind).map(|k| {
+                                    (k, crate::core::animation::clamp_transition_duration_ms(tr.duration_ms))
+                                })
+                            })
+                        } else {
+                            None
+                        };
+
+                        if let Some((tr_kind, tr_dur)) = parsed_tr {
+                            let prev_rgba = ACTIVE_SLOT_TRANSITIONS
+                                .with(|m| {
+                                    m.borrow().get(&canonical_key).map(|tr| {
+                                        let el = tr.start.elapsed().as_secs_f32() * 1000.0;
+                                        let p = (el / tr.duration_ms.max(1) as f32).clamp(0.0, 1.0);
+                                        let cur = crate::core::animation::composite_transition_frame(
+                                            tr.kind,
+                                            &tr.prev_rgba,
+                                            &tr.next_rgba,
+                                            tr.width,
+                                            tr.height,
+                                            p,
+                                        );
+                                        std::sync::Arc::new(crate::core::animation::resize_rgba_buffer(
+                                            &cur, tr.width, tr.height, width, height,
+                                        ))
+                                    })
+                                })
+                                .or_else(|| {
+                                    LAST_SLOT_RGBA.with(|m| {
+                                        m.borrow().get(&canonical_key).map(|(prev, pw, ph)| {
+                                            if *pw == width && *ph == height {
+                                                prev.clone()
+                                            } else {
+                                                std::sync::Arc::new(
+                                                    crate::core::animation::resize_rgba_buffer(
+                                                        prev, *pw, *ph, width, height,
+                                                    ),
+                                                )
+                                            }
+                                        })
+                                    })
+                                })
+                                .unwrap_or_else(|| {
+                                    let mut dark = vec![0u8; (width as usize) * (height as usize) * 4];
+                                    for px in dark.chunks_exact_mut(4) {
+                                        px[0] = 0x19;
+                                        px[1] = 0x19;
+                                        px[2] = 0x20;
+                                        px[3] = 255;
+                                    }
+                                    std::sync::Arc::new(dark)
+                                });
+
+                            ACTIVE_SLOT_TRANSITIONS.with(|m| {
+                                m.borrow_mut().insert(
+                                    canonical_key,
+                                    ActiveSlotTransition {
+                                        dkey: dkey.to_string(),
+                                        base_slot: base_slot.to_string(),
+                                        kind: tr_kind,
+                                        start: std::time::Instant::now(),
+                                        duration_ms: tr_dur,
+                                        width,
+                                        height,
+                                        prev_rgba,
+                                        next_rgba: rgba,
+                                        action_uuid,
+                                        slot_appearance,
+                                        last_hw_push: None,
+                                        finalize_media_sync: false,
+                                    },
+                                );
+                            });
+                            started_any_transition = true;
+                            continue;
+                        }
+
+                        // Direct (non-transition) frame cancels any in-flight transition on this slot
+                        ACTIVE_SLOT_TRANSITIONS.with(|m| {
+                            m.borrow_mut().remove(&canonical_key);
+                        });
+                        if region.is_none() {
+                            LAST_SLOT_RGBA.with(|m| {
+                                m.borrow_mut().insert(canonical_key, (rgba.clone(), width, height));
+                            });
+                        }
+
                         if is_gui {
                             if gui_window_open {
                                 if let Some(tex) = canvas_bridge.update_live_slot_frame_with_region(
@@ -3824,6 +4535,9 @@ impl MainWindow {
                             );
                         }
                     }
+                }
+                if started_any_transition {
+                    ensure_transition_loop();
                 }
             }
         });
@@ -4918,6 +5632,7 @@ impl MainWindow {
             let profs_pwr = profiles.clone();
             let act_map_pwr = active_by_device.clone();
             let nh_pwr = native_host.clone();
+            let pm_pwr = plugin_manager.clone();
             let disp_pwr = dispatch_native.clone();
             let sleep_decks_pwr = deck_sleeping.clone();
             let persist_pwr = persist_profiles.clone();
@@ -4935,7 +5650,14 @@ impl MainWindow {
                     if sys_sleep_pwr.get() {
                         return;
                     }
+                    clear_all_slot_transitions();
                     let devs = devs_pwr.borrow().clone();
+                    {
+                        let pm = pm_pwr.borrow();
+                        for d in &devs {
+                            pm.bridge.send_device_sleep(&d.stable_key(), true);
+                        }
+                    }
                     let st = WindowState::load_cached();
                     let brand_targets: Vec<_> = devs
                         .iter()
@@ -4966,6 +5688,17 @@ impl MainWindow {
                     locked_pwr.set(false);
                     if sys_sleep_pwr.get() {
                         return;
+                    }
+                    {
+                        let devs = devs_pwr.borrow().clone();
+                        let pm = pm_pwr.borrow();
+                        let sleep_map = sleep_decks_pwr.borrow();
+                        for d in &devs {
+                            let skey = d.stable_key();
+                            if !sleep_map.get(&skey).copied().unwrap_or(false) {
+                                pm.bridge.send_device_sleep(&skey, false);
+                            }
+                        }
                     }
                     // Immediately advance due native plugin ticks (Clock, System Metrics, Media)
                     // BEFORE fading in so unlocked decks display the exact current time on frame 1!
@@ -5033,7 +5766,15 @@ impl MainWindow {
                 }
                 PowerEvent::Suspending => {
                     resume_gen.set(resume_gen.get().wrapping_add(1));
-                    let dev_count = devs_pwr.borrow().len();
+                    clear_all_slot_transitions();
+                    let devs = devs_pwr.borrow().clone();
+                    {
+                        let pm = pm_pwr.borrow();
+                        for d in &devs {
+                            pm.bridge.send_device_sleep(&d.stable_key(), true);
+                        }
+                    }
+                    let dev_count = devs.len();
                     expected_before_sleep.set(dev_count);
                     sys_sleep_pwr.set(true);
                     tracing::info!(
@@ -5062,6 +5803,9 @@ impl MainWindow {
                     let sys_sleep_1 = sys_sleep_pwr.clone();
                     let locked_1 = locked_pwr.clone();
                     let pm_cell_1 = pm_cell_cb.clone();
+                    let pm_1 = pm_pwr.clone();
+                    let devs_1 = devs_pwr.clone();
+                    let sleep_1 = sleep_decks_pwr.clone();
                     let gen_1 = resume_gen.clone();
                     let expected = expected_before_sleep.get();
 
@@ -5082,6 +5826,17 @@ impl MainWindow {
                             }
                             sys_sleep_1.set(false);
                             let found = rescan_1("system resume", true);
+                            if !locked_1.get() {
+                                let devs = devs_1.borrow().clone();
+                                let pm = pm_1.borrow();
+                                let sleep_map = sleep_1.borrow();
+                                for d in &devs {
+                                    let skey = d.stable_key();
+                                    if !sleep_map.get(&skey).copied().unwrap_or(false) {
+                                        pm.bridge.send_device_sleep(&skey, false);
+                                    }
+                                }
+                            }
                             if found < expected {
                                 tracing::info!(
                                     "Resume pass 1 found {found}/{expected} Stream Deck(s) — scheduling follow-up scan in 2.0s..."
@@ -5822,13 +6577,15 @@ impl MainWindow {
             let dialog = gtk::FileDialog::builder().title(dialog_title).build();
 
             let filter = gtk::FileFilter::new();
-            filter.set_name(Some("Image & Animation Files (*.png, *.svg, *.jpg, *.gif, *.webp)"));
+            filter.set_name(Some("Image & Animation Files (*.png, *.apng, *.svg, *.jpg, *.gif, *.webp)"));
             filter.add_mime_type("image/png");
+            filter.add_mime_type("image/apng");
             filter.add_mime_type("image/svg+xml");
             filter.add_mime_type("image/jpeg");
             filter.add_mime_type("image/gif");
             filter.add_mime_type("image/webp");
             filter.add_pattern("*.png");
+            filter.add_pattern("*.apng");
             filter.add_pattern("*.svg");
             filter.add_pattern("*.jpg");
             filter.add_pattern("*.jpeg");
@@ -6323,6 +7080,7 @@ impl MainWindow {
                 }
                 pm.bridge.destroy_action(&scoped_slot);
                 pm.clear_live_config_rows(&scoped_slot);
+                clear_slot_transition(&scoped_slot);
                 old_fid
             };
             let mut restored_dials_after_strip_delete = false;
@@ -6481,11 +7239,12 @@ impl MainWindow {
                             .active_appearance()
                             .icon_path
                             .as_deref()
-                            .map(|p| p.to_lowercase().ends_with(".gif"))
+                            .map(crate::core::animation::GifAnimation::is_animated_media)
                             .unwrap_or(false);
                     }
                     pm.bridge.destroy_action(&scoped_slot);
                     pm.clear_live_config_rows(&scoped_slot);
+                    clear_slot_transition(&scoped_slot);
                     (old_fid, was_gif)
                 };
 
@@ -6551,31 +7310,16 @@ impl MainWindow {
                         disp_ps(dkey.clone(), s, cmds, upd);
                     }
                     if pasted_clone.action_id == "ballista.multi_action" {
-                        sync_multi_action_virtual_slots(&dkey, &slot, &pasted_clone, &pm_ps.borrow());
+                        sync_multi_action_virtual_slots(&dkey, &slot, &pasted_clone, dev_kind, &pm_ps.borrow());
                     }
                 } else if !pasted_clone.plugin_id.is_empty() && pasted_clone.plugin_id != "system" {
-                    if target == InspectorTarget::Touchscreen {
-                        let (tw, th) = dev_kind
-                            .touchscreen_size()
-                            .map(|(w, h)| (Some(w), Some(h)))
-                            .unwrap_or((None, None));
-                        pm_ps.borrow().bridge.create_action_with_device(
-                            &scoped_slot,
-                            &pasted_clone.plugin_id,
-                            &pasted_clone.action_id,
-                            pasted_clone.merged_settings_json(),
-                            tw,
-                            th,
-                            Some(dev_kind.dial_count()),
-                        );
-                    } else {
-                        pm_ps.borrow().bridge.create_action(
-                            &scoped_slot,
-                            &pasted_clone.plugin_id,
-                            &pasted_clone.action_id,
-                            pasted_clone.merged_settings_json(),
-                        );
-                    }
+                    pm_ps.borrow().bridge.create_action_for_device(
+                        &scoped_slot,
+                        &pasted_clone.plugin_id,
+                        &pasted_clone.action_id,
+                        pasted_clone.merged_settings_json(),
+                        crate::core::plugin_bridge::CreateActionDeviceInfo::from_kind(dev_kind),
+                    );
                 }
 
                 // 4. Select destination slot, refresh UI, persist profiles.json, and push to hardware
@@ -6898,8 +7642,10 @@ impl MainWindow {
                     }
                     pm.bridge.destroy_action(&from_scoped);
                     pm.clear_live_config_rows(&from_scoped);
+                    clear_slot_transition(&from_scoped);
                     pm.bridge.destroy_action(&to_scoped);
                     pm.clear_live_config_rows(&to_scoped);
+                    clear_slot_transition(&to_scoped);
                 }
 
                 // 3. Rebind native plugin slots (diff-based) + external StreamController slots if applicable
@@ -6914,18 +7660,20 @@ impl MainWindow {
                     disp_mv(dkey.clone(), s, cmds, upd);
                 }
 
+                let move_dev_kind = prof_mv.borrow().device_kind;
                 let rebind_external = |slot: &str, act: &KeyAction| {
                     if act.action_id == "ballista.multi_action" {
-                        sync_multi_action_virtual_slots(&dkey, slot, act, &pm_mv.borrow());
+                        sync_multi_action_virtual_slots(&dkey, slot, act, move_dev_kind, &pm_mv.borrow());
                     } else if !act.plugin_id.is_empty()
                         && act.plugin_id != "system"
                         && !nh_mv.is_native_plugin(&act.plugin_id)
                     {
-                        pm_mv.borrow().bridge.create_action(
+                        pm_mv.borrow().bridge.create_action_for_device(
                             &scoped_bridge_slot(&dkey, slot),
                             &act.plugin_id,
                             &act.action_id,
                             act.merged_settings_json(),
+                            crate::core::plugin_bridge::CreateActionDeviceInfo::from_kind(move_dev_kind),
                         );
                     }
                 };
@@ -7045,7 +7793,7 @@ impl MainWindow {
                         .current_page()
                         .and_then(|p| p.keys.get(&k))
                         .and_then(|a| a.active_appearance().icon_path.as_deref())
-                        .map(|p| p.to_lowercase().ends_with(".gif"))
+                        .map(crate::core::animation::GifAnimation::is_animated_media)
                         .unwrap_or(false);
                     if is_gif {
                         hw.borrow().sync_hardware_page(&dev.dev_path, &dev.stable_key(), dev.kind, profile);
@@ -7615,9 +8363,11 @@ fn sync_multi_action_virtual_slots(
     device_key: &str,
     parent_slot: &str,
     act: &KeyAction,
+    device_kind: DeviceKind,
     pm: &PluginManager,
 ) {
     let merged = act.merged_settings_json();
+    let dev_info = crate::core::plugin_bridge::CreateActionDeviceInfo::from_kind(device_kind);
     for seq_key in ["steps", "steps_b"] {
         let steps: Vec<MultiActionStep> = merged
             .get(seq_key)
@@ -7634,7 +8384,7 @@ fn sync_multi_action_virtual_slots(
             {
                 if !step_id.is_empty() && !plugin_id.is_empty() && !action_id.is_empty() {
                     let vslot = MultiActionStep::virtual_bridge_slot(device_key, parent_slot, &step_id);
-                    pm.bridge.create_action(&vslot, &plugin_id, &action_id, settings);
+                    pm.bridge.create_action_for_device(&vslot, &plugin_id, &action_id, settings, dev_info);
                 }
             }
         }
@@ -7866,6 +8616,7 @@ fn sync_device_runtime(
     );
     pm.bridge.clear_device_actions(device_key);
     pm.clear_device_live_config_rows(device_key);
+    clear_device_slot_transitions(device_key);
     let stamp_prefix = format!("{device_key}::");
     BRIDGE_MEDIA_STAMPS.with(|m| {
         m.borrow_mut().retain(|k, _| !k.starts_with(&stamp_prefix));
@@ -7873,11 +8624,12 @@ fn sync_device_runtime(
     MULTI_VIRTUAL_VISUALS.with(|m| {
         m.borrow_mut().retain(|k, _| !k.starts_with(&stamp_prefix));
     });
+    let dev_info = crate::core::plugin_bridge::CreateActionDeviceInfo::from_kind(profile.device_kind);
     if let Some(page) = profile.current_page() {
         let _ = native_host.sync_page(device_key, page);
         for (k, act) in &page.keys {
             if act.action_id == "ballista.multi_action" {
-                sync_multi_action_virtual_slots(device_key, &format!("key_{k}"), act, pm);
+                sync_multi_action_virtual_slots(device_key, &format!("key_{k}"), act, profile.device_kind, pm);
             } else if !act.plugin_id.is_empty()
                 && act.plugin_id != "system"
                 && !native_host.is_native_plugin(&act.plugin_id)
@@ -7898,11 +8650,12 @@ fn sync_device_runtime(
                         map.insert(format!("{scoped}#s{si}"), (app.icon_path.clone(), app.icon_scale, stamp));
                     }
                 });
-                pm.bridge.create_action(
+                pm.bridge.create_action_for_device(
                     &scoped,
                     &act.plugin_id,
                     &act.action_id,
                     act.merged_settings_json(),
+                    dev_info,
                 );
             }
         }
@@ -7923,11 +8676,12 @@ fn sync_device_runtime(
                         m.borrow_mut()
                             .insert(format!("{scoped}#s0"), (app.icon_path.clone(), app.icon_scale, stamp));
                     });
-                    pm.bridge.create_action(
+                    pm.bridge.create_action_for_device(
                         &scoped,
                         &act.plugin_id,
                         &act.action_id,
                         act.merged_settings_json(),
+                        dev_info,
                     );
                 }
             }
@@ -7947,19 +8701,12 @@ fn sync_device_runtime(
                     m.borrow_mut()
                         .insert(format!("{scoped}#s0"), (app.icon_path.clone(), app.icon_scale, stamp));
                 });
-                let (tw, th) = profile
-                    .device_kind
-                    .touchscreen_size()
-                    .map(|(w, h)| (Some(w), Some(h)))
-                    .unwrap_or((None, None));
-                pm.bridge.create_action_with_device(
+                pm.bridge.create_action_for_device(
                     &scoped,
                     &act.plugin_id,
                     &act.action_id,
                     act.merged_settings_json(),
-                    tw,
-                    th,
-                    Some(profile.device_kind.dial_count()),
+                    dev_info,
                 );
             }
         }

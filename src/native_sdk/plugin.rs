@@ -584,6 +584,10 @@ pub trait BallistaAction: Send {
     /// (when swipe mode is set to `SendToAction`).
     fn on_touch_strip_swipe(&mut self, _ctx: &mut ActionContext, _is_right: bool) {}
 
+    /// Optional periodic tick interval. Returning a sub-150ms interval (e.g. `16ms`) automatically
+    /// activates Ballista's on-demand 60 FPS Studio Canvas / ~30 FPS hardware animation burst loop
+    /// and returns to idle when `tick_interval()` goes back to `None` or `>= 150ms`.
+    /// Tip: cache static card pixels between animation frames so `render_visual_for_surface` only blits.
     fn tick_interval(&self) -> Option<Duration> {
         None
     }

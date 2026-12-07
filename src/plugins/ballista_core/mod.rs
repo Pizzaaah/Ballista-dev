@@ -1,3 +1,4 @@
+pub mod calendar;
 pub mod clock;
 pub mod deck_control;
 pub mod folder;
@@ -43,7 +44,7 @@ impl BallistaPlugin for BallistaCorePlugin {
             ActionDescriptor {
                 id: "ballista.system_metrics".into(),
                 name: "System Metrics".into(),
-                description: "Live CPU, RAM, temperature, or disk usage as a percentage, sparkline graph, or gauge.".into(),
+                description: "Live CPU, RAM, temperature, disk, GPU, or system uptime readout as a percentage, sparkline graph, or gauge.".into(),
                 icon_name: "utilities-system-monitor-symbolic".into(),
                 caps: TargetCaps::KEYS_AND_DIALS,
                 default_title: String::new(),
@@ -65,6 +66,16 @@ impl BallistaPlugin for BallistaCorePlugin {
                 name: "Clock".into(),
                 description: "Crisp native Digital or Analog clock with 12/24h, date, and timezone support.".into(),
                 icon_name: "preferences-system-time-symbolic".into(),
+                caps: TargetCaps::KEYS_AND_DIALS,
+                default_title: String::new(),
+                title_editable: TargetCaps::NONE,
+                show_in_sidebar: true,
+            },
+            ActionDescriptor {
+                id: "ballista.calendar".into(),
+                name: "Calendar".into(),
+                description: "Today's date and color-coded agenda from Desktop Online Accounts (GNOME/EDS, KDE Akonadi) or ICS feeds with paged keys and vertical-scrolling dials.".into(),
+                icon_name: "x-office-calendar-symbolic".into(),
                 caps: TargetCaps::KEYS_AND_DIALS,
                 default_title: String::new(),
                 title_editable: TargetCaps::NONE,
@@ -159,6 +170,7 @@ impl BallistaPlugin for BallistaCorePlugin {
             "ballista.system_metrics" => Some(Box::new(system_metrics::SystemMetricsAction::new())),
             "ballista.run_command" => Some(Box::new(run_command::RunCommandAction::new())),
             "ballista.clock" => Some(Box::new(clock::ClockAction::new())),
+            "ballista.calendar" => Some(Box::new(calendar::CalendarAction::new())),
             "ballista.media" => Some(Box::new(media::MediaAction::new())),
             "ballista.folder" => Some(Box::new(folder::FolderAction::new())),
             "ballista.folder_back" => Some(Box::new(folder::FolderBackAction::new())),
@@ -180,11 +192,11 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
-    fn ballista_core_registers_all_10_visible_actions_with_strict_surface_caps() {
+    fn ballista_core_registers_all_11_visible_actions_with_strict_surface_caps() {
         let plugin = BallistaCorePlugin::new();
         let descs = plugin.actions();
         let visible: Vec<&ActionDescriptor> = descs.iter().filter(|d| d.show_in_sidebar).collect();
-        assert_eq!(visible.len(), 10);
+        assert_eq!(visible.len(), 11);
 
         let cap_of = |id: &str| {
             descs
@@ -198,6 +210,7 @@ mod tests {
         assert_eq!(cap_of("ballista.media"), TargetCaps::KEYS_AND_DIALS);
         assert_eq!(cap_of("ballista.system_metrics"), TargetCaps::KEYS_AND_DIALS);
         assert_eq!(cap_of("ballista.clock"), TargetCaps::KEYS_AND_DIALS);
+        assert_eq!(cap_of("ballista.calendar"), TargetCaps::KEYS_AND_DIALS);
         assert_eq!(cap_of("ballista.deck_control"), TargetCaps::KEYS_AND_DIALS);
         assert_eq!(cap_of("ballista.hotkey"), TargetCaps::KEYS_AND_DIALS);
 
@@ -573,6 +586,7 @@ mod tests {
         for id in [
             "ballista.system_metrics",
             "ballista.clock",
+            "ballista.calendar",
             "ballista.media",
             "ballista.timer_dial",
         ] {

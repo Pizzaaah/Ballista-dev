@@ -2895,7 +2895,7 @@ impl HardwareManager {
 
                 let gif_path_opt = appearance
                     .and_then(|a| a.icon_path.as_deref())
-                    .filter(|p| p.to_lowercase().ends_with(".gif") && Path::new(p).exists());
+                    .filter(|p| GifAnimation::may_be_animated(p) && Path::new(p).exists());
 
                 if let Some(path) = gif_path_opt {
                     // Check if already running under brief lock first (zero disk read if unchanged)
@@ -2909,8 +2909,8 @@ impl HardwareManager {
                     if already_running {
                         continue;
                     }
-                    // Verify multi-frame GIF BEFORE registering animation so 1-frame GIFs render statically
-                    if GifAnimation::is_animated_gif(path) {
+                    // Verify multi-frame GIF/WebP/APNG BEFORE registering animation so static images render statically
+                    if GifAnimation::is_animated_media(path) {
                         let stop_flag = Arc::new(AtomicBool::new(false));
                         {
                             let mut anim_lock = self.active_animations.lock().unwrap();
@@ -3086,7 +3086,7 @@ impl HardwareManager {
                 .filter(|p| p.dial_actions.is_empty() && !p.has_touch_strip_action())
                 .and_then(|p| p.touchscreen_action.as_ref())
                 .and_then(|a| a.active_appearance().icon_path.as_deref())
-                .filter(|p| p.to_lowercase().ends_with(".gif") && Path::new(p).exists());
+                .filter(|p| GifAnimation::may_be_animated(p) && Path::new(p).exists());
 
             if let Some(path) = touch_gif_path {
                 let already_running = {
@@ -3099,7 +3099,7 @@ impl HardwareManager {
                 if already_running {
                     return;
                 }
-                if GifAnimation::is_animated_gif(path) {
+                if GifAnimation::is_animated_media(path) {
                     let stop_flag = Arc::new(AtomicBool::new(false));
                     {
                         let mut anim_lock = self.active_animations.lock().unwrap();

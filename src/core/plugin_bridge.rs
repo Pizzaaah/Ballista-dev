@@ -126,6 +126,51 @@ pub struct BridgeActionMeta {
     pub states: Vec<BridgeActionStateMeta>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CreateActionDeviceInfo {
+    pub rows: Option<usize>,
+    pub cols: Option<usize>,
+    pub key_width: Option<u32>,
+    pub key_height: Option<u32>,
+    pub strip_width: Option<u32>,
+    pub strip_height: Option<u32>,
+    pub dial_count: Option<usize>,
+}
+
+impl CreateActionDeviceInfo {
+    pub fn from_kind(kind: crate::models::DeviceKind) -> Self {
+        let (rows, cols) = kind.grid_dimensions();
+        let (key_width, key_height) = kind
+            .key_image_size()
+            .map(|(w, h)| (Some(w), Some(h)))
+            .unwrap_or((None, None));
+        let (strip_width, strip_height) = kind
+            .touchscreen_size()
+            .map(|(w, h)| (Some(w), Some(h)))
+            .unwrap_or((None, None));
+        Self {
+            rows: Some(rows),
+            cols: Some(cols),
+            key_width,
+            key_height,
+            strip_width,
+            strip_height,
+            dial_count: Some(kind.dial_count()),
+        }
+    }
+}
+
+/// Optional host-driven transition applied when a new `set_frame` or `set_media` visual arrives.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct BridgeTransition {
+    /// Transition kind: `crossfade`, `slide_left`, `slide_right`, `slide_up`, `slide_down`,
+    /// `pop`, `flip_x`, `flip_y`, `wipe_up`, `wipe_right`.
+    pub kind: String,
+    /// Duration in milliseconds (clamped by the host to `60..=1500` ms; defaults to `220` ms).
+    #[serde(default)]
+    pub duration_ms: Option<u32>,
+}
+
 #[derive(Debug, Serialize, Default)]
 pub struct BridgeCommand {
     pub cmd: String,
@@ -170,11 +215,21 @@ pub struct BridgeCommand {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_long: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub rows: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cols: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub strip_width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strip_height: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dial_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sleeping: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
 }
@@ -217,6 +272,8 @@ pub enum BridgeEvent {
         halign: Option<f64>,
         #[serde(default)]
         state: Option<usize>,
+        #[serde(default)]
+        transition: Option<BridgeTransition>,
     },
     /// High-frequency volatile live frame (e.g. 20-30 FPS VU meters, waveforms, live stats).
     /// Decoded off the GTK main thread into `DecodedFrame` and rendered directly to the target
@@ -237,6 +294,9 @@ pub enum BridgeEvent {
         /// Optional vertical origin on the Touch Strip for fast partial/dirty-rect updates (default 0).
         #[serde(default)]
         y: Option<u16>,
+        /// Optional host-driven animation transition from the slot's previous frame into this frame.
+        #[serde(default)]
+        transition: Option<BridgeTransition>,
     },
     #[serde(skip)]
     DecodedFrame {
@@ -247,6 +307,7 @@ pub enum BridgeEvent {
         /// `Some((x, y))` = explicit partial dirty-rect origin on the Touch Strip.
         region: Option<(u16, u16)>,
         rgba: Arc<Vec<u8>>,
+        transition: Option<BridgeTransition>,
     },
     #[serde(rename = "set_label")]
     SetLabel {
@@ -372,6 +433,7 @@ fn normalize_bridge_event(event: BridgeEvent) -> Option<BridgeEvent> {
             height,
             x,
             y,
+            transition,
         } => {
             let raw = decode_base64(&data)?;
             let fmt = format
@@ -406,6 +468,7 @@ fn normalize_bridge_event(event: BridgeEvent) -> Option<BridgeEvent> {
                 height: h,
                 region,
                 rgba: Arc::new(rgba),
+                transition,
             })
         }
         other => Some(other),
@@ -912,20 +975,13 @@ impl PluginBridge {
         });
     }
 
-    pub fn create_action(&self, slot: &str, plugin_id: &str, action_id: &str, settings: HashMap<String, serde_json::Value>) {
-        self.create_action_with_device(slot, plugin_id, action_id, settings, None, None, None);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_action_with_device(
+    pub fn create_action_for_device(
         &self,
         slot: &str,
         plugin_id: &str,
         action_id: &str,
         settings: HashMap<String, serde_json::Value>,
-        strip_width: Option<u32>,
-        strip_height: Option<u32>,
-        dial_count: Option<usize>,
+        device: CreateActionDeviceInfo,
     ) {
         if let Ok(mut owners) = self.slot_owners.lock() {
             owners.insert(slot.to_string(), plugin_id.to_string());
@@ -938,12 +994,27 @@ impl PluginBridge {
                 slot: Some(slot.into()),
                 action_id: Some(action_id.into()),
                 settings: Some(settings),
-                strip_width,
-                strip_height,
-                dial_count,
+                rows: device.rows,
+                cols: device.cols,
+                key_width: device.key_width,
+                key_height: device.key_height,
+                strip_width: device.strip_width,
+                strip_height: device.strip_height,
+                dial_count: device.dial_count,
                 ..Default::default()
             },
         );
+    }
+
+    pub fn send_device_sleep(&self, device_key: &str, sleeping: bool) {
+        let cmd = BridgeCommand {
+            cmd: "device_sleep".into(),
+            slot: Some(device_key.into()),
+            sleeping: Some(sleeping),
+            ..Default::default()
+        };
+        self.broadcast_to_all_natives(&cmd);
+        self.send_command(cmd);
     }
 
     pub fn destroy_action(&self, slot: &str) {
@@ -1424,11 +1495,13 @@ mod tests {
             height: Some(1),
             x: None,
             y: None,
+            transition: None,
         };
         match normalize_bridge_event(ev) {
-            Some(BridgeEvent::DecodedFrame { slot, width, height, region, rgba }) => {
+            Some(BridgeEvent::DecodedFrame { slot, width, height, region, rgba, transition }) => {
                 assert_eq!(slot, "dev::key_0");
                 assert_eq!((width, height, region), (2, 1, None));
+                assert_eq!(transition, None);
                 assert_eq!(&*rgba, &[255, 0, 128, 255, 10, 20, 30, 255]);
             }
             other => panic!("Expected DecodedFrame, got {:?}", other),
@@ -1594,5 +1667,82 @@ mod tests {
         let inline_row: BridgeConfigRow = serde_json::from_str(inline_json).expect("inline row");
         assert!(inline_row.inline);
         assert_eq!(inline_row.button_label, "Enable");
+    }
+
+    #[test]
+    fn create_action_device_info_and_device_sleep_serialize_cleanly() {
+        let info = CreateActionDeviceInfo::from_kind(crate::models::DeviceKind::StreamDeckPlus);
+        assert_eq!(info.rows, Some(2));
+        assert_eq!(info.cols, Some(4));
+        assert_eq!(info.key_width, Some(120));
+        assert_eq!(info.key_height, Some(120));
+        assert_eq!(info.strip_width, Some(800));
+        assert_eq!(info.strip_height, Some(100));
+        assert_eq!(info.dial_count, Some(4));
+
+        let create_cmd = BridgeCommand {
+            cmd: "create_action".into(),
+            slot: Some("deck1::key_0".into()),
+            rows: info.rows,
+            cols: info.cols,
+            key_width: info.key_width,
+            key_height: info.key_height,
+            strip_width: info.strip_width,
+            strip_height: info.strip_height,
+            dial_count: info.dial_count,
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&create_cmd).expect("serialize create_action");
+        assert_eq!(v["rows"], 2);
+        assert_eq!(v["cols"], 4);
+        assert_eq!(v["key_width"], 120);
+        assert_eq!(v["key_height"], 120);
+        assert_eq!(v["strip_width"], 800);
+        assert_eq!(v["strip_height"], 100);
+        assert_eq!(v["dial_count"], 4);
+        assert!(v.get("sleeping").is_none());
+
+        let sleep_cmd = BridgeCommand {
+            cmd: "device_sleep".into(),
+            slot: Some("deck1".into()),
+            sleeping: Some(true),
+            ..Default::default()
+        };
+        let sv = serde_json::to_value(&sleep_cmd).expect("serialize device_sleep");
+        assert_eq!(sv["cmd"], "device_sleep");
+        assert_eq!(sv["slot"], "deck1");
+        assert_eq!(sv["sleeping"], true);
+    }
+
+    #[test]
+    fn set_frame_and_set_media_transitions_deserialize_and_normalize() {
+        // 1x1 RGBA pixel (base64 for [255, 0, 128, 255])
+        let frame_json = r#"{"event":"set_frame","slot":"deck::key_0","data":"/wCA/w==","format":"rgba","width":1,"height":1,"transition":{"kind":"slide_left","duration_ms":240}}"#;
+        let ev: BridgeEvent = serde_json::from_str(frame_json).expect("deserialize set_frame");
+        let norm = normalize_bridge_event(ev).expect("normalize set_frame");
+        match norm {
+            BridgeEvent::DecodedFrame { slot, width, height, transition, rgba, .. } => {
+                assert_eq!(slot, "deck::key_0");
+                assert_eq!((width, height), (1, 1));
+                assert_eq!(&*rgba, &[255, 0, 128, 255]);
+                let tr = transition.expect("transition preserved");
+                assert_eq!(tr.kind, "slide_left");
+                assert_eq!(tr.duration_ms, Some(240));
+            }
+            other => panic!("unexpected normalized event: {other:?}"),
+        }
+
+        let media_json = r#"{"event":"set_media","slot":"deck::key_1","media_path":"/tmp/a.png","transition":{"kind":"pop"}}"#;
+        let mev: BridgeEvent = serde_json::from_str(media_json).expect("deserialize set_media");
+        match mev {
+            BridgeEvent::SetMedia { slot, media_path, transition, .. } => {
+                assert_eq!(slot, "deck::key_1");
+                assert_eq!(media_path, "/tmp/a.png");
+                let tr = transition.expect("media transition");
+                assert_eq!(tr.kind, "pop");
+                assert_eq!(tr.duration_ms, None);
+            }
+            other => panic!("unexpected media event: {other:?}"),
+        }
     }
 }
