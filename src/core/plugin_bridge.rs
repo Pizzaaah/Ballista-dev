@@ -163,10 +163,18 @@ impl CreateActionDeviceInfo {
 /// Optional host-driven transition applied when a new `set_frame` or `set_media` visual arrives.
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct BridgeTransition {
-    /// Transition kind: `crossfade`, `slide_left`, `slide_right`, `slide_up`, `slide_down`,
-    /// `pop`, `flip_x`, `flip_y`, `wipe_up`, `wipe_right`.
+    /// Transition kind:
+    /// - Basic: `crossfade`, `slide_left`, `slide_right`, `slide_up`, `slide_down`,
+    ///   `pop`, `flip_x`, `flip_y`, `wipe_up`, `wipe_right`
+    /// - Carousel (gap + rounded cards + subtle scale dip):
+    ///   `carousel_left`, `carousel_right`, `carousel_up`, `carousel_down`
+    /// - Deep Z-Rise Peel (top card peels away with shadow, deep rear card surges forward):
+    ///   `deck_left`, `deck_right`, `deck_up`, `deck_down`
+    /// - 3D Deck Shuffle (cards separate, flip Z-order, rear card sweeps in front):
+    ///   `shuffle_left`, `shuffle_right`, `shuffle_up`, `shuffle_down`
     pub kind: String,
-    /// Duration in milliseconds (clamped by the host to `60..=1500` ms; defaults to `220` ms).
+    /// Duration in milliseconds (clamped by the host to `60..=1500` ms;
+    /// defaults to `300` ms for `deck_*`, `320` ms for `shuffle_*`, and `220` ms for others).
     #[serde(default)]
     pub duration_ms: Option<u32>,
 }

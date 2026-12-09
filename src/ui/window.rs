@@ -3544,7 +3544,7 @@ impl MainWindow {
                                 .as_ref()
                                 .and_then(|tr| {
                                     crate::core::animation::TransitionKind::parse(&tr.kind).map(|k| {
-                                        (k, crate::core::animation::clamp_transition_duration_ms(tr.duration_ms))
+                                        (k, k.resolve_duration_ms(tr.duration_ms))
                                     })
                                 })
                                 .filter(|_| {
@@ -4414,7 +4414,7 @@ impl MainWindow {
                         let parsed_tr = if region.is_none() {
                             transition.as_ref().and_then(|tr| {
                                 crate::core::animation::TransitionKind::parse(&tr.kind).map(|k| {
-                                    (k, crate::core::animation::clamp_transition_duration_ms(tr.duration_ms))
+                                    (k, k.resolve_duration_ms(tr.duration_ms))
                                 })
                             })
                         } else {

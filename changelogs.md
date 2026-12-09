@@ -1,5 +1,12 @@
 # Changelogs
 
+## 0.1.19
+- Expanded **Host-Driven Slot Transitions** (`set_frame` and `set_media`) with **12 new horizontal and vertical card transition styles** powered by clipped bilinear blitting and analytical rounded-box drop shadows (`< 0.25 ms`/frame at 60 FPS Studio Canvas / ~30 FPS Stream Deck hardware):
+  - **Carousel** (`carousel_left`, `carousel_right`, `carousel_up`, `carousel_down`, default `220 ms`): rounded cards separated by a dark gutter with subtle `96%` scale dip and gentle dimming.
+  - **Deep Z-Rise Peel** (`deck_left`, `deck_right`, `deck_up`, `deck_down`, default `300 ms`): two-beat depth peel where the foreground card lifts and slides away with a soft trailing shadow while the deep `70%` rear card surges forward into focus.
+  - **3D Deck Shuffle** (`shuffle_left`, `shuffle_right`, `shuffle_up`, `shuffle_down`, default `320 ms`): cards separate along the active axis, flip Z-order mid-flight so the rear card sweeps in front with a drop shadow, and tuck the previous card behind.
+- Preserved all 10 existing basic & utility transitions (`slide_*`, `crossfade`, `pop`, `flip_*`, `wipe_*`) and added per-style default duration resolution (`TransitionKind::resolve_duration_ms`).
+
 ## 0.1.18
 - Added the built-in cross-DE **Calendar** core action (`Keys` & `Dials`, monochrome `x-office-calendar-symbolic` sidebar icon): auto-detects **GNOME / Evolution Data Server** (D-Bus, preserving calendar accent colors), **KDE Plasma / Akonadi** (`konsolekalendar` + `eventviewsrc` colors + `std.ics` fallback), or universal **`.ics` files, `vdirsyncer` directories, and `https://` / `webcal://` feeds** with full RFC 5545 recurrence (`RRULE`, `EXDATE`, `RECURRENCE-ID`, all-day & multi-day events), paged `120×120` key carousels, vertical-scrolling `200×100` dial cards, 10-second idle auto-return, and buttery **60 FPS Studio Canvas / ~30 FPS hardware** continuous spring-physics scrolling with pixel-cached cards.
 - Added **System Uptime** to **System Metrics** (emerald-green readout with boot timestamp `Since HH:MM` / `Up Day HH:MM`, reading `/proc/uptime` with `sysinfo` fallback and hiding irrelevant style/accent rows).

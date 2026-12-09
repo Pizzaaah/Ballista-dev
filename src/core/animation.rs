@@ -337,6 +337,18 @@ pub enum TransitionKind {
     SlideRight,
     SlideUp,
     SlideDown,
+    CarouselLeft,
+    CarouselRight,
+    CarouselUp,
+    CarouselDown,
+    DeckLeft,
+    DeckRight,
+    DeckUp,
+    DeckDown,
+    ShuffleLeft,
+    ShuffleRight,
+    ShuffleUp,
+    ShuffleDown,
     Pop,
     FlipX,
     FlipY,
@@ -352,6 +364,18 @@ impl TransitionKind {
             "slide_right" => Some(Self::SlideRight),
             "slide_up" => Some(Self::SlideUp),
             "slide_down" => Some(Self::SlideDown),
+            "carousel_left" => Some(Self::CarouselLeft),
+            "carousel_right" => Some(Self::CarouselRight),
+            "carousel_up" => Some(Self::CarouselUp),
+            "carousel_down" => Some(Self::CarouselDown),
+            "deck_left" => Some(Self::DeckLeft),
+            "deck_right" => Some(Self::DeckRight),
+            "deck_up" => Some(Self::DeckUp),
+            "deck_down" => Some(Self::DeckDown),
+            "shuffle_left" => Some(Self::ShuffleLeft),
+            "shuffle_right" => Some(Self::ShuffleRight),
+            "shuffle_up" => Some(Self::ShuffleUp),
+            "shuffle_down" => Some(Self::ShuffleDown),
             "pop" | "zoom" => Some(Self::Pop),
             "flip_x" => Some(Self::FlipX),
             "flip_y" => Some(Self::FlipY),
@@ -359,6 +383,24 @@ impl TransitionKind {
             "wipe_right" => Some(Self::WipeRight),
             _ => None,
         }
+    }
+
+    /// Default duration tuned per transition style so high-depth card stack & shuffle
+    /// transitions have room to read clearly on both 60 FPS Canvas and ~30 FPS Stream Deck LCDs.
+    pub fn default_duration_ms(self) -> u32 {
+        match self {
+            Self::DeckLeft | Self::DeckRight | Self::DeckUp | Self::DeckDown => 300,
+            Self::ShuffleLeft | Self::ShuffleRight | Self::ShuffleUp | Self::ShuffleDown => 320,
+            _ => 220,
+        }
+    }
+
+    /// Resolves an optional plugin-supplied duration with this transition's ideal default,
+    /// clamped into the host's safe responsive range (`60..=1500` ms).
+    pub fn resolve_duration_ms(self, duration_ms: Option<u32>) -> u32 {
+        clamp_transition_duration_ms(Some(
+            duration_ms.unwrap_or_else(|| self.default_duration_ms()),
+        ))
     }
 }
 
@@ -470,6 +512,470 @@ fn ease_out_back(t: f32) -> f32 {
     const C3: f32 = C1 + 1.0;
     let x = t - 1.0;
     1.0 + C3 * x * x * x + C1 * x * x
+}
+
+#[inline]
+fn ease_out_back_subtle(t: f32) -> f32 {
+    const C1: f32 = 0.65;
+    const C3: f32 = C1 + 1.0;
+    let x = t - 1.0;
+    1.0 + C3 * x * x * x + C1 * x * x
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AxisDir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl AxisDir {
+    #[inline]
+    fn is_horizontal(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
+    #[inline]
+    fn sign(self) -> f32 {
+        match self {
+            Self::Left | Self::Up => -1.0,
+            Self::Right | Self::Down => 1.0,
+        }
+    }
+}
+
+/// Signed distance to an axis-aligned rounded rectangle centered at `(0, 0)`.
+/// Negative inside, `0` on the border, positive outside.
+#[inline]
+fn sd_rounded_box(px: f32, py: f32, half_w: f32, half_h: f32, radius: f32) -> f32 {
+    let r = radius.clamp(0.0, half_w.min(half_h));
+    let qx = px.abs() - (half_w - r);
+    let qy = py.abs() - (half_h - r);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+fn fill_solid_backdrop(out: &mut [u8], rgb: [u8; 3]) {
+    for px in out.chunks_exact_mut(4) {
+        px[0] = rgb[0];
+        px[1] = rgb[1];
+        px[2] = rgb[2];
+        px[3] = 255;
+    }
+}
+
+/// Darkens pixels around/beneath a floating rounded card using an analytical signed-distance
+/// quadratic falloff so shadows trail cleanly in both horizontal and vertical directions.
+#[allow(clippy::too_many_arguments)]
+fn draw_soft_card_shadow(
+    dst: &mut [u8],
+    w: u32,
+    h: u32,
+    center_x: f32,
+    center_y: f32,
+    half_w: f32,
+    half_h: f32,
+    radius: f32,
+    pad: f32,
+    max_alpha: f32,
+) {
+    if max_alpha <= 0.004 || pad <= 0.5 {
+        return;
+    }
+    let wf = w as f32;
+    let hf = h as f32;
+    let x0 = (center_x - half_w - pad).floor().max(0.0) as i32;
+    let x1 = (center_x + half_w + pad).ceil().min(wf) as i32;
+    let y0 = (center_y - half_h - pad).floor().max(0.0) as i32;
+    let y1 = (center_y + half_h + pad).ceil().min(hf) as i32;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let w_usize = w as usize;
+    let inv_pad = 1.0 / pad;
+    for y in y0..y1 {
+        let py = y as f32 + 0.5 - center_y;
+        let row = (y as usize) * w_usize * 4;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5 - center_x;
+            let d = sd_rounded_box(px, py, half_w, half_h, radius);
+            if d >= pad {
+                continue;
+            }
+            let norm = (d.max(0.0) * inv_pad).clamp(0.0, 1.0);
+            let falloff = 1.0 - norm;
+            let sh_a = (max_alpha * falloff * falloff).clamp(0.0, 0.92);
+            let keep = 1.0 - sh_a;
+            let idx = row + (x as usize) * 4;
+            dst[idx] = (dst[idx] as f32 * keep).round() as u8;
+            dst[idx + 1] = (dst[idx + 1] as f32 * keep).round() as u8;
+            dst[idx + 2] = (dst[idx + 2] as f32 * keep).round() as u8;
+        }
+    }
+}
+
+/// Composites a scaled, rounded, optionally dimmed & rim-lit card onto `dst` via clipped
+/// inverse bilinear sampling (skips empty background pixels for `< 0.25 ms` frame times).
+#[allow(clippy::too_many_arguments)]
+fn blit_transformed_card(
+    dst: &mut [u8],
+    src: &[u8],
+    w: u32,
+    h: u32,
+    dx: f32,
+    dy: f32,
+    scale: f32,
+    radius: f32,
+    brightness: f32,
+    alpha: f32,
+    rim_alpha: f32,
+) {
+    if alpha <= 0.004 || scale <= 0.05 {
+        return;
+    }
+    let wf = w as f32;
+    let hf = h as f32;
+    let cx = wf * 0.5 + dx;
+    let cy = hf * 0.5 + dy;
+    let half_w = wf * 0.5 * scale;
+    let half_h = hf * 0.5 * scale;
+    let x0 = (cx - half_w - 1.0).floor().max(0.0) as i32;
+    let x1 = (cx + half_w + 1.0).ceil().min(wf) as i32;
+    let y0 = (cy - half_h - 1.0).floor().max(0.0) as i32;
+    let y1 = (cy + half_h + 1.0).ceil().min(hf) as i32;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let inv_scale = 1.0 / scale;
+    let max_sx = (w - 1) as f32;
+    let max_sy = (h - 1) as f32;
+    let w_usize = w as usize;
+
+    for y in y0..y1 {
+        let py = y as f32 + 0.5 - cy;
+        let sy = (py * inv_scale + hf * 0.5 - 0.5).clamp(0.0, max_sy);
+        let row = (y as usize) * w_usize * 4;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5 - cx;
+            let d = sd_rounded_box(px, py, half_w, half_h, radius);
+            let mask = (0.5 - d).clamp(0.0, 1.0);
+            if mask <= 0.002 {
+                continue;
+            }
+            let sx = (px * inv_scale + wf * 0.5 - 0.5).clamp(0.0, max_sx);
+            let fg = sample_bilinear(src, w, h, sx, sy);
+            let mut r = fg[0] as f32 * brightness;
+            let mut g = fg[1] as f32 * brightness;
+            let mut b = fg[2] as f32 * brightness;
+
+            if rim_alpha > 0.004 && d > -1.8 {
+                let rim = (1.0 - (d + 0.85).abs() / 0.95).clamp(0.0, 1.0) * rim_alpha;
+                let inv_rim = 1.0 - rim;
+                r = r * inv_rim + 255.0 * rim;
+                g = g * inv_rim + 255.0 * rim;
+                b = b * inv_rim + 255.0 * rim;
+            }
+
+            let a = (fg[3] as f32 / 255.0) * alpha * mask;
+            let inv = 1.0 - a;
+            let idx = row + (x as usize) * 4;
+            dst[idx] = (r * a + dst[idx] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            dst[idx + 1] = (g * a + dst[idx + 1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            dst[idx + 2] = (b * a + dst[idx + 2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            dst[idx + 3] = 255;
+        }
+    }
+}
+
+/// Axis-unified Calendar-style carousel: rounded cards separated by a dark gutter,
+/// subtle `96%` scale dip and gentle dimming during motion.
+fn composite_carousel(
+    out: &mut [u8],
+    prev: &[u8],
+    next: &[u8],
+    w: u32,
+    h: u32,
+    dir: AxisDir,
+    t: f32,
+) {
+    fill_solid_backdrop(out, [14, 17, 25]);
+    let e = ease_out_cubic(t);
+    let min_dim = w.min(h) as f32;
+    let gap = (min_dim * 0.05).clamp(2.0, 10.0);
+    let rad = (min_dim * 0.065).clamp(1.0, 12.0);
+    let span = if dir.is_horizontal() { w as f32 } else { h as f32 };
+    let travel = span + gap;
+    let sign = dir.sign();
+
+    let prev_off = sign * e * travel;
+    let next_off = -sign * (1.0 - e) * travel;
+    let (pdx, pdy, ndx, ndy) = if dir.is_horizontal() {
+        (prev_off, 0.0, next_off, 0.0)
+    } else {
+        (0.0, prev_off, 0.0, next_off)
+    };
+
+    blit_transformed_card(
+        out,
+        prev,
+        w,
+        h,
+        pdx,
+        pdy,
+        1.0 - 0.04 * e,
+        rad,
+        1.0 - 0.28 * e,
+        1.0,
+        0.16,
+    );
+    blit_transformed_card(
+        out,
+        next,
+        w,
+        h,
+        ndx,
+        ndy,
+        0.96 + 0.04 * e,
+        rad,
+        0.72 + 0.28 * e,
+        1.0,
+        0.16,
+    );
+}
+
+/// Axis-unified Deep Z-Rise Peel (`deck_left/right/up/down`):
+/// Two-beat depth choreography — top card lifts and peels off in the named direction with a
+/// soft trailing shadow while the next card sits deep behind (`70%` scale) before surging forward.
+fn composite_deck(
+    out: &mut [u8],
+    prev: &[u8],
+    next: &[u8],
+    w: u32,
+    h: u32,
+    dir: AxisDir,
+    t: f32,
+) {
+    fill_solid_backdrop(out, [9, 11, 18]);
+    let wf = w as f32;
+    let hf = h as f32;
+    let min_dim = w.min(h) as f32;
+    let rad = (min_dim * 0.07).clamp(1.0, 14.0);
+    let span = if dir.is_horizontal() { wf } else { hf };
+    let sign = dir.sign();
+
+    // Beat 1 (t = 0.00..0.62): Top card lifts subtly and peels cleanly out of the way.
+    let t_front = (t / 0.62).min(1.0);
+    let e_front = ease_in_out_cubic(t_front);
+
+    // Beat 2 (t = 0.34..1.00): Rear card lingers in deep Z-space, then surges forward to 1.0.
+    let t_back = ((t - 0.34) / 0.66).clamp(0.0, 1.0);
+    let e_back = ease_out_back_subtle(t_back);
+
+    let bg_scale = (0.70 + 0.30 * e_back).clamp(0.65, 1.02);
+    let bg_bright = 0.38 + 0.62 * ease_out_cubic(t_back);
+    let bg_rim = 0.40 * (1.0 - t_back);
+    let bg_rad = if t_back < 0.96 { rad } else { 0.0 };
+    let (bg_dx, bg_dy) = if dir.is_horizontal() {
+        (
+            -sign * (1.0 - e_back) * (wf * 0.04),
+            (1.0 - e_back) * (hf * 0.08),
+        )
+    } else {
+        (0.0, -sign * (1.0 - e_back) * (hf * 0.07))
+    };
+
+    // 1. Rear card deep in the stack
+    blit_transformed_card(
+        out,
+        next,
+        w,
+        h,
+        bg_dx,
+        bg_dy,
+        bg_scale,
+        bg_rad,
+        bg_bright,
+        1.0,
+        bg_rim,
+    );
+
+    // 2. Foreground card peeling away with trailing drop shadow
+    if t_front < 0.995 {
+        let lift = (e_front * std::f32::consts::PI).sin();
+        let fg_scale = 1.0 + 0.03 * lift;
+        let primary = sign * e_front * (span * 1.12);
+        let (fg_dx, fg_dy, sh_ox, sh_oy) = if dir.is_horizontal() {
+            (primary, -lift * (hf * 0.02), -sign * (min_dim * 0.05), min_dim * 0.02)
+        } else {
+            (0.0, primary, 0.0, -sign * (min_dim * 0.05))
+        };
+        let shadow_pad = (min_dim * 0.16).clamp(3.0, 24.0);
+        let shadow_alpha = 0.80 * (1.0 - e_front * 0.45);
+        draw_soft_card_shadow(
+            out,
+            w,
+            h,
+            wf * 0.5 + fg_dx + sh_ox,
+            hf * 0.5 + fg_dy + sh_oy,
+            wf * 0.5 * fg_scale,
+            hf * 0.5 * fg_scale,
+            rad,
+            shadow_pad,
+            shadow_alpha,
+        );
+        blit_transformed_card(
+            out,
+            prev,
+            w,
+            h,
+            fg_dx,
+            fg_dy,
+            fg_scale,
+            rad,
+            1.0,
+            1.0,
+            0.28,
+        );
+    }
+}
+
+/// Axis-unified 3D Deck Shuffle (`shuffle_left/right/up/down`):
+/// Cards separate along the axis with open dark space between them, then flip Z-order mid-flight
+/// so the rear card sweeps IN FRONT to 1.0 while the old card tucks smoothly behind.
+fn composite_shuffle(
+    out: &mut [u8],
+    prev: &[u8],
+    next: &[u8],
+    w: u32,
+    h: u32,
+    dir: AxisDir,
+    t: f32,
+) {
+    fill_solid_backdrop(out, [9, 11, 18]);
+    let wf = w as f32;
+    let hf = h as f32;
+    let min_dim = w.min(h) as f32;
+    let rad = if t > 0.03 && t < 0.97 {
+        (min_dim * 0.07).clamp(1.0, 14.0)
+    } else {
+        0.0
+    };
+    let span = if dir.is_horizontal() { wf } else { hf };
+    let sign = dir.sign();
+
+    let e = ease_in_out_cubic(t);
+    let spread = (e * std::f32::consts::PI).sin();
+
+    let prev_primary = sign * spread * (span * 0.56);
+    let next_primary = -sign * spread * (span * 0.48);
+    let (pdx, pdy, ndx, ndy) = if dir.is_horizontal() {
+        (
+            prev_primary,
+            e * (hf * 0.05),
+            next_primary,
+            (1.0 - e) * (hf * 0.05),
+        )
+    } else {
+        (0.0, prev_primary, 0.0, next_primary)
+    };
+
+    let prev_scale = 1.0 - 0.28 * e;
+    let prev_bright = 1.0 - 0.62 * e;
+    let prev_alpha = if e < 0.78 {
+        1.0
+    } else {
+        (1.0 - (e - 0.78) / 0.22).max(0.0)
+    };
+
+    let next_scale = 0.72 + 0.28 * e;
+    let next_bright = 0.42 + 0.58 * e;
+    let next_alpha = if e > 0.08 { 1.0 } else { e / 0.08 };
+
+    let shadow_pad = (min_dim * 0.14).clamp(3.0, 22.0);
+    let shadow_alpha = 0.76 * spread;
+
+    if e < 0.46 {
+        // Before crossover: next peeks from behind, prev stays on top
+        blit_transformed_card(
+            out,
+            next,
+            w,
+            h,
+            ndx,
+            ndy,
+            next_scale,
+            rad,
+            next_bright,
+            next_alpha,
+            0.22,
+        );
+        draw_soft_card_shadow(
+            out,
+            w,
+            h,
+            wf * 0.5 + pdx,
+            hf * 0.5 + pdy,
+            wf * 0.5 * prev_scale,
+            hf * 0.5 * prev_scale,
+            rad,
+            shadow_pad,
+            shadow_alpha,
+        );
+        blit_transformed_card(
+            out,
+            prev,
+            w,
+            h,
+            pdx,
+            pdy,
+            prev_scale,
+            rad,
+            prev_bright,
+            prev_alpha,
+            0.30,
+        );
+    } else {
+        // After crossover: prev tucks behind, next sweeps IN FRONT!
+        blit_transformed_card(
+            out,
+            prev,
+            w,
+            h,
+            pdx,
+            pdy,
+            prev_scale,
+            rad,
+            prev_bright,
+            prev_alpha,
+            0.22,
+        );
+        draw_soft_card_shadow(
+            out,
+            w,
+            h,
+            wf * 0.5 + ndx,
+            hf * 0.5 + ndy,
+            wf * 0.5 * next_scale,
+            hf * 0.5 * next_scale,
+            rad,
+            shadow_pad,
+            shadow_alpha,
+        );
+        blit_transformed_card(
+            out,
+            next,
+            w,
+            h,
+            ndx,
+            ndy,
+            next_scale,
+            rad,
+            next_bright,
+            next_alpha,
+            0.30,
+        );
+    }
 }
 
 #[inline]
@@ -590,6 +1096,18 @@ pub fn composite_transition_frame(
                 out[shift * row_bytes..].copy_from_slice(&prev[..keep * row_bytes]);
             }
         }
+        TransitionKind::CarouselLeft => composite_carousel(&mut out, prev, next, width, height, AxisDir::Left, t),
+        TransitionKind::CarouselRight => composite_carousel(&mut out, prev, next, width, height, AxisDir::Right, t),
+        TransitionKind::CarouselUp => composite_carousel(&mut out, prev, next, width, height, AxisDir::Up, t),
+        TransitionKind::CarouselDown => composite_carousel(&mut out, prev, next, width, height, AxisDir::Down, t),
+        TransitionKind::DeckLeft => composite_deck(&mut out, prev, next, width, height, AxisDir::Left, t),
+        TransitionKind::DeckRight => composite_deck(&mut out, prev, next, width, height, AxisDir::Right, t),
+        TransitionKind::DeckUp => composite_deck(&mut out, prev, next, width, height, AxisDir::Up, t),
+        TransitionKind::DeckDown => composite_deck(&mut out, prev, next, width, height, AxisDir::Down, t),
+        TransitionKind::ShuffleLeft => composite_shuffle(&mut out, prev, next, width, height, AxisDir::Left, t),
+        TransitionKind::ShuffleRight => composite_shuffle(&mut out, prev, next, width, height, AxisDir::Right, t),
+        TransitionKind::ShuffleUp => composite_shuffle(&mut out, prev, next, width, height, AxisDir::Up, t),
+        TransitionKind::ShuffleDown => composite_shuffle(&mut out, prev, next, width, height, AxisDir::Down, t),
         TransitionKind::Pop => {
             let scale = (0.76 + 0.24 * ease_out_back(t)).max(0.1);
             let inv_scale = 1.0 / scale;
@@ -731,37 +1249,78 @@ mod tests {
     }
 
     #[test]
-    fn all_ten_transition_kinds_parse_and_composite_cleanly() {
+    fn all_transition_kinds_parse_and_composite_cleanly() {
         let names = [
             "crossfade",
             "slide_left",
             "slide_right",
             "slide_up",
             "slide_down",
+            "carousel_left",
+            "carousel_right",
+            "carousel_up",
+            "carousel_down",
+            "deck_left",
+            "deck_right",
+            "deck_up",
+            "deck_down",
+            "shuffle_left",
+            "shuffle_right",
+            "shuffle_up",
+            "shuffle_down",
             "pop",
             "flip_x",
             "flip_y",
             "wipe_up",
             "wipe_right",
         ];
-        let prev = solid_rgba(24, 24, [20, 40, 200, 255]);
-        let next = solid_rgba(24, 24, [240, 80, 30, 255]);
 
-        for name in names {
-            let kind = TransitionKind::parse(name).expect(name);
-            let start = composite_transition_frame(kind, &prev, &next, 24, 24, 0.0);
-            let mid = composite_transition_frame(kind, &prev, &next, 24, 24, 0.5);
-            let end = composite_transition_frame(kind, &prev, &next, 24, 24, 1.0);
-            assert_eq!(start, prev, "{name} t=0 must match prev");
-            assert_eq!(end, next, "{name} t=1 must match next");
-            assert_eq!(mid.len(), prev.len(), "{name} t=0.5 len");
-            assert_ne!(mid, prev, "{name} t=0.5 must differ from prev");
-            assert_ne!(mid, next, "{name} t=0.5 must differ from next");
+        // Verify both 1:1 key dimensions and 2:1 Stream Deck + dial dimensions
+        for (w, h) in [(24u32, 24u32), (40u32, 20u32)] {
+            let prev = solid_rgba(w, h, [20, 40, 200, 255]);
+            let next = solid_rgba(w, h, [240, 80, 30, 255]);
+
+            for name in names {
+                let kind = TransitionKind::parse(name).expect(name);
+                let start = composite_transition_frame(kind, &prev, &next, w, h, 0.0);
+                let mid = composite_transition_frame(kind, &prev, &next, w, h, 0.5);
+                let end = composite_transition_frame(kind, &prev, &next, w, h, 1.0);
+                assert_eq!(start, prev, "{name} ({w}x{h}) t=0 must match prev");
+                assert_eq!(end, next, "{name} ({w}x{h}) t=1 must match next");
+                assert_eq!(mid.len(), prev.len(), "{name} ({w}x{h}) t=0.5 len");
+                assert_ne!(mid, prev, "{name} ({w}x{h}) t=0.5 must differ from prev");
+                assert_ne!(mid, next, "{name} ({w}x{h}) t=0.5 must differ from next");
+            }
+
+            // Verify directional & axis distinctness across Carousel, Deck, and Shuffle families
+            for (a, b) in [
+                (TransitionKind::CarouselLeft, TransitionKind::CarouselRight),
+                (TransitionKind::CarouselUp, TransitionKind::CarouselDown),
+                (TransitionKind::CarouselLeft, TransitionKind::CarouselUp),
+                (TransitionKind::DeckLeft, TransitionKind::DeckRight),
+                (TransitionKind::DeckUp, TransitionKind::DeckDown),
+                (TransitionKind::DeckLeft, TransitionKind::DeckUp),
+                (TransitionKind::ShuffleLeft, TransitionKind::ShuffleRight),
+                (TransitionKind::ShuffleUp, TransitionKind::ShuffleDown),
+                (TransitionKind::ShuffleLeft, TransitionKind::ShuffleUp),
+            ] {
+                let fa = composite_transition_frame(a, &prev, &next, w, h, 0.35);
+                let fb = composite_transition_frame(b, &prev, &next, w, h, 0.35);
+                assert_ne!(fa, fb, "{a:?} vs {b:?} ({w}x{h}) must render distinct directions");
+            }
         }
+
         assert!(TransitionKind::parse("unknown_fx").is_none());
         assert_eq!(clamp_transition_duration_ms(None), 220);
         assert_eq!(clamp_transition_duration_ms(Some(10)), 60);
         assert_eq!(clamp_transition_duration_ms(Some(9999)), 1500);
+        assert_eq!(TransitionKind::SlideLeft.resolve_duration_ms(None), 220);
+        assert_eq!(TransitionKind::CarouselLeft.resolve_duration_ms(None), 220);
+        assert_eq!(TransitionKind::DeckLeft.resolve_duration_ms(None), 300);
+        assert_eq!(TransitionKind::DeckUp.resolve_duration_ms(None), 300);
+        assert_eq!(TransitionKind::ShuffleLeft.resolve_duration_ms(None), 320);
+        assert_eq!(TransitionKind::ShuffleDown.resolve_duration_ms(None), 320);
+        assert_eq!(TransitionKind::DeckLeft.resolve_duration_ms(Some(180)), 180);
     }
 
     #[test]
