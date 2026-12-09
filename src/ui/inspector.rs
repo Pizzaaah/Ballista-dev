@@ -84,14 +84,6 @@ fn label_scroll_height_for_lines(lines: i32) -> (i32, gtk::PolicyType) {
 pub struct PropertyInspector {
     pub container: Box,
     pub title_label: Label,
-    pub page_name_pill: Box,
-    pub page_name_entry: Entry,
-    pub page_lock_btn: Button,
-    pub page_locked: Rc<Cell<bool>>,
-    pub is_updating_page_name: Rc<Cell<bool>>,
-    pub current_page_default_name: Rc<RefCell<String>>,
-    pub on_page_renamed: Rc<RefCell<Option<std::boxed::Box<dyn Fn(String)>>>>,
-    pub on_page_lock_toggled: Rc<RefCell<Option<std::boxed::Box<dyn Fn(bool)>>>>,
     pub has_assigned_action: Rc<Cell<bool>>,
     pub plugin_settings_button: Button,
     pub delete_button: Button,
@@ -285,116 +277,6 @@ impl PropertyInspector {
         title_label.set_ellipsize(pango::EllipsizeMode::End);
         title_label.set_margin_end(12);
 
-        // Centered Page Name & Lock Bar directly above Appearance / Action Settings
-        let page_name_pill = Box::new(Orientation::Horizontal, 4);
-        page_name_pill.add_css_class("page-name-pill");
-        page_name_pill.set_halign(gtk::Align::Center);
-        page_name_pill.set_valign(gtk::Align::Center);
-
-        // Left optical spacer matching the 26px padlock button so the page name sits dead-center
-        let left_spacer = Box::new(Orientation::Horizontal, 0);
-        left_spacer.set_size_request(26, -1);
-        left_spacer.set_can_target(false);
-
-        let page_name_entry = Entry::new();
-        page_name_entry.add_css_class("page-name-entry");
-        page_name_entry.set_has_frame(false);
-        page_name_entry.set_valign(gtk::Align::Center);
-        gtk::prelude::EditableExt::set_alignment(&page_name_entry, 0.5);
-        page_name_entry.set_width_chars(18);
-        page_name_entry.set_max_length(32);
-        page_name_entry.set_placeholder_text(Some("Page Name"));
-        page_name_entry.set_text("Page 1");
-        page_name_entry.set_tooltip_text(Some("Click to rename this page"));
-
-        let page_lock_btn = Button::from_icon_name("changes-allow-symbolic");
-        page_lock_btn.add_css_class("flat");
-        page_lock_btn.add_css_class("page-lock-btn");
-        page_lock_btn.set_tooltip_text(Some("Lock page to prevent edits and deletion"));
-
-        page_name_pill.append(&left_spacer);
-        page_name_pill.append(&page_name_entry);
-        page_name_pill.append(&page_lock_btn);
-
-        let page_locked = Rc::new(Cell::new(false));
-        let is_updating_page_name = Rc::new(Cell::new(false));
-        let current_page_default_name = Rc::new(RefCell::new("Page 1".to_string()));
-        let on_page_renamed: Rc<RefCell<Option<std::boxed::Box<dyn Fn(String)>>>> =
-            Rc::new(RefCell::new(None));
-        let on_page_lock_toggled: Rc<RefCell<Option<std::boxed::Box<dyn Fn(bool)>>>> =
-            Rc::new(RefCell::new(None));
-
-        {
-            let updating_chg = is_updating_page_name.clone();
-            let locked_chg = page_locked.clone();
-            let cb_chg = on_page_renamed.clone();
-            page_name_entry.connect_changed(move |entry| {
-                if updating_chg.get() || locked_chg.get() {
-                    return;
-                }
-                if let Some(ref cb) = *cb_chg.borrow() {
-                    cb(entry.text().to_string());
-                }
-            });
-        }
-        {
-            let container_act = container.clone();
-            page_name_entry.connect_activate(move |_entry| {
-                container_act.grab_focus();
-            });
-        }
-        {
-            let key_ctrl = gtk::EventControllerKey::new();
-            let container_esc = container.clone();
-            key_ctrl.connect_key_pressed(move |_ctrl, keyval, _code, _state| {
-                if keyval == gtk::gdk::Key::Escape {
-                    container_esc.grab_focus();
-                    glib::Propagation::Stop
-                } else {
-                    glib::Propagation::Proceed
-                }
-            });
-            page_name_entry.add_controller(key_ctrl);
-        }
-        {
-            let focus_ctrl = gtk::EventControllerFocus::new();
-            let entry_leave = page_name_entry.clone();
-            let updating_leave = is_updating_page_name.clone();
-            let default_leave = current_page_default_name.clone();
-            focus_ctrl.connect_leave(move |_| {
-                if updating_leave.get() {
-                    return;
-                }
-                let raw = entry_leave.text().to_string();
-                let trimmed = raw.trim();
-                let normalized = if trimmed.is_empty() {
-                    default_leave.borrow().clone()
-                } else {
-                    trimmed.to_string()
-                };
-                if raw != normalized {
-                    updating_leave.set(true);
-                    entry_leave.set_text(&normalized);
-                    updating_leave.set(false);
-                }
-            });
-            page_name_entry.add_controller(focus_ctrl);
-        }
-        {
-            let locked_btn = page_locked.clone();
-            let cb_lock = on_page_lock_toggled.clone();
-            let container_lock = container.clone();
-            page_lock_btn.connect_clicked(move |_| {
-                let next_locked = !locked_btn.get();
-                if next_locked {
-                    container_lock.grab_focus();
-                }
-                if let Some(ref cb) = *cb_lock.borrow() {
-                    cb(next_locked);
-                }
-            });
-        }
-
         let current_plugin_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let current_plugin_name: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let on_open_plugin_settings: Rc<RefCell<Option<std::boxed::Box<dyn Fn(String, String)>>>> = Rc::new(RefCell::new(None));
@@ -428,7 +310,6 @@ impl PropertyInspector {
         header_end_box.append(&delete_button);
 
         header_box.set_start_widget(Some(&title_label));
-        header_box.set_center_widget(Some(&page_name_pill));
         header_box.set_end_widget(Some(&header_end_box));
         container.append(&header_box);
 
@@ -935,14 +816,6 @@ impl PropertyInspector {
         Self {
             container,
             title_label,
-            page_name_pill,
-            page_name_entry,
-            page_lock_btn,
-            page_locked,
-            is_updating_page_name,
-            current_page_default_name,
-            on_page_renamed,
-            on_page_lock_toggled,
             has_assigned_action: Rc::new(Cell::new(false)),
             plugin_settings_button,
             delete_button,
@@ -1116,68 +989,10 @@ impl PropertyInspector {
         }
     }
 
-    pub fn set_page_renamed_callback<F: Fn(String) + 'static>(&self, f: F) {
-        *self.on_page_renamed.borrow_mut() = Some(std::boxed::Box::new(f));
-    }
-
-    pub fn set_page_lock_toggled_callback<F: Fn(bool) + 'static>(&self, f: F) {
-        *self.on_page_lock_toggled.borrow_mut() = Some(std::boxed::Box::new(f));
-    }
-
-    /// Synchronizes the centered Page Name & Lock pill plus edit/delete lock state from `profile`.
+    /// Synchronizes inspector page-level state (touch strip swipe mode) from `profile`.
     pub fn sync_page_header(&self, profile: &crate::models::Profile) {
-        let cur_idx = profile.active_page_idx();
-        let is_locked = profile.is_current_page_locked();
-        let cur_default = format!("Page {}", cur_idx + 1);
-        *self.current_page_default_name.borrow_mut() = cur_default;
-        let cur_display_name = profile.active_page_display_name(cur_idx);
-
-        if !self.page_name_entry.has_focus()
-            && self.page_name_entry.text().as_str() != cur_display_name
-        {
-            self.is_updating_page_name.set(true);
-            self.page_name_entry.set_text(&cur_display_name);
-            self.is_updating_page_name.set(false);
-        }
-
-        self.page_name_entry.set_editable(!is_locked);
-        self.page_name_entry.set_can_focus(!is_locked);
-        if is_locked {
-            self.page_name_pill.add_css_class("locked");
-            self.page_name_entry
-                .set_tooltip_text(Some("This page is locked — click the padlock to unlock"));
-            self.page_lock_btn.set_icon_name("changes-prevent-symbolic");
-            self.page_lock_btn.add_css_class("locked");
-            self.page_lock_btn
-                .set_tooltip_text(Some("This page is locked — click to unlock"));
-        } else {
-            self.page_name_pill.remove_css_class("locked");
-            self.page_name_entry
-                .set_tooltip_text(Some("Click to rename this page"));
-            self.page_lock_btn.set_icon_name("changes-allow-symbolic");
-            self.page_lock_btn.remove_css_class("locked");
-            self.page_lock_btn
-                .set_tooltip_text(Some("Lock page to prevent edits and deletion"));
-        }
-
-        self.set_page_locked(is_locked);
         if let Some(pg) = profile.current_page() {
             self.sync_touchscreen_swipe_mode(pg.effective_touchscreen_swipe_mode());
-        }
-    }
-
-    pub fn set_page_locked(&self, locked: bool) {
-        self.page_locked.set(locked);
-        self.stack.set_sensitive(!locked);
-        self.state_dots_box.set_sensitive(!locked);
-        self.delete_button
-            .set_sensitive(!locked && self.has_assigned_action.get());
-        if locked {
-            self.delete_button
-                .set_tooltip_text(Some("Unlock page before clearing action"));
-        } else {
-            self.delete_button
-                .set_tooltip_text(Some("Clear Action (Delete / Backspace)"));
         }
     }
 
@@ -1317,7 +1132,7 @@ impl PropertyInspector {
                 }
             }
             self.has_assigned_action.set(true);
-            self.delete_button.set_sensitive(!self.page_locked.get());
+            self.delete_button.set_sensitive(true);
 
             let is_native_for_settings = self
                 .native_host
@@ -3875,7 +3690,7 @@ impl PropertyInspector {
 
     pub fn mark_assigned(&self) {
         self.has_assigned_action.set(true);
-        self.delete_button.set_sensitive(!self.page_locked.get());
+        self.delete_button.set_sensitive(true);
         let target = *self.current_target.borrow();
         match target {
             InspectorTarget::Key(k) => {

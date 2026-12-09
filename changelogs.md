@@ -1,5 +1,15 @@
 # Changelogs
 
+## 0.1.20
+- Added an Elgato-style **Page Right-Click Context Menu** on every page chip (`1`, `2`, `3`, …) across both top-level pages and multi-page folders:
+  - **Duplicate**: deep-clones the page (keys, dials, Touch Strip action/swipe mode, Multi-Action step IDs, and nested folder trees with fresh UUIDs) immediately after the selected page (up to 10 pages).
+  - **Delete**: removes any active or inactive page (preserving at least 1 page) and cleanly prunes orphaned folder trees.
+  - **Copy & Paste**: copies entire pages onto an app-wide clipboard for pasting across pages, profiles, folders, and connected Stream Deck models (automatically enforcing target hardware key/dial/Touch Strip bounds and folder Back-key invariants).
+  - **Configure…**: opens a clean modal dialog to set or clear a page's custom name (with live propagation to `Go to Page` keys and Page Switcher dials across all connected decks).
+- Added a clean, pure-text **Custom Page Title** centered above the key grid (automatically hidden whenever a page uses a default `"Page N"` name).
+- Simplified the workspace UI by removing the Property Inspector page name/lock pill, the page-bar trash icon, and per-page locking (legacy profiles with `"locked": true` load seamlessly as unlocked).
+- Made **Page 1** the automatic default page on startup so every profile and connected Stream Deck opens cleanly on Page 1 when Ballista is re-opened.
+
 ## 0.1.19
 - Expanded **Host-Driven Slot Transitions** (`set_frame` and `set_media`) with **12 new horizontal and vertical card transition styles** powered by clipped bilinear blitting and analytical rounded-box drop shadows (`< 0.25 ms`/frame at 60 FPS Studio Canvas / ~30 FPS Stream Deck hardware):
   - **Carousel** (`carousel_left`, `carousel_right`, `carousel_up`, `carousel_down`, default `220 ms`): rounded cards separated by a dark gutter with subtle `96%` scale dip and gentle dimming.

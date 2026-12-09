@@ -1,4 +1,6 @@
-use super::canvas::{Canvas, SlotContextCommand, SlotContextMenuInfo};
+use super::canvas::{
+    Canvas, PageContextCommand, PageContextMenuInfo, SlotContextCommand, SlotContextMenuInfo,
+};
 use super::header::Header;
 use super::inspector::{rgba_to_hex, InspectorTarget, PropertyInspector};
 use super::settings::create_settings_window;
@@ -12,7 +14,7 @@ use crate::core::{
 };
 use crate::models::{
     action_display_label, action_folder_id, CloseBehavior, DeviceKind, KeyAction, KeyAppearance,
-    Profile, ProfileStore, SlotClipboardEntry, TextVerticalAlign, WindowState,
+    PageClipboardEntry, Profile, ProfileStore, SlotClipboardEntry, TextVerticalAlign, WindowState,
 };
 use crate::native_sdk::{
     BrightnessOp, ConfigChange, HostCommand, LabelPos, MultiActionStep, NativePluginHost, PageNav,
@@ -730,6 +732,7 @@ impl MainWindow {
             })
         };
         let slot_clipboard: Rc<RefCell<Option<SlotClipboardEntry>>> = Rc::new(RefCell::new(None));
+        let page_clipboard: Rc<RefCell<Option<PageClipboardEntry>>> = Rc::new(RefCell::new(None));
 
         // Share live Rc<RefCell<PluginManager>> with Inspector (zero deep cloning on refresh!)
         *inspector.plugin_manager.borrow_mut() = Some(plugin_manager.clone());
@@ -759,9 +762,6 @@ impl MainWindow {
         let persist_param = persist_profiles.clone();
 
         *inspector.on_parameter_changed.borrow_mut() = Some(std::boxed::Box::new(move |key, val| {
-            if prof_param.borrow().is_current_page_locked() {
-                return;
-            }
             let target = *insp_param.current_target.borrow();
             let mut appearance_affected = false;
             let mut settings_json = HashMap::new();
@@ -2133,9 +2133,6 @@ impl MainWindow {
             let persist_ms = persist_profiles.clone();
             inspector.on_multi_steps_changed.borrow_mut().replace(std::boxed::Box::new(
                 move |slot, state_key, mut steps, rebuild_ui| {
-                    if prof_ms.borrow().is_current_page_locked() {
-                        return;
-                    }
                     // Ensure every PluginAction step carries a stable unique step_id
                     for st in &mut steps {
                         if let MultiActionStep::PluginAction { step_id, .. } = st {
@@ -2327,9 +2324,6 @@ impl MainWindow {
                 .on_multi_icon_toggled
                 .borrow_mut()
                 .replace(std::boxed::Box::new(move |slot, icon_key, next_source| {
-                    if prof_mi.borrow().is_current_page_locked() {
-                        return;
-                    }
                     let target = parse_slot_target(&slot);
                     let dkey = active_device_key_for(&devs_mi, &act_mi, prof_mi.borrow().device_kind);
                     let mut cached_live_frame: Option<(std::sync::Arc<Vec<u8>>, u32, u32)> = None;
@@ -2475,9 +2469,6 @@ impl MainWindow {
                 .on_configure_multi_step
                 .borrow_mut()
                 .replace(std::boxed::Box::new(move |req| {
-                    if prof_cfg.borrow().is_current_page_locked() {
-                        return;
-                    }
                     let dkey = active_device_key_for(
                         &devs_cfg,
                         &act_cfg,
@@ -2517,9 +2508,6 @@ impl MainWindow {
         let act_row = active_device_idx.clone();
         let prof_row = profile.clone();
         inspector.on_config_row_changed.borrow_mut().replace(std::boxed::Box::new(move |slot, index, selected, active, text, color, value| {
-            if prof_row.borrow().is_current_page_locked() {
-                return;
-            }
             let dkey = active_device_key_for(&devs_row, &act_row, prof_row.borrow().device_kind);
             if nh_row.has_slot(&dkey, &slot) {
                 let (cmds, updated) = nh_row.on_config_changed(
@@ -2555,9 +2543,6 @@ impl MainWindow {
         let act_btn = active_device_idx.clone();
         let prof_btn = profile.clone();
         inspector.on_config_button_clicked.borrow_mut().replace(std::boxed::Box::new(move |slot, index| {
-            if prof_btn.borrow().is_current_page_locked() {
-                return;
-            }
             let dkey = active_device_key_for(&devs_btn, &act_btn, prof_btn.borrow().device_kind);
             if nh_btn.has_slot(&dkey, &slot) {
                 let (cmds, updated) = nh_btn.on_button_clicked(&dkey, &slot, index);
@@ -2584,9 +2569,6 @@ impl MainWindow {
             let persist_assign = persist_profiles.clone();
 
             Rc::new(move |mut target, sel, mut select_in_ui| {
-                if prof_assign.borrow().is_current_page_locked() {
-                    return;
-                }
                 // Enforce Action Button Type Exclusivity (`TargetCaps`):
                 // - Direct drag-and-drop onto an incompatible slot is refused cleanly.
                 // - Right-click "Add" auto-targets a compatible slot on the active deck when available.
@@ -6018,71 +6000,6 @@ impl MainWindow {
             }
         });
 
-        let prof_page_del = profile.clone();
-        let profs_page_del = profiles.clone();
-        let active_by_device_page_del = active_by_device.clone();
-        let canvas_page_del = canvas.clone();
-        let insp_page_del = inspector.clone();
-        let pm_page_del = plugin_manager.clone();
-        let nh_page_del = native_host.clone();
-        let hw_page_del = hardware_manager.clone();
-        let devs_page_del = connected_devices.clone();
-        let act_page_del = active_device_idx.clone();
-        let disp_page_del = dispatch_native.clone();
-        let persist_page_del = persist_profiles.clone();
-
-        canvas.remove_page_btn.connect_clicked(move |_| {
-            let removed = {
-                let mut p = prof_page_del.borrow_mut();
-                p.remove_current_page()
-            };
-            if !removed {
-                return;
-            }
-            let dkey = {
-                let p = prof_page_del.borrow();
-                let dkey = active_device_key_for(&devs_page_del, &act_page_del, p.device_kind);
-                let p_names: Vec<String> = profs_page_del
-                    .borrow()
-                    .iter()
-                    .filter(|pr| pr.device_kind == p.device_kind)
-                    .map(|pr| pr.name.clone())
-                    .collect();
-                let cur_b = WindowState::load_cached().brightness_for(&dkey);
-                sync_available_decks_snapshot(
-                    &devs_page_del.borrow(),
-                    &profs_page_del.borrow(),
-                    &active_by_device_page_del.borrow(),
-                    &dkey,
-                    &p,
-                    &nh_page_del,
-                );
-                sync_device_runtime(&dkey, &p, p_names, cur_b, &pm_page_del.borrow(), &nh_page_del);
-                canvas_page_del.render_profile_page(&p);
-                let cur_target = *insp_page_del.current_target.borrow();
-                insp_page_del.set_key_action(get_target_ref(&p, cur_target));
-                insp_page_del.sync_page_header(&p);
-                Self::sync_hardware(&devs_page_del, *act_page_del.borrow(), &hw_page_del, &p);
-                dkey
-            };
-            persist_page_del();
-            for (dk, sl, cmds) in nh_page_del.refresh_action_across_decks("ballista.deck_control") {
-                disp_page_del(dk, sl, cmds, None);
-            }
-            let decks_snap = nh_page_del.available_decks_snapshot();
-            let bg_changed = sync_go_to_page_labels_across_profiles(
-                &devs_page_del.borrow(),
-                &dkey,
-                &mut prof_page_del.borrow_mut(),
-                &mut profs_page_del.borrow_mut(),
-                &active_by_device_page_del.borrow(),
-                &decks_snap,
-            );
-            if bg_changed {
-                persist_page_del();
-            }
-        });
-
         let prof_page_sel = profile.clone();
         let profs_page_sel = profiles.clone();
         let canvas_page_sel = canvas.clone();
@@ -6121,122 +6038,447 @@ impl MainWindow {
             persist_page_sel();
         });
 
-        // Page Rename Bar: updates current page name, refreshes Go to Page keys & Page Switcher dials across ALL connected decks
+        // Elgato-Style Page Chip Right-Click Context Menu: Duplicate, Delete, Copy, Paste, Configure…
         {
-            let prof_ren = profile.clone();
-            let profs_ren = profiles.clone();
-            let active_by_dev_ren = active_by_device.clone();
-            let canvas_ren = canvas.clone();
-            let insp_ren = inspector.clone();
-            let nh_ren = native_host.clone();
-            let devs_ren = connected_devices.clone();
-            let act_ren = active_device_idx.clone();
-            let disp_ren = dispatch_native.clone();
-            let persist_ren = persist_profiles.clone();
+            let prof_pctx_q = profile.clone();
+            let pclip_q = page_clipboard.clone();
 
-            let rename_sync_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-            inspector.set_page_renamed_callback(move |new_name| {
-                let renamed = {
-                    let mut p = prof_ren.borrow_mut();
-                    p.rename_current_page(&new_name)
-                };
-                if !renamed {
-                    return;
-                }
-                {
-                    let p = prof_ren.borrow();
-                    canvas_ren.refresh_page_metadata(&p);
-                }
+            let prof_pctx = profile.clone();
+            let profs_pctx = profiles.clone();
+            let active_by_dev_pctx = active_by_device.clone();
+            let canvas_pctx = canvas.clone();
+            let insp_pctx = inspector.clone();
+            let pm_pctx = plugin_manager.clone();
+            let nh_pctx = native_host.clone();
+            let hw_pctx = hardware_manager.clone();
+            let devs_pctx = connected_devices.clone();
+            let act_pctx = active_device_idx.clone();
+            let disp_pctx = dispatch_native.clone();
+            let persist_pctx = persist_profiles.clone();
+            let pclip_cmd = page_clipboard.clone();
+            let toast_pctx = show_toast.clone();
+            let win_pctx = window.clone();
 
-                // Debounce cross-profile Deck Control / Multi-Action propagation & persistence
-                // so fast typing in the page name pill stays silky-smooth.
-                if let Some(old) = rename_sync_timer.borrow_mut().take() {
-                    old.remove();
-                }
-                let timer_slot = rename_sync_timer.clone();
-                let prof_d = prof_ren.clone();
-                let profs_d = profs_ren.clone();
-                let active_by_dev_d = active_by_dev_ren.clone();
-                let insp_d = insp_ren.clone();
-                let nh_d = nh_ren.clone();
-                let devs_d = devs_ren.clone();
-                let act_d = act_ren.clone();
-                let disp_d = disp_ren.clone();
-                let persist_d = persist_ren.clone();
-                let src = glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || {
-                    *timer_slot.borrow_mut() = None;
-                    persist_d();
-                    let dkey = {
-                        let p = prof_d.borrow();
-                        let dkey = active_device_key_for(&devs_d, &act_d, p.device_kind);
-                        sync_available_decks_snapshot(
-                            &devs_d.borrow(),
-                            &profs_d.borrow(),
-                            &active_by_dev_d.borrow(),
-                            &dkey,
-                            &p,
-                            &nh_d,
-                        );
-                        dkey
+            canvas.set_page_context_callbacks(
+                move |page_idx| {
+                    let prof = prof_pctx_q.borrow();
+                    let total = prof.active_pages_len();
+                    let valid = page_idx < total;
+
+                    let can_duplicate = valid && total < 10;
+                    let duplicate_tooltip = if valid && total >= 10 {
+                        Some("Maximum of 10 pages reached".to_string())
+                    } else {
+                        None
                     };
 
-                    // 1. Live-refresh all active Deck Control keys & Page Switcher dials across ALL connected Stream Decks
-                    for (dk, sl, cmds) in nh_d.refresh_action_across_decks("ballista.deck_control") {
-                        disp_d(dk, sl, cmds, None);
-                    }
+                    let can_delete = valid && total > 1;
+                    let delete_tooltip = if valid && total <= 1 {
+                        Some("Cannot delete the only remaining page".to_string())
+                    } else {
+                        None
+                    };
 
-                    // 2. Keep Go to Page auto-labels synchronized on non-active pages & folders too
-                    let decks_snap = nh_d.available_decks_snapshot();
-                    let bg_changed = sync_go_to_page_labels_across_profiles(
-                        &devs_d.borrow(),
-                        &dkey,
-                        &mut prof_d.borrow_mut(),
-                        &mut profs_d.borrow_mut(),
-                        &active_by_dev_d.borrow(),
-                        &decks_snap,
-                    );
-                    if bg_changed {
-                        persist_d();
-                    }
+                    let clip_b = pclip_q.borrow();
+                    let can_paste = valid && clip_b.is_some();
+                    let paste_label = match clip_b.as_ref() {
+                        Some(entry) => {
+                            let mut chars = entry.source_name.chars();
+                            let short: String = chars.by_ref().take(20).collect();
+                            let display = if chars.next().is_some() {
+                                format!("{short}…")
+                            } else {
+                                short
+                            };
+                            format!("Paste \"{display}\"")
+                        }
+                        None => "Paste".to_string(),
+                    };
 
-                    // 3. Patch open Property Inspector Target Page dropdowns in-place (focus-safe!)
-                    let cur_target = *insp_d.current_target.borrow();
-                    let cur_slot = format_target_slot(cur_target);
-                    let p = prof_d.borrow();
-                    if let Some(act) = get_target_ref(&p, cur_target) {
-                        if act.action_id == "ballista.deck_control" {
-                            if let Some(rows) = nh_d.config_rows(&dkey, &cur_slot) {
-                                insp_d.render_live_config_rows(&cur_slot, &rows);
+                    PageContextMenuInfo {
+                        can_duplicate,
+                        duplicate_tooltip,
+                        can_delete,
+                        delete_tooltip,
+                        can_copy: valid,
+                        can_paste,
+                        paste_label,
+                        paste_tooltip: None,
+                        can_configure: valid,
+                    }
+                },
+                move |page_idx, cmd| {
+                    let sync_deck_control_after_page_change =
+                        |dkey: &str,
+                         prof_rc: &Rc<RefCell<Profile>>,
+                         profs_rc: &Rc<RefCell<Vec<Profile>>>,
+                         active_by_dev_rc: &Rc<RefCell<HashMap<String, String>>>,
+                         devs_rc: &Rc<RefCell<Vec<ConnectedDevice>>>,
+                         insp_rc: &Rc<PropertyInspector>,
+                         nh_rc: &NativePluginHost,
+                         disp_rc: &NativeCommandDispatcher,
+                         persist_rc: &Rc<dyn Fn()>| {
+                            for (dk, sl, cmds) in
+                                nh_rc.refresh_action_across_decks("ballista.deck_control")
+                            {
+                                disp_rc(dk, sl, cmds, None);
                             }
-                        } else if act.action_id == "ballista.multi_action" {
-                            insp_d.render_multi_action_editor(&cur_slot, act);
+                            let decks_snap = nh_rc.available_decks_snapshot();
+                            let bg_changed = sync_go_to_page_labels_across_profiles(
+                                &devs_rc.borrow(),
+                                dkey,
+                                &mut prof_rc.borrow_mut(),
+                                &mut profs_rc.borrow_mut(),
+                                &active_by_dev_rc.borrow(),
+                                &decks_snap,
+                            );
+                            if bg_changed {
+                                persist_rc();
+                            }
+                            let cur_target = *insp_rc.current_target.borrow();
+                            let cur_slot = format_target_slot(cur_target);
+                            let p = prof_rc.borrow();
+                            if let Some(act) = get_target_ref(&p, cur_target) {
+                                if act.action_id == "ballista.deck_control" {
+                                    if let Some(rows) = nh_rc.config_rows(dkey, &cur_slot) {
+                                        insp_rc.render_live_config_rows(&cur_slot, &rows);
+                                    }
+                                } else if act.action_id == "ballista.multi_action" {
+                                    insp_rc.render_multi_action_editor(&cur_slot, act);
+                                }
+                            }
+                        };
+
+                    match cmd {
+                        PageContextCommand::Duplicate => {
+                            let (src_name, new_idx) = {
+                                let mut p = prof_pctx.borrow_mut();
+                                let src = p.active_page_display_name(page_idx);
+                                (src, p.duplicate_page_at(page_idx))
+                            };
+                            let Some(new_idx) = new_idx else {
+                                return;
+                            };
+                            let dkey = {
+                                let p = prof_pctx.borrow();
+                                let dkey = active_device_key_for(
+                                    &devs_pctx,
+                                    &act_pctx,
+                                    p.device_kind,
+                                );
+                                let p_names: Vec<String> = profs_pctx
+                                    .borrow()
+                                    .iter()
+                                    .filter(|pr| pr.device_kind == p.device_kind)
+                                    .map(|pr| pr.name.clone())
+                                    .collect();
+                                let cur_b = WindowState::load_cached().brightness_for(&dkey);
+                                sync_available_decks_snapshot(
+                                    &devs_pctx.borrow(),
+                                    &profs_pctx.borrow(),
+                                    &active_by_dev_pctx.borrow(),
+                                    &dkey,
+                                    &p,
+                                    &nh_pctx,
+                                );
+                                sync_device_runtime(
+                                    &dkey,
+                                    &p,
+                                    p_names,
+                                    cur_b,
+                                    &pm_pctx.borrow(),
+                                    &nh_pctx,
+                                );
+                                canvas_pctx.invalidate_page_render_cache();
+                                canvas_pctx.render_profile_page(&p);
+                                let cur_target = *insp_pctx.current_target.borrow();
+                                insp_pctx.set_key_action(get_target_ref(&p, cur_target));
+                                insp_pctx.sync_page_header(&p);
+                                Self::sync_hardware(
+                                    &devs_pctx,
+                                    *act_pctx.borrow(),
+                                    &hw_pctx,
+                                    &p,
+                                );
+                                dkey
+                            };
+                            persist_pctx();
+                            sync_deck_control_after_page_change(
+                                &dkey,
+                                &prof_pctx,
+                                &profs_pctx,
+                                &active_by_dev_pctx,
+                                &devs_pctx,
+                                &insp_pctx,
+                                &nh_pctx,
+                                &disp_pctx,
+                                &persist_pctx,
+                            );
+                            toast_pctx(&format!(
+                                "Duplicated \"{src_name}\" to Page {}",
+                                new_idx + 1
+                            ));
+                        }
+                        PageContextCommand::Delete => {
+                            let (del_name, was_active, removed) = {
+                                let mut p = prof_pctx.borrow_mut();
+                                let name = p.active_page_display_name(page_idx);
+                                let was_act = page_idx == p.active_page_idx();
+                                let ok = p.remove_page_at(page_idx);
+                                (name, was_act, ok)
+                            };
+                            if !removed {
+                                return;
+                            }
+                            let dkey = {
+                                let p = prof_pctx.borrow();
+                                let dkey = active_device_key_for(
+                                    &devs_pctx,
+                                    &act_pctx,
+                                    p.device_kind,
+                                );
+                                let p_names: Vec<String> = profs_pctx
+                                    .borrow()
+                                    .iter()
+                                    .filter(|pr| pr.device_kind == p.device_kind)
+                                    .map(|pr| pr.name.clone())
+                                    .collect();
+                                let cur_b = WindowState::load_cached().brightness_for(&dkey);
+                                sync_available_decks_snapshot(
+                                    &devs_pctx.borrow(),
+                                    &profs_pctx.borrow(),
+                                    &active_by_dev_pctx.borrow(),
+                                    &dkey,
+                                    &p,
+                                    &nh_pctx,
+                                );
+                                if was_active {
+                                    sync_device_runtime(
+                                        &dkey,
+                                        &p,
+                                        p_names,
+                                        cur_b,
+                                        &pm_pctx.borrow(),
+                                        &nh_pctx,
+                                    );
+                                    canvas_pctx.invalidate_page_render_cache();
+                                } else {
+                                    nh_pctx.set_deck_state(
+                                        &dkey,
+                                        p_names,
+                                        p.name.clone(),
+                                        p.active_page_idx(),
+                                        p.active_pages_len(),
+                                        cur_b,
+                                    );
+                                }
+                                canvas_pctx.render_profile_page(&p);
+                                if was_active {
+                                    let cur_target = *insp_pctx.current_target.borrow();
+                                    insp_pctx.set_key_action(get_target_ref(&p, cur_target));
+                                }
+                                insp_pctx.sync_page_header(&p);
+                                if was_active {
+                                    Self::sync_hardware(
+                                        &devs_pctx,
+                                        *act_pctx.borrow(),
+                                        &hw_pctx,
+                                        &p,
+                                    );
+                                }
+                                dkey
+                            };
+                            persist_pctx();
+                            sync_deck_control_after_page_change(
+                                &dkey,
+                                &prof_pctx,
+                                &profs_pctx,
+                                &active_by_dev_pctx,
+                                &devs_pctx,
+                                &insp_pctx,
+                                &nh_pctx,
+                                &disp_pctx,
+                                &persist_pctx,
+                            );
+                            toast_pctx(&format!("Deleted \"{del_name}\""));
+                        }
+                        PageContextCommand::Copy => {
+                            let entry_opt = prof_pctx.borrow().copy_page_at(page_idx);
+                            if let Some(entry) = entry_opt {
+                                let label = entry.source_name.clone();
+                                *pclip_cmd.borrow_mut() = Some(entry);
+                                toast_pctx(&format!("Copied \"{label}\""));
+                            }
+                        }
+                        PageContextCommand::Paste => {
+                            let Some(entry) = pclip_cmd.borrow().clone() else {
+                                return;
+                            };
+                            let src_name = entry.source_name.clone();
+                            let (dst_name, pasted) = {
+                                let mut p = prof_pctx.borrow_mut();
+                                let dst = p.active_page_display_name(page_idx);
+                                let ok = p.paste_page_at(page_idx, &entry);
+                                (dst, ok)
+                            };
+                            if !pasted {
+                                return;
+                            }
+                            let dkey = {
+                                let p = prof_pctx.borrow();
+                                let dkey = active_device_key_for(
+                                    &devs_pctx,
+                                    &act_pctx,
+                                    p.device_kind,
+                                );
+                                let p_names: Vec<String> = profs_pctx
+                                    .borrow()
+                                    .iter()
+                                    .filter(|pr| pr.device_kind == p.device_kind)
+                                    .map(|pr| pr.name.clone())
+                                    .collect();
+                                let cur_b = WindowState::load_cached().brightness_for(&dkey);
+                                sync_available_decks_snapshot(
+                                    &devs_pctx.borrow(),
+                                    &profs_pctx.borrow(),
+                                    &active_by_dev_pctx.borrow(),
+                                    &dkey,
+                                    &p,
+                                    &nh_pctx,
+                                );
+                                sync_device_runtime(
+                                    &dkey,
+                                    &p,
+                                    p_names,
+                                    cur_b,
+                                    &pm_pctx.borrow(),
+                                    &nh_pctx,
+                                );
+                                canvas_pctx.invalidate_page_render_cache();
+                                canvas_pctx.render_profile_page(&p);
+                                let cur_target = *insp_pctx.current_target.borrow();
+                                insp_pctx.set_key_action(get_target_ref(&p, cur_target));
+                                insp_pctx.sync_page_header(&p);
+                                Self::sync_hardware(
+                                    &devs_pctx,
+                                    *act_pctx.borrow(),
+                                    &hw_pctx,
+                                    &p,
+                                );
+                                dkey
+                            };
+                            persist_pctx();
+                            sync_deck_control_after_page_change(
+                                &dkey,
+                                &prof_pctx,
+                                &profs_pctx,
+                                &active_by_dev_pctx,
+                                &devs_pctx,
+                                &insp_pctx,
+                                &nh_pctx,
+                                &disp_pctx,
+                                &persist_pctx,
+                            );
+                            toast_pctx(&format!("Pasted \"{src_name}\" onto {dst_name}"));
+                        }
+                        PageContextCommand::Configure => {
+                            let (expected_prof_id, expected_folder_ids, in_folder, cur_name) = {
+                                let p = prof_pctx.borrow();
+                                if page_idx >= p.active_pages_len() {
+                                    return;
+                                }
+                                (
+                                    p.id.clone(),
+                                    p.folder_stack
+                                        .iter()
+                                        .map(|(fid, _)| fid.clone())
+                                        .collect::<Vec<_>>(),
+                                    p.is_in_folder(),
+                                    p.active_page_custom_name(page_idx).unwrap_or_default(),
+                                )
+                            };
+
+                            let prof_cfg = prof_pctx.clone();
+                            let profs_cfg = profs_pctx.clone();
+                            let active_by_dev_cfg = active_by_dev_pctx.clone();
+                            let canvas_cfg = canvas_pctx.clone();
+                            let insp_cfg = insp_pctx.clone();
+                            let nh_cfg = nh_pctx.clone();
+                            let devs_cfg = devs_pctx.clone();
+                            let act_cfg = act_pctx.clone();
+                            let disp_cfg = disp_pctx.clone();
+                            let persist_cfg = persist_pctx.clone();
+                            let toast_cfg = toast_pctx.clone();
+
+                            show_configure_page_dialog(
+                                &win_pctx,
+                                page_idx,
+                                in_folder,
+                                &cur_name,
+                                move |new_name| {
+                                    let clamped_name: String =
+                                        new_name.trim().chars().take(32).collect();
+                                    let (name_changed, final_name) = {
+                                        let mut p = prof_cfg.borrow_mut();
+                                        let cur_folders: Vec<String> = p
+                                            .folder_stack
+                                            .iter()
+                                            .map(|(fid, _)| fid.clone())
+                                            .collect();
+                                        if p.id != expected_prof_id
+                                            || cur_folders != expected_folder_ids
+                                            || page_idx >= p.active_pages_len()
+                                        {
+                                            return;
+                                        }
+                                        let changed = p.rename_page_at(page_idx, &clamped_name);
+                                        (changed, p.active_page_display_name(page_idx))
+                                    };
+                                    if !name_changed {
+                                        return;
+                                    }
+                                    let dkey = {
+                                        let p = prof_cfg.borrow();
+                                        let dkey = active_device_key_for(
+                                            &devs_cfg,
+                                            &act_cfg,
+                                            p.device_kind,
+                                        );
+                                        sync_available_decks_snapshot(
+                                            &devs_cfg.borrow(),
+                                            &profs_cfg.borrow(),
+                                            &active_by_dev_cfg.borrow(),
+                                            &dkey,
+                                            &p,
+                                            &nh_cfg,
+                                        );
+                                        canvas_cfg.render_profile_page(&p);
+                                        canvas_cfg.refresh_page_metadata(&p);
+                                        insp_cfg.sync_page_header(&p);
+                                        dkey
+                                    };
+                                    persist_cfg();
+                                    sync_deck_control_after_page_change(
+                                        &dkey,
+                                        &prof_cfg,
+                                        &profs_cfg,
+                                        &active_by_dev_cfg,
+                                        &devs_cfg,
+                                        &insp_cfg,
+                                        &nh_cfg,
+                                        &disp_cfg,
+                                        &persist_cfg,
+                                    );
+                                    toast_cfg(&format!(
+                                        "Page {} renamed to \"{final_name}\"",
+                                        page_idx + 1
+                                    ));
+                                },
+                            );
                         }
                     }
-                });
-                *rename_sync_timer.borrow_mut() = Some(src);
-            });
-        }
-
-        // Page Lock Toggle Button: switches circular chip <-> Cairo padlock chip and locks/unlocks all edits & deletion
-        {
-            let prof_lock = profile.clone();
-            let canvas_lock = canvas.clone();
-            let insp_lock = inspector.clone();
-            let persist_lock = persist_profiles.clone();
-
-            inspector.set_page_lock_toggled_callback(move |locked| {
-                let changed = {
-                    let mut p = prof_lock.borrow_mut();
-                    p.set_current_page_locked(locked)
-                };
-                if !changed {
-                    return;
-                }
-                persist_lock();
-                let p = prof_lock.borrow();
-                canvas_lock.render_profile_page(&p);
-                insp_lock.sync_page_header(&p);
-            });
+                },
+            );
         }
 
         // ===================== Connect Inspector Controls =====================
@@ -7046,9 +7288,6 @@ impl MainWindow {
         let persist_del = persist_profiles.clone();
 
         inspector.delete_button.connect_clicked(move |_| {
-            if prof_del_key.borrow().is_current_page_locked() {
-                return;
-            }
             let target = *insp_del_key.current_target.borrow();
             // Protect a Folder's internal Back navigation key from accidental deletion
             let is_protected_back = {
@@ -7203,7 +7442,6 @@ impl MainWindow {
                             target,
                             dev_kind,
                             get_target_ref(&prof, target),
-                            prof.is_current_page_locked(),
                             Some(&entry),
                         )
                     }
@@ -7410,10 +7648,9 @@ impl MainWindow {
                         }
                     }
 
-                    let locked = prof.is_current_page_locked();
                     let clip_b = clip_ctx.borrow();
                     let paste_check =
-                        can_paste_target(target, dev_kind, dest_act, locked, clip_b.as_ref());
+                        can_paste_target(target, dev_kind, dest_act, clip_b.as_ref());
                     let paste_label = match clip_b.as_ref() {
                         Some(entry) => {
                             format!("Paste \"{}\"", action_display_label(&entry.action))
@@ -7430,7 +7667,7 @@ impl MainWindow {
                         can_paste: paste_check.is_ok(),
                         paste_label,
                         paste_tooltip,
-                        can_delete: !locked && can_keyboard_delete_target(target, dest_act),
+                        can_delete: can_keyboard_delete_target(target, dest_act),
                     }
                 },
                 move |raw_target, cmd| {
@@ -7493,8 +7730,7 @@ impl MainWindow {
                 }
                 let eligible = {
                     let prof = prof_kb.borrow();
-                    !prof.is_current_page_locked()
-                        && can_keyboard_delete_target(target, get_target_ref(&prof, target))
+                    can_keyboard_delete_target(target, get_target_ref(&prof, target))
                 };
                 if eligible && insp_kb.delete_button.is_sensitive() {
                     insp_kb.delete_button.emit_clicked();
@@ -7529,9 +7765,6 @@ impl MainWindow {
             let persist_mv = persist_profiles.clone();
 
             canvas.set_slot_moved_callback(move |from, to| {
-                if prof_mv.borrow().is_current_page_locked() {
-                    return;
-                }
                 if from == to
                     || matches!(from, InspectorTarget::Touchscreen)
                     || matches!(to, InspectorTarget::Touchscreen)
@@ -8713,6 +8946,132 @@ fn sync_device_runtime(
     }
 }
 
+fn show_configure_page_dialog<F: Fn(String) + 'static>(
+    parent: &impl IsA<gtk::Widget>,
+    page_idx: usize,
+    in_folder: bool,
+    current_name: &str,
+    on_save: F,
+) {
+    let page_num = page_idx + 1;
+    let heading_text = if in_folder {
+        format!("Configure Folder Page {page_num}")
+    } else {
+        format!("Configure Page {page_num}")
+    };
+
+    let dialog = adw::Dialog::builder()
+        .title(&heading_text)
+        .content_width(400)
+        .build();
+
+    let root = gtk::Box::new(Orientation::Vertical, 14);
+    root.add_css_class("app-picker-root");
+
+    // Header Row
+    let header_row = gtk::Box::new(Orientation::Horizontal, 8);
+    let heading = gtk::Label::new(Some(&heading_text));
+    heading.add_css_class("title-3");
+    heading.set_xalign(0.0);
+    heading.set_hexpand(true);
+
+    let close_btn = gtk::Button::from_icon_name("window-close-symbolic");
+    close_btn.add_css_class("flat");
+    close_btn.add_css_class("circular");
+    let dlg_close = dialog.clone();
+    close_btn.connect_clicked(move |_| {
+        dlg_close.close();
+    });
+    header_row.append(&heading);
+    header_row.append(&close_btn);
+    root.append(&header_row);
+
+    // Settings Group: Page Name
+    let group = adw::PreferencesGroup::new();
+
+    let name_row = adw::EntryRow::builder()
+        .title("Page Name")
+        .text(current_name)
+        .show_apply_button(false)
+        .build();
+
+    {
+        let clamping = Rc::new(Cell::new(false));
+        let clamp_flag = clamping.clone();
+        name_row.connect_changed(move |row| {
+            if clamp_flag.get() {
+                return;
+            }
+            let text = row.text();
+            if text.chars().count() > 32 {
+                let truncated: String = text.chars().take(32).collect();
+                clamp_flag.set(true);
+                row.set_text(&truncated);
+                row.set_position(-1);
+                clamp_flag.set(false);
+            }
+        });
+    }
+
+    group.add(&name_row);
+    root.append(&group);
+
+    let hint = gtk::Label::new(Some("Leave blank to hide the page title above the grid."));
+    hint.add_css_class("dim-label");
+    hint.add_css_class("caption");
+    hint.set_xalign(0.0);
+    hint.set_margin_start(4);
+    root.append(&hint);
+
+    // Footer Actions
+    let footer = gtk::Box::new(Orientation::Horizontal, 8);
+    footer.set_halign(gtk::Align::End);
+    footer.set_margin_top(4);
+
+    let cancel_btn = gtk::Button::with_label("Cancel");
+    let dlg_cancel = dialog.clone();
+    cancel_btn.connect_clicked(move |_| {
+        dlg_cancel.close();
+    });
+
+    let save_btn = gtk::Button::with_label("Save");
+    save_btn.add_css_class("suggested-action");
+
+    let on_save_rc = Rc::new(on_save);
+    let do_save: Rc<dyn Fn()> = {
+        let name_s = name_row.clone();
+        let dlg_s = dialog.clone();
+        let cb_s = on_save_rc.clone();
+        Rc::new(move || {
+            let name = name_s.text().to_string();
+            dlg_s.close();
+            cb_s(name);
+        })
+    };
+
+    {
+        let save_click = do_save.clone();
+        save_btn.connect_clicked(move |_| save_click());
+    }
+    {
+        let save_enter = do_save.clone();
+        name_row.connect_entry_activated(move |_| save_enter());
+    }
+
+    footer.append(&cancel_btn);
+    footer.append(&save_btn);
+    root.append(&footer);
+
+    dialog.set_child(Some(&root));
+    dialog.present(Some(parent));
+
+    let name_focus = name_row.clone();
+    glib::idle_add_local_once(move || {
+        name_focus.grab_focus();
+        name_focus.select_region(0, -1);
+    });
+}
+
 fn get_target_mut(page: &mut crate::models::Page, target: InspectorTarget) -> &mut KeyAction {
     match target {
         InspectorTarget::Key(k) => page.get_or_create_key(k),
@@ -8833,7 +9192,6 @@ fn can_paste_target(
     target: InspectorTarget,
     device_kind: DeviceKind,
     dest_action: Option<&KeyAction>,
-    page_locked: bool,
     clipboard: Option<&SlotClipboardEntry>,
 ) -> Result<(), &'static str> {
     let surface = match target {
@@ -8860,9 +9218,6 @@ fn can_paste_target(
     let Some(entry) = clipboard else {
         return Err("Nothing copied yet");
     };
-    if page_locked {
-        return Err("Page is locked");
-    }
     if dest_action
         .map(|a| a.action_id == "ballista.folder_back")
         .unwrap_or(false)
@@ -9052,7 +9407,6 @@ mod keyboard_delete_tests {
             InspectorTarget::Touchscreen,
             DeviceKind::StreamDeckPlus,
             None,
-            false,
             Some(&strip_only_clip),
         )
         .is_ok());
@@ -9060,7 +9414,6 @@ mod keyboard_delete_tests {
             InspectorTarget::Touchscreen,
             DeviceKind::StreamDeckPlusXL,
             None,
-            false,
             Some(&strip_only_clip),
         )
         .is_ok());
@@ -9068,7 +9421,6 @@ mod keyboard_delete_tests {
             InspectorTarget::Touchscreen,
             DeviceKind::StreamDeckXL,
             None,
-            false,
             Some(&strip_only_clip),
         )
         .is_err());
@@ -9076,7 +9428,6 @@ mod keyboard_delete_tests {
             InspectorTarget::Touchscreen,
             DeviceKind::StreamDeckPlus,
             None,
-            false,
             Some(&dual_clip),
         )
         .is_err());
@@ -9084,7 +9435,6 @@ mod keyboard_delete_tests {
             InspectorTarget::Dial(0),
             DeviceKind::StreamDeckPlus,
             None,
-            false,
             Some(&strip_only_clip),
         )
         .is_err());
@@ -9094,7 +9444,6 @@ mod keyboard_delete_tests {
             InspectorTarget::Key(3),
             DeviceKind::StreamDeckPlus,
             None,
-            false,
             Some(&dual_clip),
         )
         .is_ok());
@@ -9102,7 +9451,6 @@ mod keyboard_delete_tests {
             InspectorTarget::Key(3),
             DeviceKind::StreamDeckPlus,
             Some(&existing_key),
-            false,
             Some(&dual_clip),
         )
         .is_ok());
@@ -9110,25 +9458,15 @@ mod keyboard_delete_tests {
             InspectorTarget::Dial(2),
             DeviceKind::StreamDeckPlus,
             Some(&existing_key),
-            false,
             Some(&dual_clip),
         )
         .is_ok());
 
-        // Guards: locked page, folder_back, TargetCaps exclusivity, device bounds, empty clipboard
-        assert!(can_paste_target(
-            InspectorTarget::Key(0),
-            DeviceKind::StreamDeckPlus,
-            None,
-            true,
-            Some(&dual_clip),
-        )
-        .is_err());
+        // Guards: folder_back, TargetCaps exclusivity, device bounds, empty clipboard
         assert!(can_paste_target(
             InspectorTarget::Key(0),
             DeviceKind::StreamDeckPlus,
             Some(&folder_back),
-            false,
             Some(&dual_clip),
         )
         .is_err());
@@ -9136,7 +9474,6 @@ mod keyboard_delete_tests {
             InspectorTarget::Dial(0),
             DeviceKind::StreamDeckPlus,
             None,
-            false,
             Some(&key_only_clip),
         )
         .is_err());
@@ -9144,7 +9481,6 @@ mod keyboard_delete_tests {
             InspectorTarget::Key(0),
             DeviceKind::StreamDeckPlus,
             None,
-            false,
             Some(&dial_only_clip),
         )
         .is_err());
@@ -9152,7 +9488,6 @@ mod keyboard_delete_tests {
             InspectorTarget::Key(25),
             DeviceKind::StreamDeckPlus,
             None,
-            false,
             Some(&dual_clip),
         )
         .is_err());
@@ -9160,7 +9495,6 @@ mod keyboard_delete_tests {
             InspectorTarget::Dial(0),
             DeviceKind::StreamDeckXL,
             None,
-            false,
             Some(&dual_clip),
         )
         .is_err());
@@ -9168,7 +9502,6 @@ mod keyboard_delete_tests {
             InspectorTarget::Key(0),
             DeviceKind::StreamDeckXL,
             None,
-            false,
             None,
         )
         .is_err());

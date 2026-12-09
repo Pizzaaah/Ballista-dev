@@ -19,8 +19,6 @@ pub enum TouchscreenSwipeMode {
 pub struct Page {
     pub id: usize,
     pub name: String,
-    #[serde(default)]
-    pub locked: bool,
     pub keys: HashMap<usize, KeyAction>,
     #[serde(default)]
     pub dial_actions: HashMap<usize, KeyAction>,
@@ -35,7 +33,6 @@ impl Page {
         Self {
             id,
             name: format!("Page {}", id + 1),
-            locked: false,
             keys: HashMap::new(),
             dial_actions: HashMap::new(),
             touchscreen_action: None,
@@ -268,6 +265,17 @@ impl Profile {
         }
     }
 
+    /// Returns the user-configured custom name for page `idx` in the active navigation context,
+    /// or `None` when the page uses a default `"Page N"` / blank name.
+    pub fn active_page_custom_name(&self, idx: usize) -> Option<String> {
+        let pg = self.active_page_ref(idx)?;
+        if is_default_page_name(&pg.name) {
+            None
+        } else {
+            Some(pg.name.trim().to_string())
+        }
+    }
+
     pub fn current_page(&self) -> Option<&Page> {
         if let Some(fid) = self.current_folder_id() {
             let idx = self.active_page_idx();
@@ -467,48 +475,37 @@ impl Profile {
         }
     }
 
-    pub fn is_page_locked(&self, idx: usize) -> bool {
-        self.pages.get(idx).map(|pg| pg.locked).unwrap_or(false)
-    }
-
-    /// Returns whether the top-level page hosting the current view (or current folder) is locked.
-    pub fn is_parent_page_locked(&self) -> bool {
-        self.is_page_locked(self.current_page_idx)
-    }
-
-    /// Returns whether page `idx` in the active navigation context is locked
-    /// (inside a folder, a page is locked if either its parent top-level page OR that folder page is locked).
-    pub fn is_active_page_locked(&self, idx: usize) -> bool {
+    /// Returns a reference to page `idx` in the active navigation context (Folder page or top-level page).
+    pub fn active_page_ref(&self, idx: usize) -> Option<&Page> {
         if let Some(fid) = self.current_folder_id() {
-            self.is_parent_page_locked()
-                || self
-                    .folder_page_ref(fid, idx)
-                    .map(|pg| pg.locked)
-                    .unwrap_or(false)
+            self.folder_page_ref(fid, idx)
         } else {
-            self.is_page_locked(idx)
+            self.pages.get(idx)
         }
     }
 
-    /// Returns whether the currently displayed page (top-level page or folder page) is locked.
-    pub fn is_current_page_locked(&self) -> bool {
-        self.is_active_page_locked(self.active_page_idx())
+    /// Returns a mutable reference to page `idx` in the active navigation context (Folder page or top-level page).
+    pub fn active_page_mut(&mut self, idx: usize) -> Option<&mut Page> {
+        if let Some(fid) = self.current_folder_id().map(|s| s.to_string()) {
+            self.folder_page_mut(&fid, idx)
+        } else {
+            self.pages.get_mut(idx)
+        }
     }
 
-    /// Renames the currently displayed page (top-level or folder page; refused when locked).
+    /// Renames page `idx` in the active navigation context (top-level or folder page).
     /// Empty names fall back to `"Page N"`.
-    pub fn rename_current_page(&mut self, name: &str) -> bool {
-        if self.is_current_page_locked() {
+    pub fn rename_page_at(&mut self, idx: usize, name: &str) -> bool {
+        if idx >= self.active_pages_len() {
             return false;
         }
-        let idx = self.active_page_idx();
         let trimmed = name.trim();
         let next = if trimmed.is_empty() {
             format!("Page {}", idx + 1)
         } else {
             trimmed.to_string()
         };
-        let Some(pg) = self.current_page_mut() else {
+        let Some(pg) = self.active_page_mut(idx) else {
             return false;
         };
         if pg.name == next {
@@ -518,45 +515,18 @@ impl Profile {
         true
     }
 
-    pub fn set_current_page_locked(&mut self, locked: bool) -> bool {
-        if let Some(fid) = self.current_folder_id().map(|s| s.to_string()) {
-            let idx = self.active_page_idx();
-            if !locked && self.is_parent_page_locked() {
-                // Unlocking from inside a folder whose parent top-level page is locked unlocks both cleanly
-                if let Some(parent) = self.pages.get_mut(self.current_page_idx) {
-                    parent.locked = false;
-                }
-                if let Some(pg) = self.folder_page_mut(&fid, idx) {
-                    pg.locked = false;
-                }
-                return true;
-            }
-            let Some(pg) = self.folder_page_mut(&fid, idx) else {
-                return false;
-            };
-            if pg.locked == locked {
-                return false;
-            }
-            pg.locked = locked;
-            return true;
-        }
-        let Some(pg) = self.pages.get_mut(self.current_page_idx) else {
-            return false;
-        };
-        if pg.locked == locked {
-            return false;
-        }
-        pg.locked = locked;
-        true
+    /// Renames the currently displayed page (top-level or folder page).
+    /// Empty names fall back to `"Page N"`.
+    #[cfg(test)]
+    pub fn rename_current_page(&mut self, name: &str) -> bool {
+        let idx = self.active_page_idx();
+        self.rename_page_at(idx, name)
     }
 
     /// Adds a new page (up to 10 max) inside the current Folder when navigated into one,
     /// or adds a new top-level page otherwise. New folder pages auto-populate Key 0 with Back.
     pub fn add_page(&mut self) -> Option<usize> {
         if let Some(fid) = self.current_folder_id().map(|s| s.to_string()) {
-            if self.is_parent_page_locked() {
-                return None;
-            }
             let count = self.folder_page_count(&fid);
             if count == 0 || count >= 10 {
                 return None; // Limit to 10 pages max inside folders too
@@ -586,18 +556,21 @@ impl Profile {
         Some(new_id)
     }
 
-    /// Removes the current page inside the active Folder (preserving at least 1 page),
-    /// or removes the current top-level page otherwise. Refused if locked.
-    pub fn remove_current_page(&mut self) -> bool {
-        if self.is_current_page_locked() {
+    /// Removes page `idx` in the active navigation context (Folder page or top-level page),
+    /// preserving at least 1 page, adjusting the active page index cleanly,
+    /// and pruning any folder trees that become unreferenced.
+    pub fn remove_page_at(&mut self, idx: usize) -> bool {
+        let total = self.active_pages_len();
+        if idx >= total || total <= 1 {
             return false;
         }
+        let old_folder_ids = self
+            .active_page_ref(idx)
+            .map(collect_page_folder_ids)
+            .unwrap_or_default();
+
         if let Some(fid) = self.current_folder_id().map(|s| s.to_string()) {
-            let count = self.folder_page_count(&fid);
-            if count <= 1 {
-                return false;
-            }
-            let idx = self.active_page_idx();
+            let cur = self.active_page_idx();
             if idx == 0 {
                 if let Some(extras) = self.folder_extra_pages.get_mut(&fid) {
                     if !extras.is_empty() {
@@ -611,22 +584,233 @@ impl Profile {
                 }
             }
             let new_count = self.folder_page_count(&fid).max(1);
-            self.folder_page_indices
-                .insert(fid, idx.min(new_count - 1));
+            let new_cur = if idx < cur {
+                cur - 1
+            } else {
+                cur.min(new_count - 1)
+            };
+            self.folder_page_indices.insert(fid, new_cur);
             self.normalize_pages();
+            for old_fid in old_folder_ids {
+                self.prune_folder_tree_if_unreferenced(&old_fid);
+            }
             return true;
         }
 
-        if self.pages.len() <= 1 {
-            return false; // Preserve at least one page
-        }
+        let cur = self.current_page_idx;
         self.folder_stack.clear();
         self.folder_page_indices.clear();
-        self.pages.remove(self.current_page_idx);
-        if self.current_page_idx >= self.pages.len() {
-            self.current_page_idx = self.pages.len() - 1;
+        self.pages.remove(idx);
+        self.current_page_idx = if idx < cur {
+            cur - 1
+        } else {
+            cur.min(self.pages.len().saturating_sub(1))
+        };
+        self.normalize_pages();
+        for old_fid in old_folder_ids {
+            self.prune_folder_tree_if_unreferenced(&old_fid);
+        }
+        true
+    }
+
+    /// Removes the current page inside the active Folder (preserving at least 1 page),
+    /// or removes the current top-level page otherwise. Refused if locked.
+    #[cfg(test)]
+    pub fn remove_current_page(&mut self) -> bool {
+        let idx = self.active_page_idx();
+        self.remove_page_at(idx)
+    }
+
+    /// Captures a self-contained app-wide clipboard snapshot of page `idx` in the active
+    /// navigation context (including all keys, dials, touch strip action, and nested folder trees).
+    pub fn copy_page_at(&self, idx: usize) -> Option<PageClipboardEntry> {
+        let pg = self.active_page_ref(idx)?.clone();
+        let mut folder_trees = HashMap::new();
+        for fid in collect_page_folder_ids(&pg) {
+            if let Some(tree) = self.snapshot_folder_tree(&fid) {
+                folder_trees.insert(fid, tree);
+            }
+        }
+        Some(PageClipboardEntry {
+            page: pg,
+            source_name: self.active_page_display_name(idx),
+            folder_trees,
+        })
+    }
+
+    /// Deep-materializes a `PageClipboardEntry` for this profile's hardware layout and
+    /// destination context (`into_folder_id == None` for top-level pages, `Some(fid)` for folder pages).
+    fn materialize_page_contents(
+        &mut self,
+        entry: &PageClipboardEntry,
+        into_folder_id: Option<&str>,
+    ) -> Page {
+        let mut folder_id_map: HashMap<String, String> = HashMap::new();
+        let has_touch = self.device_kind.has_touchscreen();
+
+        for tree in entry.folder_trees.values() {
+            for old_fid in tree.folders.keys() {
+                folder_id_map
+                    .entry(old_fid.clone())
+                    .or_insert_with(|| glib::uuid_string_random().to_string());
+            }
+            folder_id_map
+                .entry(tree.root_folder_id.clone())
+                .or_insert_with(|| glib::uuid_string_random().to_string());
+        }
+
+        let mut inserted_old_fids: HashSet<String> = HashSet::new();
+        for tree in entry.folder_trees.values() {
+            for (old_fid, old_page_1) in &tree.folders {
+                if !inserted_old_fids.insert(old_fid.clone()) {
+                    continue;
+                }
+                let new_fid = folder_id_map[old_fid].clone();
+                let cloned_first =
+                    clone_page_with_fresh_ids(old_page_1, &folder_id_map, has_touch);
+                self.folders.insert(new_fid.clone(), cloned_first);
+
+                if let Some(old_extras) = tree.folder_extra_pages.get(old_fid) {
+                    if !old_extras.is_empty() {
+                        let cloned_extras: Vec<Page> = old_extras
+                            .iter()
+                            .map(|pg| clone_page_with_fresh_ids(pg, &folder_id_map, has_touch))
+                            .collect();
+                        self.folder_extra_pages
+                            .insert(new_fid.clone(), cloned_extras);
+                    }
+                }
+
+                if tree.swipe_exit_folders.contains(old_fid) {
+                    if has_touch {
+                        self.swipe_exit_folders.insert(new_fid);
+                    } else {
+                        self.set_folder_swipe_exit(&new_fid, false);
+                    }
+                }
+            }
+        }
+
+        let mut cloned = clone_page_with_fresh_ids(&entry.page, &folder_id_map, has_touch);
+
+        // Clamp keys, dials, and touchscreen to destination hardware capabilities
+        let total_keys = self.device_kind.total_keys();
+        cloned.keys.retain(|&k, _| k < total_keys);
+
+        let dial_count = self.device_kind.dial_count();
+        if dial_count == 0 {
+            cloned.dial_actions.clear();
+        } else {
+            cloned.dial_actions.retain(|&d, _| d < dial_count);
+        }
+
+        if !has_touch {
+            cloned.touchscreen_action = None;
+            cloned.touchscreen_swipe_mode = None;
+        }
+
+        // Enforce folder Back key invariants across top-level <-> folder pastes
+        match into_folder_id {
+            None => {
+                cloned
+                    .keys
+                    .retain(|_, a| a.action_id != "ballista.folder_back");
+            }
+            Some(fid) => {
+                if self.is_folder_swipe_exit(fid) {
+                    cloned
+                        .keys
+                        .retain(|_, a| a.action_id != "ballista.folder_back");
+                } else {
+                    let has_back = cloned
+                        .keys
+                        .values()
+                        .any(|a| a.action_id == "ballista.folder_back");
+                    if !has_back && total_keys > 0 {
+                        if !cloned.keys.contains_key(&0) {
+                            cloned.keys.insert(0, make_folder_back_key());
+                        } else if let Some(empty_k) =
+                            (0..total_keys).find(|k| !cloned.keys.contains_key(k))
+                        {
+                            cloned.keys.insert(empty_k, make_folder_back_key());
+                        } else {
+                            // Full top-level page pasted into a non-swipe-exit folder:
+                            // ensure the user always has an exit key on Key 0.
+                            cloned.keys.insert(0, make_folder_back_key());
+                        }
+                    }
+                }
+            }
+        }
+
+        cloned
+    }
+
+    /// Deep-duplicates page `idx` (inserting right after `idx` up to the 10-page cap)
+    /// and switches active view to the new copy. Works for both top-level and folder pages.
+    pub fn duplicate_page_at(&mut self, idx: usize) -> Option<usize> {
+        let cur_fid = self.current_folder_id().map(|s| s.to_string());
+        if let Some(ref fid) = cur_fid {
+            let count = self.folder_page_count(fid);
+            if count == 0 || count >= 10 || idx >= count {
+                return None;
+            }
+        } else if self.pages.len() >= 10 || idx >= self.pages.len() {
+            return None;
+        }
+
+        let entry = self.copy_page_at(idx)?;
+        let mut dup = self.materialize_page_contents(&entry, cur_fid.as_deref());
+        dup.name = make_duplicate_page_name(&entry.page.name);
+
+        let insert_idx = idx + 1;
+        if let Some(fid) = cur_fid {
+            self.folder_extra_pages
+                .entry(fid.clone())
+                .or_default()
+                .insert(insert_idx - 1, dup);
+            self.folder_page_indices.insert(fid, insert_idx);
+        } else {
+            self.folder_stack.clear();
+            self.folder_page_indices.clear();
+            self.pages.insert(insert_idx, dup);
+            self.current_page_idx = insert_idx;
         }
         self.normalize_pages();
+        Some(insert_idx)
+    }
+
+    /// Replaces the contents (keys, dials, touch strip) of page `idx` with a deep clone of
+    /// `entry`, switches active view to `idx`, and prunes any replaced folder trees.
+    /// Preserves the destination page's existing name.
+    pub fn paste_page_at(&mut self, idx: usize, entry: &PageClipboardEntry) -> bool {
+        if idx >= self.active_pages_len() {
+            return false;
+        }
+        let old_folder_ids = self
+            .active_page_ref(idx)
+            .map(collect_page_folder_ids)
+            .unwrap_or_default();
+        let cur_fid = self.current_folder_id().map(|s| s.to_string());
+        let materialized = self.materialize_page_contents(entry, cur_fid.as_deref());
+
+        let Some(dst) = self.active_page_mut(idx) else {
+            return false;
+        };
+        dst.keys = materialized.keys;
+        dst.dial_actions = materialized.dial_actions;
+        dst.touchscreen_action = materialized.touchscreen_action;
+        dst.touchscreen_swipe_mode = materialized.touchscreen_swipe_mode;
+
+        if let Some(fid) = cur_fid {
+            self.folder_page_indices.insert(fid, idx);
+        } else {
+            self.current_page_idx = idx;
+        }
+        self.normalize_pages();
+        for old_fid in old_folder_ids {
+            self.prune_folder_tree_if_unreferenced(&old_fid);
+        }
         true
     }
 
@@ -922,6 +1106,45 @@ pub struct SlotClipboardEntry {
     pub folder_tree: Option<FolderTreeSnapshot>,
 }
 
+/// App-wide clipboard entry for copying & pasting entire Pages (keys, dials, touch strip,
+/// and all nested folder trees) across profiles, devices, and multi-page folders.
+#[derive(Debug, Clone)]
+pub struct PageClipboardEntry {
+    pub page: Page,
+    pub source_name: String,
+    pub folder_trees: HashMap<String, FolderTreeSnapshot>,
+}
+
+fn collect_page_folder_ids(page: &Page) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    for act in page
+        .keys
+        .values()
+        .chain(page.dial_actions.values())
+        .chain(page.touchscreen_action.iter())
+    {
+        if let Some(fid) = action_folder_id(act) {
+            if seen.insert(fid.clone()) {
+                ids.push(fid);
+            }
+        }
+    }
+    ids
+}
+
+fn make_duplicate_page_name(orig: &str) -> String {
+    let trimmed = orig.trim();
+    if is_default_page_name(trimmed) {
+        return String::new();
+    }
+    const SUFFIX: &str = " Copy";
+    const MAX_CHARS: usize = 32;
+    let max_base = MAX_CHARS.saturating_sub(SUFFIX.chars().count());
+    let base: String = trimmed.chars().take(max_base).collect();
+    format!("{}{SUFFIX}", base.trim_end())
+}
+
 /// Returns the referenced `folder_id` if `action` is a `ballista.folder` key.
 pub fn action_folder_id(action: &KeyAction) -> Option<String> {
     if action.action_id != "ballista.folder" {
@@ -1125,6 +1348,15 @@ impl ProfileStore {
         ]
     }
 
+    /// Resets every profile to Page 1 (`current_page_idx = 0`) so Ballista always opens on Page 1.
+    pub fn reset_startup_pages(&mut self) {
+        for prof in &mut self.profiles {
+            prof.current_page_idx = 0;
+            prof.folder_stack.clear();
+            prof.folder_page_indices.clear();
+        }
+    }
+
     pub fn load_or_default() -> Self {
         let path = Self::store_path();
         let mut store = if path.exists() {
@@ -1144,6 +1376,9 @@ impl ProfileStore {
         if healed_any && path.exists() {
             store.save();
         }
+
+        // Page 1 is always the default page when Ballista starts / re-opens
+        store.reset_startup_pages();
 
         // Ensure every DeviceKind has at least one profile available
         for default_p in Self::default_profiles() {
@@ -1320,48 +1555,34 @@ mod tests {
     }
 
     #[test]
-    fn page_naming_locking_and_folder_inheritance() {
+    fn page_naming_and_folder_breadcrumb_with_legacy_json_compat() {
         let mut prof = Profile::new_for_device("Test", DeviceKind::StreamDeckPlus);
-        assert!(!prof.is_current_page_locked());
         assert_eq!(prof.page_display_name(0), "Page 1");
 
         // Custom rename + breadcrumb reflection
         assert!(prof.rename_current_page("  SD+ Home  "));
         assert_eq!(prof.page_display_name(0), "SD+ Home");
 
-        // Locking parent page inherits into nested folders and blocks folder page creation, rename & delete
-        assert!(prof.set_current_page_locked(true));
         prof.enter_folder("f-obs", "OBS");
         assert_eq!(prof.folder_breadcrumb(), "SD+ Home  ›  OBS");
-        assert!(prof.is_current_page_locked());
-        assert_eq!(prof.add_page(), None);
-        assert!(!prof.rename_current_page("Should Fail"));
-        assert_eq!(prof.page_display_name(0), "SD+ Home");
-
         prof.exit_folder();
+
         prof.add_page();
         assert_eq!(prof.pages.len(), 2);
         assert!(prof.set_page(0));
-        assert!(prof.is_current_page_locked());
-        assert!(!prof.remove_current_page());
-        assert_eq!(prof.pages.len(), 2);
-
-        // Unlocking re-enables empty-name fallback and page deletion
-        assert!(prof.set_current_page_locked(false));
         assert!(prof.rename_current_page("   "));
         assert_eq!(prof.page_display_name(0), "Page 1");
         assert!(prof.remove_current_page());
         assert_eq!(prof.pages.len(), 1);
 
-        // Legacy Page JSON without `locked` deserializes safely as unlocked
-        let legacy_json = r#"{"id":0,"name":"Legacy","keys":{}}"#;
+        // Legacy Page JSON containing `"locked": true` deserializes cleanly without errors
+        let legacy_json = r#"{"id":0,"name":"Legacy","locked":true,"keys":{}}"#;
         let legacy: Page = serde_json::from_str(legacy_json).unwrap();
-        assert!(!legacy.locked);
         assert_eq!(legacy.name, "Legacy");
     }
 
     #[test]
-    fn folders_support_up_to_ten_pages_with_back_key_naming_locking_and_persistence() {
+    fn folders_support_up_to_ten_pages_with_back_key_naming_and_persistence() {
         let mut prof = Profile::new_for_device("Test", DeviceKind::StreamDeckPlus);
         prof.enter_folder("f-obs", "OBS");
         assert_eq!(prof.active_pages_len(), 1);
@@ -1382,7 +1603,7 @@ mod tests {
         assert_eq!(prof.active_pages_len(), 10);
         assert_eq!(prof.add_page(), None);
 
-        // Switching, renaming, and locking individual folder pages stays inside the folder
+        // Switching and renaming individual folder pages stays inside the folder
         assert!(prof.set_active_page(1));
         assert!(prof.is_in_folder());
         assert_eq!(prof.active_page_idx(), 1);
@@ -1393,21 +1614,13 @@ mod tests {
         assert_eq!(prof.active_page_idx(), 0);
         assert!(prof.next_page());
         assert_eq!(prof.active_page_idx(), 1);
-
-        // Lock Folder Page 2 -> blocks rename & delete while leaving Folder Page 1 unlocked
-        assert!(prof.set_current_page_locked(true));
-        assert!(prof.is_current_page_locked());
-        assert!(!prof.remove_current_page());
-        assert!(!prof.rename_current_page("Blocked"));
         assert!(prof.set_active_page(0));
-        assert!(!prof.is_current_page_locked());
 
         // Deleting Folder Page 1 promotes Page 2 ("OBS Audio") cleanly to index 0
         assert!(prof.remove_current_page());
         assert_eq!(prof.active_pages_len(), 9);
         assert_eq!(prof.active_page_idx(), 0);
         assert_eq!(prof.active_page_display_name(0), "OBS Audio");
-        assert!(prof.is_current_page_locked());
 
         // Serde round-trip persists extra folder pages cleanly
         let json = serde_json::to_string(&prof).unwrap();
@@ -1722,5 +1935,182 @@ mod tests {
             restored.active_appearance().bg_color.as_deref(),
             Some("#102030")
         );
+    }
+
+    #[test]
+    fn page_context_duplicate_delete_copy_paste_and_configure_work_end_to_end() {
+        let mut prof = Profile::new_for_device("SD+", DeviceKind::StreamDeckPlus);
+        prof.add_page(); // Page 1 (idx 0), Page 2 (idx 1)
+        prof.add_page(); // Page 3 (idx 2)
+        assert!(prof.set_page(0));
+
+        // Configure Page 2 (inactive page!) with custom name + folder + key + dial + touch strip
+        assert!(prof.rename_page_at(1, "  OBS Studio  "));
+        assert_eq!(prof.page_display_name(1), "OBS Studio");
+        assert_eq!(prof.current_page_idx, 0);
+
+        let mut act_k0 = KeyAction::new("com_oparada_BallistaOBS", "OBS", "Scene", "Live");
+        act_k0.appearance.title = "Live".into();
+        let orig_k0_uuid = act_k0.uuid.clone();
+        prof.pages[1].keys.insert(0, act_k0);
+
+        let mut folder_key = KeyAction::new(
+            crate::native_sdk::BALLISTA_CORE_PLUGIN_ID,
+            crate::native_sdk::BALLISTA_CORE_PLUGIN_NAME,
+            "ballista.folder",
+            "Folder",
+        );
+        folder_key
+            .raw_settings
+            .insert("folder_id".into(), serde_json::json!("obs-sub"));
+        folder_key
+            .raw_settings
+            .insert("folder_name".into(), serde_json::json!("Scenes"));
+        prof.pages[1].keys.insert(2, folder_key);
+
+        let mut f_pg = Page::new(0);
+        let mut f_leaf = KeyAction::new("test", "Test", "scene", "BRB");
+        f_leaf.appearance.title = "BRB".into();
+        let orig_leaf_uuid = f_leaf.uuid.clone();
+        f_pg.keys.insert(1, f_leaf);
+        prof.folders.insert("obs-sub".into(), f_pg);
+
+        let dial0 = KeyAction::new("ballista_core", "Core", "ballista.volume", "Master");
+        prof.pages[1].dial_actions.insert(0, dial0);
+
+        let dup_idx = prof.duplicate_page_at(1).expect("duplicate succeeds");
+        assert_eq!(dup_idx, 2);
+        assert_eq!(prof.pages.len(), 4);
+        assert_eq!(prof.current_page_idx, 2);
+        assert_eq!(prof.page_display_name(2), "OBS Studio Copy");
+
+        // Verify fresh action UUID and isolated deep-cloned folder UUID on duplicate
+        let dup_k0 = prof.pages[2].keys.get(&0).unwrap();
+        assert_ne!(dup_k0.uuid, orig_k0_uuid);
+        assert_eq!(dup_k0.appearance.title, "Live");
+        let dup_fid = action_folder_id(prof.pages[2].keys.get(&2).unwrap()).unwrap();
+        assert_ne!(dup_fid, "obs-sub");
+        let dup_leaf = prof.folders.get(&dup_fid).unwrap().keys.get(&1).unwrap();
+        assert_ne!(dup_leaf.uuid, orig_leaf_uuid);
+        assert_eq!(dup_leaf.appearance.title, "BRB");
+
+        // Copy Page 2 (idx 1) and Paste onto Page 4 (idx 3) — preserving Page 4's custom name
+        assert!(prof.rename_page_at(3, "Backup"));
+        let clip = prof.copy_page_at(1).expect("copy page succeeds");
+        assert_eq!(clip.source_name, "OBS Studio");
+        assert!(prof.paste_page_at(3, &clip));
+        assert_eq!(prof.current_page_idx, 3);
+        assert_eq!(prof.page_display_name(3), "Backup");
+        let pasted_fid = action_folder_id(prof.pages[3].keys.get(&2).unwrap()).unwrap();
+        assert_ne!(pasted_fid, "obs-sub");
+        assert_ne!(pasted_fid, dup_fid);
+
+        // Cross-device paste onto Stream Deck Mini (6 keys, 0 dials, no touch strip)
+        let mut mini = Profile::new_for_device("Mini", DeviceKind::StreamDeckMini);
+        // Add an out-of-range key (index 7) on clip before pasting onto Mini
+        let mut big_clip = clip.clone();
+        big_clip
+            .page
+            .keys
+            .insert(7, KeyAction::new("test", "Test", "extra", "Key 8"));
+        assert!(mini.paste_page_at(0, &big_clip));
+        assert!(mini.pages[0].keys.contains_key(&0));
+        assert!(!mini.pages[0].keys.contains_key(&7)); // clamped to Mini's 6 keys
+        assert!(mini.pages[0].dial_actions.is_empty());
+        assert!(mini.pages[0].touchscreen_action.is_none());
+
+        // Delete inactive Page 3 (idx 2, "OBS Studio Copy") while active is Page 4 (idx 3)
+        // -> active index shifts cleanly from 3 -> 2 ("Backup") and orphaned `dup_fid` is pruned!
+        assert!(prof.remove_page_at(2));
+        assert_eq!(prof.pages.len(), 3);
+        assert_eq!(prof.current_page_idx, 2);
+        assert_eq!(prof.page_display_name(2), "Backup");
+        assert!(!prof.folders.contains_key(&dup_fid));
+        assert!(prof.folders.contains_key("obs-sub"));
+        assert!(prof.folders.contains_key(&pasted_fid));
+
+        // Deleting Page 2 prunes its folder tree cleanly
+        assert!(prof.remove_page_at(1));
+        assert!(!prof.folders.contains_key("obs-sub"));
+    }
+
+    #[test]
+    fn folder_page_duplicate_copy_paste_and_back_key_invariants() {
+        let mut prof = Profile::new_for_device("SD+", DeviceKind::StreamDeckPlus);
+        // Populate top-level Page 1 with Key 1
+        let mut k1 = KeyAction::new("test", "Test", "top", "Top Action");
+        k1.appearance.title = "Top Action".into();
+        prof.pages[0].keys.insert(1, k1);
+        let top_clip = prof.copy_page_at(0).unwrap();
+
+        // Enter a folder (non-swipe-exit) and paste top-level page -> must ensure Back key at Key 0!
+        prof.enter_folder("f-1", "My Folder");
+        assert!(prof.paste_page_at(0, &top_clip));
+        let fpg0 = prof.current_page().unwrap();
+        assert_eq!(
+            fpg0.keys.get(&0).map(|a| a.action_id.as_str()),
+            Some("ballista.folder_back")
+        );
+        assert_eq!(
+            fpg0.keys.get(&1).map(|a| a.appearance.title.as_str()),
+            Some("Top Action")
+        );
+
+        // Duplicate folder page 1 -> creates folder page 2 with Back key & fresh UUIDs
+        assert_eq!(prof.duplicate_page_at(0), Some(1));
+        assert_eq!(prof.active_pages_len(), 2);
+        assert_eq!(prof.active_page_idx(), 1);
+        assert_eq!(
+            prof.current_page()
+                .unwrap()
+                .keys
+                .get(&0)
+                .map(|a| a.action_id.as_str()),
+            Some("ballista.folder_back")
+        );
+
+        // Copy folder page 2, exit folder, paste onto top-level Page 1 -> must strip Back key!
+        let folder_clip = prof.copy_page_at(1).unwrap();
+        prof.exit_folder();
+        assert!(prof.paste_page_at(0, &folder_clip));
+        assert!(!prof.pages[0]
+            .keys
+            .values()
+            .any(|a| a.action_id == "ballista.folder_back"));
+        assert_eq!(
+            prof.pages[0].keys.get(&1).map(|a| a.appearance.title.as_str()),
+            Some("Top Action")
+        );
+    }
+
+    #[test]
+    fn custom_page_name_hides_defaults_and_startup_resets_to_page_one() {
+        let mut prof = Profile::new_for_device("Test", DeviceKind::StreamDeckPlus);
+        prof.add_page();
+        prof.add_page();
+        assert_eq!(prof.current_page_idx, 2);
+        assert_eq!(prof.active_page_custom_name(0), None);
+        assert_eq!(prof.active_page_custom_name(1), None);
+        assert_eq!(prof.active_page_custom_name(2), None);
+
+        assert!(prof.rename_page_at(2, "Page Test Idea"));
+        assert_eq!(
+            prof.active_page_custom_name(2).as_deref(),
+            Some("Page Test Idea")
+        );
+
+        // Clearing or typing a default "Page N" hides the custom name again
+        assert!(prof.rename_page_at(2, "   "));
+        assert_eq!(prof.active_page_custom_name(2), None);
+
+        // Re-opening Ballista resets every profile to Page 1 (index 0), even if closed on Page 3
+        let mut store = ProfileStore {
+            profiles: vec![prof],
+            active_by_device: HashMap::new(),
+        };
+        assert_eq!(store.profiles[0].current_page_idx, 2);
+        store.reset_startup_pages();
+        assert_eq!(store.profiles[0].current_page_idx, 0);
+        assert_eq!(store.profiles[0].active_page_idx(), 0);
     }
 }
