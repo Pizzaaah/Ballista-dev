@@ -345,6 +345,11 @@ pub enum HostCommand {
     OpenFilePicker {
         directories_only: bool,
     },
+    /// Opens an image file dialog (PNG/SVG/JPG/WebP) and stores the chosen path in `setting_key`
+    /// without altering the slot's appearance title.
+    OpenIconPicker {
+        setting_key: String,
+    },
     /// Programmatically moves GUI selection & Inspector focus to another slot on the same deck
     /// (e.g. `"key_0"` when jumping from an auto-stitched Media grid member to its top-left master key).
     SelectSlot(String),

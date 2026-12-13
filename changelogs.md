@@ -1,5 +1,16 @@
 # Changelogs
 
+## 0.2.4
+- Added native Rust **Core `Volume Control`** (`ballista.volume`) inside **Ballista Core** (`KEYS_AND_DIALS`):
+  - **PipeWire-Native Backend**: Event-driven `pw-dump -m -N` + `wpctl` discovery for output sinks, input sources, and per-application playback streams with passive real-time VU metering, `100%` / `150%` ceiling option, and **Dual-Device Switch** (including optional `wpctl set-default`).
+  - **DX Radial & Slider Dials + Standalone & `1×2` Vertical Slider Keys**: Supports **DX Radial** and **Slider** dial styles, standalone keys (**Mute Toggle**, **Set Volume**, **Switch Default Device**), and exclusive **`1×2` vertical key sliders** with **Hold-to-Repeat**, custom slider color when Live VU is disabled, and crisp label/thumb clearance.
+- Improved **Page Configuration & Wallpaper UX**:
+  - Moved **Page Configuration** out of the page chip right-click menu to a dedicated monochrome cogwheel button (`Page Configuration`) positioned cleanly outside the optically centered page pill (leaving `Duplicate`, `Delete`, `Copy`, and `Paste` on right-click).
+  - Replaced the `Coverage` dropdown inside **Configure Page** with **Wallpaper Image first** + automatic coverage detection (from filename tags, exact/tight image header dimensions, and existing Touch Strip overrides) paired with a compact **`Extend to Touch Strip`** toggle switch for one-click overrides on arbitrary wallpapers.
+- Added **`Disable Events`** toggle to the core **Calendar** action:
+  - Collapses Calendar settings to `Disable Events` + `Date Color`, eliminates all background D-Bus/EDS/Akonadi/ICS polling, enlarges & centers the tear-off day number on LCD keys, and displays a dedicated full-width **Date-Only** card (`Weekday / Month Day / Year · ISO Week`) on Stream Deck + / + XL dials.
+- Fixed idle/boot **Branding "B" Logo Centering** across **Stream Deck + XL** (`4×9` → centered `4×3`), **Original/MK.2** (`3×5` → `3×3`), **Mini** (`2×3`), and **Studio** (`2×16` → square-preserving `2×2`).
+
 ## 0.2.3
 - Added **Page Wallpaper Support** (static `PNG`, `JPEG`, `WebP`, `BMP` and animated `GIF`, `WebP`, `APNG`) inside **Configure Page** (for both top-level pages and folder pages):
   - **Device-Aware Coverage Modes**: On **Stream Deck +** and **Stream Deck + XL**, choose between **`Buttons + Touch Strip`** (`800×520` / `1200×650`, spanning both the button grid and Touch Strip as one continuous bezel-compensated image) or **`Buttons Only`** (`800×388` / `1200×525`, leaving the Touch Strip independent). On all other visual Stream Deck models (Mini, Original, MK.2, XL, Neo, Studio), wallpapers cleanly span the button grid; Stream Deck Pedal hides the wallpaper section automatically.

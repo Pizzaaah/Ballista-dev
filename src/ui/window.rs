@@ -1888,6 +1888,56 @@ impl MainWindow {
                                 dialog.open(Some(&win_nat), gio::Cancellable::NONE, apply_chosen);
                             }
                         }
+                        HostCommand::OpenIconPicker { setting_key } => {
+                            let filter = gtk::FileFilter::new();
+                            filter.set_name(Some("Images (PNG, SVG, JPG, WebP)"));
+                            filter.add_mime_type("image/png");
+                            filter.add_mime_type("image/svg+xml");
+                            filter.add_mime_type("image/jpeg");
+                            filter.add_mime_type("image/webp");
+                            let filters = gio::ListStore::new::<gtk::FileFilter>();
+                            filters.append(&filter);
+                            let dialog = gtk::FileDialog::builder()
+                                .title("Choose Custom Icon")
+                                .filters(&filters)
+                                .modal(true)
+                                .build();
+                            let prof_f = prof_nat.clone();
+                            let nh_f = nh_nat.clone();
+                            let can_f = canvas_nat.clone();
+                            let insp_f = insp_nat.clone();
+                            let hw_f = hw_nat.clone();
+                            let devs_f = devs_nat.clone();
+                            let act_f = act_nat.clone();
+                            let persist_f = persist_nat.clone();
+                            let dkey_f = device_key.clone();
+                            let slot_f = slot.clone();
+                            let tgt_f = target;
+                            dialog.open(Some(&win_nat), gio::Cancellable::NONE, move |res| {
+                                if let Ok(file) = res {
+                                    if let Some(path) = file.path() {
+                                        let p_str = path.to_string_lossy().to_string();
+                                        let mut updates = HashMap::new();
+                                        updates.insert(setting_key.clone(), serde_json::json!(p_str));
+                                        {
+                                            let mut prof = prof_f.borrow_mut();
+                                            if let Some(page) = prof.current_page_mut() {
+                                                let action = get_target_mut(page, tgt_f);
+                                                action.parameters.insert(setting_key.clone(), p_str.clone());
+                                                action.raw_settings.insert(setting_key.clone(), serde_json::json!(p_str));
+                                            }
+                                        }
+                                        let _ = nh_f.update_slot_settings(&dkey_f, &slot_f, updates);
+                                        persist_f();
+                                        let prof = prof_f.borrow();
+                                        can_f.render_profile_page(&prof);
+                                        insp_f.set_key_action(get_target_ref(&prof, tgt_f));
+                                        drop(prof);
+                                        Self::sync_hardware(&devs_f, *act_f.borrow(), &hw_f, &prof_f.borrow());
+                                    }
+                                }
+                            });
+                        }
                         HostCommand::ExecuteMultiAction { steps } => {
                             let tx_bg = multi_tx.clone();
                             let dkey_bg = device_key.clone();
@@ -6273,8 +6323,230 @@ impl MainWindow {
             persist_page_sel();
         });
 
-        // Elgato-Style Page Chip Right-Click Context Menu: Duplicate, Delete, Copy, Paste, Configure…
+        // Elgato-Style Page Chip Right-Click Context Menu: Duplicate, Delete, Copy, Paste
+        // + External Cogwheel Button for Active Page Configuration
         {
+            let sync_deck_control_after_page_change = Rc::new(
+                |dkey: &str,
+                 prof_rc: &Rc<RefCell<Profile>>,
+                 profs_rc: &Rc<RefCell<Vec<Profile>>>,
+                 active_by_dev_rc: &Rc<RefCell<HashMap<String, String>>>,
+                 devs_rc: &Rc<RefCell<Vec<ConnectedDevice>>>,
+                 insp_rc: &Rc<PropertyInspector>,
+                 nh_rc: &NativePluginHost,
+                 disp_rc: &NativeCommandDispatcher,
+                 persist_rc: &Rc<dyn Fn()>| {
+                    for (dk, sl, cmds) in
+                        nh_rc.refresh_action_across_decks("ballista.deck_control")
+                    {
+                        disp_rc(dk, sl, cmds, None);
+                    }
+                    let decks_snap = nh_rc.available_decks_snapshot();
+                    let bg_changed = sync_go_to_page_labels_across_profiles(
+                        &devs_rc.borrow(),
+                        dkey,
+                        &mut prof_rc.borrow_mut(),
+                        &mut profs_rc.borrow_mut(),
+                        &active_by_dev_rc.borrow(),
+                        &decks_snap,
+                    );
+                    if bg_changed {
+                        persist_rc();
+                    }
+                    let cur_target = *insp_rc.current_target.borrow();
+                    let cur_slot = format_target_slot(cur_target);
+                    let p = prof_rc.borrow();
+                    if let Some(act) = get_target_ref(&p, cur_target) {
+                        if act.action_id == "ballista.deck_control" {
+                            if let Some(rows) = nh_rc.config_rows(dkey, &cur_slot) {
+                                insp_rc.render_live_config_rows(&cur_slot, &rows);
+                            }
+                        } else if act.action_id == "ballista.multi_action" {
+                            insp_rc.render_multi_action_editor(&cur_slot, act);
+                        }
+                    }
+                },
+            );
+
+            // External Cogwheel Button: Page Configuration for the currently active page
+            {
+                let prof_cfg_btn = profile.clone();
+                let profs_cfg_btn = profiles.clone();
+                let active_by_dev_cfg_btn = active_by_device.clone();
+                let canvas_cfg_btn = canvas.clone();
+                let insp_cfg_btn = inspector.clone();
+                let hw_cfg_btn = hardware_manager.clone();
+                let nh_cfg_btn = native_host.clone();
+                let devs_cfg_btn = connected_devices.clone();
+                let act_cfg_btn = active_device_idx.clone();
+                let disp_cfg_btn = dispatch_native.clone();
+                let persist_cfg_btn = persist_profiles.clone();
+                let toast_cfg_btn = show_toast.clone();
+                let win_cfg_btn = window.clone();
+                let sync_dc_cfg_btn = sync_deck_control_after_page_change.clone();
+
+                canvas.page_config_btn.connect_clicked(move |_| {
+                    canvas_cfg_btn.page_context_popover.popdown();
+                    canvas_cfg_btn.slot_context_popover.popdown();
+
+                    let (
+                        page_idx,
+                        expected_prof_id,
+                        expected_folder_ids,
+                        in_folder,
+                        dev_kind,
+                        cur_name,
+                        cur_wp_path,
+                        cur_wp_mode,
+                        cur_wp_dim,
+                        has_touch_override,
+                    ) = {
+                        let p = prof_cfg_btn.borrow();
+                        let page_idx = p.active_page_idx();
+                        if page_idx >= p.active_pages_len() {
+                            return;
+                        }
+                        let (wp_path, wp_mode, wp_dim) = p.active_page_wallpaper(page_idx);
+                        let touch_ov = p
+                            .active_page_ref(page_idx)
+                            .is_some_and(|pg| pg.has_explicit_touch_strip_backdrop());
+                        (
+                            page_idx,
+                            p.id.clone(),
+                            p.folder_stack
+                                .iter()
+                                .map(|(fid, _)| fid.clone())
+                                .collect::<Vec<_>>(),
+                            p.is_in_folder(),
+                            p.device_kind,
+                            p.active_page_custom_name(page_idx).unwrap_or_default(),
+                            wp_path,
+                            wp_mode,
+                            wp_dim,
+                            touch_ov,
+                        )
+                    };
+
+                    let prof_cfg = prof_cfg_btn.clone();
+                    let profs_cfg = profs_cfg_btn.clone();
+                    let active_by_dev_cfg = active_by_dev_cfg_btn.clone();
+                    let canvas_cfg = canvas_cfg_btn.clone();
+                    let insp_cfg = insp_cfg_btn.clone();
+                    let hw_cfg = hw_cfg_btn.clone();
+                    let nh_cfg = nh_cfg_btn.clone();
+                    let devs_cfg = devs_cfg_btn.clone();
+                    let act_cfg = act_cfg_btn.clone();
+                    let disp_cfg = disp_cfg_btn.clone();
+                    let persist_cfg = persist_cfg_btn.clone();
+                    let toast_cfg = toast_cfg_btn.clone();
+                    let sync_dc_cfg = sync_dc_cfg_btn.clone();
+
+                    show_configure_page_dialog(
+                        &win_cfg_btn,
+                        dev_kind,
+                        page_idx,
+                        in_folder,
+                        &cur_name,
+                        cur_wp_path,
+                        cur_wp_mode,
+                        cur_wp_dim,
+                        has_touch_override,
+                        move |res| {
+                            let clamped_name: String =
+                                res.name.trim().chars().take(32).collect();
+                            let cleared_wp = res.wallpaper_path.is_none();
+                            let (name_changed, wp_changed, is_active_page, final_name) = {
+                                let mut p = prof_cfg.borrow_mut();
+                                let cur_folders: Vec<String> = p
+                                    .folder_stack
+                                    .iter()
+                                    .map(|(fid, _)| fid.clone())
+                                    .collect();
+                                if p.id != expected_prof_id
+                                    || cur_folders != expected_folder_ids
+                                    || page_idx >= p.active_pages_len()
+                                {
+                                    return;
+                                }
+                                let nc = p.rename_page_at(page_idx, &clamped_name);
+                                let wc = p.set_page_wallpaper_at(
+                                    page_idx,
+                                    res.wallpaper_path,
+                                    res.wallpaper_mode,
+                                    res.wallpaper_dim,
+                                );
+                                let active_pg = p.active_page_idx() == page_idx;
+                                (nc, wc, active_pg, p.active_page_display_name(page_idx))
+                            };
+                            if !name_changed && !wp_changed {
+                                return;
+                            }
+                            let dkey = {
+                                let p = prof_cfg.borrow();
+                                let dkey = active_device_key_for(
+                                    &devs_cfg,
+                                    &act_cfg,
+                                    p.device_kind,
+                                );
+                                sync_available_decks_snapshot(
+                                    &devs_cfg.borrow(),
+                                    &profs_cfg.borrow(),
+                                    &active_by_dev_cfg.borrow(),
+                                    &dkey,
+                                    &p,
+                                    &nh_cfg,
+                                );
+                                canvas_cfg.render_profile_page(&p);
+                                canvas_cfg.refresh_page_metadata(&p);
+                                insp_cfg.sync_page_header(&p);
+                                if is_active_page && (wp_changed || p.device_kind.has_info_screen())
+                                {
+                                    Self::sync_hardware(
+                                        &devs_cfg,
+                                        *act_cfg.borrow(),
+                                        &hw_cfg,
+                                        &p,
+                                    );
+                                }
+                                dkey
+                            };
+                            persist_cfg();
+                            if name_changed {
+                                sync_dc_cfg(
+                                    &dkey,
+                                    &prof_cfg,
+                                    &profs_cfg,
+                                    &active_by_dev_cfg,
+                                    &devs_cfg,
+                                    &insp_cfg,
+                                    &nh_cfg,
+                                    &disp_cfg,
+                                    &persist_cfg,
+                                );
+                            }
+                            let msg = match (name_changed, wp_changed) {
+                                (true, true) => format!(
+                                    "Updated Page {} (\"{final_name}\") and wallpaper",
+                                    page_idx + 1
+                                ),
+                                (true, false) => format!(
+                                    "Page {} renamed to \"{final_name}\"",
+                                    page_idx + 1
+                                ),
+                                (false, true) if cleared_wp => {
+                                    format!("Page {} wallpaper cleared", page_idx + 1)
+                                }
+                                (false, true) => {
+                                    format!("Page {} wallpaper updated", page_idx + 1)
+                                }
+                                (false, false) => return,
+                            };
+                            toast_cfg(&msg);
+                        },
+                    );
+                });
+            }
+
             let prof_pctx_q = profile.clone();
             let pclip_q = page_clipboard.clone();
 
@@ -6292,7 +6564,6 @@ impl MainWindow {
             let persist_pctx = persist_profiles.clone();
             let pclip_cmd = page_clipboard.clone();
             let toast_pctx = show_toast.clone();
-            let win_pctx = window.clone();
 
             canvas.set_page_context_callbacks(
                 move |page_idx| {
@@ -6339,51 +6610,9 @@ impl MainWindow {
                         can_paste,
                         paste_label,
                         paste_tooltip: None,
-                        can_configure: valid,
                     }
                 },
                 move |page_idx, cmd| {
-                    let sync_deck_control_after_page_change =
-                        |dkey: &str,
-                         prof_rc: &Rc<RefCell<Profile>>,
-                         profs_rc: &Rc<RefCell<Vec<Profile>>>,
-                         active_by_dev_rc: &Rc<RefCell<HashMap<String, String>>>,
-                         devs_rc: &Rc<RefCell<Vec<ConnectedDevice>>>,
-                         insp_rc: &Rc<PropertyInspector>,
-                         nh_rc: &NativePluginHost,
-                         disp_rc: &NativeCommandDispatcher,
-                         persist_rc: &Rc<dyn Fn()>| {
-                            for (dk, sl, cmds) in
-                                nh_rc.refresh_action_across_decks("ballista.deck_control")
-                            {
-                                disp_rc(dk, sl, cmds, None);
-                            }
-                            let decks_snap = nh_rc.available_decks_snapshot();
-                            let bg_changed = sync_go_to_page_labels_across_profiles(
-                                &devs_rc.borrow(),
-                                dkey,
-                                &mut prof_rc.borrow_mut(),
-                                &mut profs_rc.borrow_mut(),
-                                &active_by_dev_rc.borrow(),
-                                &decks_snap,
-                            );
-                            if bg_changed {
-                                persist_rc();
-                            }
-                            let cur_target = *insp_rc.current_target.borrow();
-                            let cur_slot = format_target_slot(cur_target);
-                            let p = prof_rc.borrow();
-                            if let Some(act) = get_target_ref(&p, cur_target) {
-                                if act.action_id == "ballista.deck_control" {
-                                    if let Some(rows) = nh_rc.config_rows(dkey, &cur_slot) {
-                                        insp_rc.render_live_config_rows(&cur_slot, &rows);
-                                    }
-                                } else if act.action_id == "ballista.multi_action" {
-                                    insp_rc.render_multi_action_editor(&cur_slot, act);
-                                }
-                            }
-                        };
-
                     match cmd {
                         PageContextCommand::Duplicate => {
                             let (src_name, new_idx) = {
@@ -6615,158 +6844,6 @@ impl MainWindow {
                                 &persist_pctx,
                             );
                             toast_pctx(&format!("Pasted \"{src_name}\" onto {dst_name}"));
-                        }
-                        PageContextCommand::Configure => {
-                            let (
-                                expected_prof_id,
-                                expected_folder_ids,
-                                in_folder,
-                                dev_kind,
-                                cur_name,
-                                cur_wp_path,
-                                cur_wp_mode,
-                                cur_wp_dim,
-                                has_touch_override,
-                            ) = {
-                                let p = prof_pctx.borrow();
-                                if page_idx >= p.active_pages_len() {
-                                    return;
-                                }
-                                let (wp_path, wp_mode, wp_dim) = p.active_page_wallpaper(page_idx);
-                                let touch_ov = p
-                                    .active_page_ref(page_idx)
-                                    .is_some_and(|pg| pg.has_explicit_touch_strip_backdrop());
-                                (
-                                    p.id.clone(),
-                                    p.folder_stack
-                                        .iter()
-                                        .map(|(fid, _)| fid.clone())
-                                        .collect::<Vec<_>>(),
-                                    p.is_in_folder(),
-                                    p.device_kind,
-                                    p.active_page_custom_name(page_idx).unwrap_or_default(),
-                                    wp_path,
-                                    wp_mode,
-                                    wp_dim,
-                                    touch_ov,
-                                )
-                            };
-
-                            let prof_cfg = prof_pctx.clone();
-                            let profs_cfg = profs_pctx.clone();
-                            let active_by_dev_cfg = active_by_dev_pctx.clone();
-                            let canvas_cfg = canvas_pctx.clone();
-                            let insp_cfg = insp_pctx.clone();
-                            let hw_cfg = hw_pctx.clone();
-                            let nh_cfg = nh_pctx.clone();
-                            let devs_cfg = devs_pctx.clone();
-                            let act_cfg = act_pctx.clone();
-                            let disp_cfg = disp_pctx.clone();
-                            let persist_cfg = persist_pctx.clone();
-                            let toast_cfg = toast_pctx.clone();
-
-                            show_configure_page_dialog(
-                                &win_pctx,
-                                dev_kind,
-                                page_idx,
-                                in_folder,
-                                &cur_name,
-                                cur_wp_path,
-                                cur_wp_mode,
-                                cur_wp_dim,
-                                has_touch_override,
-                                move |res| {
-                                    let clamped_name: String =
-                                        res.name.trim().chars().take(32).collect();
-                                    let cleared_wp = res.wallpaper_path.is_none();
-                                    let (name_changed, wp_changed, is_active_page, final_name) = {
-                                        let mut p = prof_cfg.borrow_mut();
-                                        let cur_folders: Vec<String> = p
-                                            .folder_stack
-                                            .iter()
-                                            .map(|(fid, _)| fid.clone())
-                                            .collect();
-                                        if p.id != expected_prof_id
-                                            || cur_folders != expected_folder_ids
-                                            || page_idx >= p.active_pages_len()
-                                        {
-                                            return;
-                                        }
-                                        let nc = p.rename_page_at(page_idx, &clamped_name);
-                                        let wc = p.set_page_wallpaper_at(
-                                            page_idx,
-                                            res.wallpaper_path,
-                                            res.wallpaper_mode,
-                                            res.wallpaper_dim,
-                                        );
-                                        let active_pg = p.active_page_idx() == page_idx;
-                                        (nc, wc, active_pg, p.active_page_display_name(page_idx))
-                                    };
-                                    if !name_changed && !wp_changed {
-                                        return;
-                                    }
-                                    let dkey = {
-                                        let p = prof_cfg.borrow();
-                                        let dkey = active_device_key_for(
-                                            &devs_cfg,
-                                            &act_cfg,
-                                            p.device_kind,
-                                        );
-                                        sync_available_decks_snapshot(
-                                            &devs_cfg.borrow(),
-                                            &profs_cfg.borrow(),
-                                            &active_by_dev_cfg.borrow(),
-                                            &dkey,
-                                            &p,
-                                            &nh_cfg,
-                                        );
-                                        canvas_cfg.render_profile_page(&p);
-                                        canvas_cfg.refresh_page_metadata(&p);
-                                        insp_cfg.sync_page_header(&p);
-                                        if is_active_page && (wp_changed || p.device_kind.has_info_screen()) {
-                                            Self::sync_hardware(
-                                                &devs_cfg,
-                                                *act_cfg.borrow(),
-                                                &hw_cfg,
-                                                &p,
-                                            );
-                                        }
-                                        dkey
-                                    };
-                                    persist_cfg();
-                                    if name_changed {
-                                        sync_deck_control_after_page_change(
-                                            &dkey,
-                                            &prof_cfg,
-                                            &profs_cfg,
-                                            &active_by_dev_cfg,
-                                            &devs_cfg,
-                                            &insp_cfg,
-                                            &nh_cfg,
-                                            &disp_cfg,
-                                            &persist_cfg,
-                                        );
-                                    }
-                                    let msg = match (name_changed, wp_changed) {
-                                        (true, true) => format!(
-                                            "Updated Page {} (\"{final_name}\") and wallpaper",
-                                            page_idx + 1
-                                        ),
-                                        (true, false) => format!(
-                                            "Page {} renamed to \"{final_name}\"",
-                                            page_idx + 1
-                                        ),
-                                        (false, true) if cleared_wp => {
-                                            format!("Page {} wallpaper cleared", page_idx + 1)
-                                        }
-                                        (false, true) => {
-                                            format!("Page {} wallpaper updated", page_idx + 1)
-                                        }
-                                        (false, false) => return,
-                                    };
-                                    toast_cfg(&msg);
-                                },
-                            );
                         }
                     }
                 },
@@ -9375,24 +9452,26 @@ fn show_configure_page_dialog<F: Fn(ConfigurePageResult) + 'static>(
         file_btn_box.append(&clear_btn);
         wp_file_row.add_suffix(&file_btn_box);
 
-        // Optional Coverage ComboRow (Stream Deck + & Stream Deck + XL only)
-        let coverage_row_opt = if kind.has_touchscreen() {
-            let model = gtk::StringList::new(&["Buttons + Touch Strip", "Buttons Only"]);
-            let crow = adw::ComboRow::builder()
-                .title("Coverage")
-                .model(&model)
+        wp_group.add(&wp_file_row);
+
+        // Optional Extend to Touch Strip switch (Stream Deck + & Stream Deck + XL only).
+        // Auto-configured from filename / dimensions when a wallpaper is chosen, while still
+        // letting users override arbitrary images (e.g. generic 16:9 wallpapers) in one click.
+        let extend_row_opt = if kind.has_touchscreen() {
+            let srow = adw::SwitchRow::builder()
+                .title("Extend to Touch Strip")
+                .active(
+                    pending_wp_mode.get()
+                        == crate::models::PageWallpaperMode::GridAndTouchStrip,
+                )
                 .build();
-            crow.set_selected(match pending_wp_mode.get() {
-                crate::models::PageWallpaperMode::GridAndTouchStrip => 0,
-                crate::models::PageWallpaperMode::GridOnly => 1,
-            });
-            wp_group.add(&crow);
-            Some(crow)
+            wp_group.add(&srow);
+            Some(srow)
         } else {
             None
         };
-
-        wp_group.add(&wp_file_row);
+        let syncing_extend_switch = Rc::new(Cell::new(false));
+        let detection_note: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
         // Background Dim slider (0%..80%)
         let dim_row = adw::ActionRow::builder()
@@ -9445,26 +9524,32 @@ fn show_configure_page_dialog<F: Fn(ConfigurePageResult) + 'static>(
             let prev_pic_r = preview_pic.clone();
             let prev_wrap_r = preview_wrap.clone();
             let dims_hint_r = dims_hint.clone();
-            let cov_row_r = coverage_row_opt.clone();
+            let ext_row_r = extend_row_opt.clone();
+            let det_note_r = detection_note.clone();
 
             Rc::new(move || {
                 let mode = wp_mode_r.get();
                 let dim = wp_dim_r.get();
                 let path_opt = wp_path_r.borrow().clone();
+                let has_wallpaper = path_opt.is_some();
 
-                if let Some(ref crow) = cov_row_r {
+                if let Some(ref srow) = ext_row_r {
+                    srow.set_sensitive(has_wallpaper);
                     let sub = match mode {
                         crate::models::PageWallpaperMode::GridAndTouchStrip => {
                             "Spans the button grid and Touch Strip as one image"
                         }
                         crate::models::PageWallpaperMode::GridOnly => {
-                            "Spans the button grid only (Touch Strip stays independent)"
+                            "Restricts wallpaper to the button grid only"
                         }
                     };
-                    crow.set_subtitle(sub);
+                    srow.set_subtitle(sub);
                 }
 
                 let mut hint_lines: Vec<String> = Vec::new();
+                if let Some(note) = det_note_r.borrow().as_ref() {
+                    hint_lines.push(note.clone());
+                }
                 if let Some(layout) = crate::core::animation::DeckWallpaperLayout::for_device(kind, mode) {
                     let (w1, h1, w2, h2) = layout.recommended_dimensions();
                     let scope = match (kind.has_touchscreen(), mode) {
@@ -9478,6 +9563,7 @@ fn show_configure_page_dialog<F: Fn(ConfigurePageResult) + 'static>(
                     ));
                 }
                 if kind.has_touchscreen()
+                    && has_wallpaper
                     && mode == crate::models::PageWallpaperMode::GridAndTouchStrip
                     && has_touch_strip_override
                 {
@@ -9542,15 +9628,21 @@ fn show_configure_page_dialog<F: Fn(ConfigurePageResult) + 'static>(
 
         refresh_wp_ui();
 
-        if let Some(ref crow) = coverage_row_opt {
+        if let Some(ref srow) = extend_row_opt {
             let mode_c = pending_wp_mode.clone();
+            let sync_flag = syncing_extend_switch.clone();
+            let det_note_c = detection_note.clone();
             let refresh_c = refresh_wp_ui.clone();
-            crow.connect_selected_notify(move |row| {
-                let m = if row.selected() == 0 {
+            srow.connect_active_notify(move |row| {
+                if sync_flag.get() {
+                    return;
+                }
+                let m = if row.is_active() {
                     crate::models::PageWallpaperMode::GridAndTouchStrip
                 } else {
                     crate::models::PageWallpaperMode::GridOnly
                 };
+                *det_note_c.borrow_mut() = None;
                 mode_c.set(m);
                 refresh_c();
             });
@@ -9570,9 +9662,11 @@ fn show_configure_page_dialog<F: Fn(ConfigurePageResult) + 'static>(
 
         {
             let wp_c = pending_wp_path.clone();
+            let det_note_c = detection_note.clone();
             let refresh_c = refresh_wp_ui.clone();
             clear_btn.connect_clicked(move |_| {
                 *wp_c.borrow_mut() = None;
+                *det_note_c.borrow_mut() = None;
                 refresh_c();
             });
         }
@@ -9580,6 +9674,10 @@ fn show_configure_page_dialog<F: Fn(ConfigurePageResult) + 'static>(
         {
             let parent_pick = parent.clone();
             let wp_c = pending_wp_path.clone();
+            let mode_c = pending_wp_mode.clone();
+            let ext_row_c = extend_row_opt.clone();
+            let sync_flag_c = syncing_extend_switch.clone();
+            let det_note_c = detection_note.clone();
             let refresh_c = refresh_wp_ui.clone();
             choose_btn.connect_clicked(move |_| {
                 let fd = gtk::FileDialog::builder()
@@ -9607,12 +9705,31 @@ fn show_configure_page_dialog<F: Fn(ConfigurePageResult) + 'static>(
                 fd.set_filters(Some(&filters));
 
                 let wp_done = wp_c.clone();
+                let mode_done = mode_c.clone();
+                let ext_row_done = ext_row_c.clone();
+                let sync_flag_done = sync_flag_c.clone();
+                let det_note_done = det_note_c.clone();
                 let refresh_done = refresh_c.clone();
                 fd.open(Some(&parent_pick), gio::Cancellable::NONE, move |res| {
                     if let Ok(file) = res {
                         if let Some(path) = file.path() {
                             let raw_str = path.to_string_lossy().to_string();
                             let resolved = resolve_possible_ellipsis_path(&raw_str);
+                            let detected = crate::core::animation::detect_page_wallpaper_mode(
+                                kind,
+                                &resolved,
+                                has_touch_strip_override,
+                            );
+                            mode_done.set(detected.mode);
+                            if let Some(ref srow) = ext_row_done {
+                                sync_flag_done.set(true);
+                                srow.set_active(
+                                    detected.mode
+                                        == crate::models::PageWallpaperMode::GridAndTouchStrip,
+                                );
+                                sync_flag_done.set(false);
+                            }
+                            *det_note_done.borrow_mut() = detected.detection_summary();
                             *wp_done.borrow_mut() = Some(resolved);
                             refresh_done();
                         }

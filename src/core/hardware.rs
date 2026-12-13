@@ -1161,7 +1161,7 @@ impl HardwareManager {
         queue
     }
 
-    /// Writes the Ballista branding frames (centered 2x2 logo + black surround keys +
+    /// Writes the Ballista branding frames (centered logo + black surround keys +
     /// touch strip / Neo info bar) directly to an already-open `DeckDevice`.
     pub fn write_branding_direct(dev: &dyn DeckDevice, kind: DeviceKind) -> Result<(), String> {
         if !kind.is_visual() {

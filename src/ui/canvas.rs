@@ -564,7 +564,6 @@ pub struct PageContextMenuInfo {
     pub can_paste: bool,
     pub paste_label: String,
     pub paste_tooltip: Option<String>,
-    pub can_configure: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -573,7 +572,6 @@ pub enum PageContextCommand {
     Delete,
     Copy,
     Paste,
-    Configure,
 }
 
 #[derive(Clone, Default)]
@@ -872,6 +870,7 @@ pub struct Canvas {
     pub page_chips_box: Box,
     pub page_chips: Rc<RefCell<Vec<Button>>>,
     pub add_page_btn: Button,
+    pub page_config_btn: Button,
     pub on_page_selected: Rc<RefCell<Option<std::boxed::Box<dyn Fn(usize)>>>>,
     pub active_ui_animations: Rc<RefCell<std::collections::HashMap<usize, glib::SourceId>>>,
     pub key_pressed_since: Rc<RefCell<std::collections::HashMap<usize, std::time::Instant>>>,
@@ -962,7 +961,29 @@ impl Canvas {
         page_pill_box.append(&page_chips_box);
         page_pill_box.append(&add_page_btn);
 
-        pagination_bar.set_center_widget(Some(&page_pill_box));
+        let page_config_icon = gtk::Image::from_icon_name("emblem-system-symbolic");
+        page_config_icon.set_pixel_size(18);
+        let page_config_btn = Button::new();
+        page_config_btn.set_child(Some(&page_config_icon));
+        page_config_btn.add_css_class("flat");
+        page_config_btn.add_css_class("page-config-btn");
+        page_config_btn.set_valign(gtk::Align::Center);
+        page_config_btn.set_tooltip_text(Some("Page Configuration"));
+
+        // Matching invisible left spacer keeps the page pill optically centered beneath the deck grid
+        let page_config_spacer = Box::new(Orientation::Horizontal, 0);
+        page_config_spacer.set_size_request(32, -1);
+        page_config_spacer.set_valign(gtk::Align::Center);
+        page_config_spacer.set_can_target(false);
+
+        let pagination_row = Box::new(Orientation::Horizontal, 8);
+        pagination_row.set_halign(gtk::Align::Center);
+        pagination_row.set_valign(gtk::Align::Center);
+        pagination_row.append(&page_config_spacer);
+        pagination_row.append(&page_pill_box);
+        pagination_row.append(&page_config_btn);
+
+        pagination_bar.set_center_widget(Some(&pagination_row));
         container.append(&pagination_bar);
 
         let slot_context_popover = gtk::Popover::new();
@@ -1072,6 +1093,7 @@ impl Canvas {
             page_chips_box,
             page_chips: Rc::new(RefCell::new(Vec::new())),
             add_page_btn,
+            page_config_btn,
             on_page_selected: Rc::new(RefCell::new(None)),
             active_ui_animations: Rc::new(RefCell::new(std::collections::HashMap::new())),
             key_pressed_since: Rc::new(RefCell::new(std::collections::HashMap::new())),
@@ -1312,20 +1334,6 @@ impl Canvas {
                 info.paste_tooltip.as_deref(),
                 false,
                 PageContextCommand::Paste,
-            ));
-
-            let sep2 = gtk::Separator::new(Orientation::Horizontal);
-            sep2.set_margin_top(2);
-            sep2.set_margin_bottom(2);
-            pop_box.append(&sep2);
-
-            pop_box.append(&make_row(
-                "document-edit-symbolic",
-                "Configure…",
-                info.can_configure,
-                None,
-                false,
-                PageContextCommand::Configure,
             ));
 
             popover_ref.set_child(Some(&pop_box));

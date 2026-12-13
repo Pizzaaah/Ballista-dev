@@ -32,9 +32,33 @@ const AUTO_RETURN_OPTIONS: &[&str] = &[
 ];
 
 const WEEKDAYS_SHORT: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+const WEEKDAYS_FULL: [&str; 7] = [
+    "SUNDAY",
+    "MONDAY",
+    "TUESDAY",
+    "WEDNESDAY",
+    "THURSDAY",
+    "FRIDAY",
+    "SATURDAY",
+];
 const MONTHS_SHORT: [&str; 12] = [
     "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
 ];
+const MONTHS_FULL: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+const ROW_DISABLE_EVENTS: usize = 11;
 
 const REFRESH_CADENCE_SECS: u64 = 180;
 const IDLE_SLEEP_AFTER_SECS: u64 = 240;
@@ -116,6 +140,20 @@ impl CivilDate {
     pub fn weekday(self) -> u8 {
         // 1970-01-01 was Thursday (4)
         (self.to_days() + 4).rem_euclid(7) as u8
+    }
+
+    /// ISO-8601 week number (`1..=53`).
+    pub fn iso_week_number(self) -> u32 {
+        let iso_wd = (self.weekday() + 6) % 7; // 0 = Monday .. 6 = Sunday
+        let thu_days = self.to_days() + (3 - iso_wd as i64);
+        let thu = Self::from_days(thu_days);
+        let jan1_days = Self {
+            year: thu.year,
+            month: 1,
+            day: 1,
+        }
+        .to_days();
+        ((thu_days - jan1_days) / 7 + 1) as u32
     }
 
     pub fn days_in_month(year: i32, month: u8) -> u8 {
@@ -2055,6 +2093,7 @@ fn poll_calendars(
 
 pub struct CalendarAction {
     surface: SlotSurface,
+    disable_events: bool,
     source_mode: usize,
     calendar_filter: String, // "" = All Enabled Calendars, or specific calendar_id
     custom_ics: String,
@@ -2081,6 +2120,7 @@ impl CalendarAction {
     pub fn new() -> Self {
         Self {
             surface: SlotSurface::Key,
+            disable_events: false,
             source_mode: 0,
             calendar_filter: String::new(),
             custom_ics: String::new(),
@@ -2157,11 +2197,12 @@ impl CalendarAction {
     fn card_cache_key(&self, today: CivilDate) -> String {
         let now_min = unsafe { libc::time(std::ptr::null_mut()) } / 60;
         format!(
-            "{}-{}-{}:{}:{}:{}:{}:{}:{}:{}",
+            "{}-{}-{}:{}:{}:{}:{}:{}:{}:{}:{}",
             today.year,
             today.month,
             today.day,
             now_min,
+            self.disable_events as u8,
             self.cached_snapshot.revision,
             self.use_24h as u8,
             self.hide_past as u8,
@@ -2300,6 +2341,7 @@ impl CalendarAction {
 
     fn sync_from_settings(&mut self, ctx: &ActionContext) {
         self.surface = ctx.surface;
+        self.disable_events = ctx.get_bool("disable_events", false);
         self.source_mode = ctx
             .get_usize("source_mode", 0)
             .min(SOURCE_MODE_OPTIONS.len() - 1);
@@ -2315,6 +2357,9 @@ impl CalendarAction {
     }
 
     fn visible_events(&self) -> Vec<&CalendarEvent> {
+        if self.disable_events {
+            return Vec::new();
+        }
         let now_ts = unsafe { libc::time(std::ptr::null_mut()) };
         self.cached_snapshot
             .events
@@ -2351,11 +2396,12 @@ impl CalendarAction {
         let now_min = unsafe { libc::time(std::ptr::null_mut()) } / 60;
         let ev_count = self.visible_events().len();
         format!(
-            "{}-{}-{}:{}:{}:{}:{}:{}:{}:{}",
+            "{}-{}-{}:{}:{}:{}:{}:{}:{}:{}:{}",
             today.year,
             today.month,
             today.day,
             now_min,
+            self.disable_events as u8,
             self.cached_snapshot.revision,
             self.current_page,
             ev_count,
@@ -2681,32 +2727,49 @@ impl CalendarAction {
 
             // Bold day number
             let day_str = format!("{}", today.day);
-            let day_sz = 44.0;
-            let day_y = hdr_h + ((h - hdr_h - 18.0) - day_sz) * 0.36;
-            draw_cairo_text(
-                cr,
-                &day_str,
-                4.0,
-                day_y,
-                day_sz,
-                (1.0, 1.0, 1.0),
-                true,
-                pango::Alignment::Center,
-                w - 8.0,
-            );
-
-            if events.is_empty() {
+            if self.disable_events {
+                // Clean Date-Only tear-off card: larger, vertically centered day number with no "No events" footer
+                let day_sz = 52.0;
+                let day_y = hdr_h + ((h - hdr_h) - day_sz) * 0.36;
                 draw_cairo_text(
                     cr,
-                    "No events",
-                    6.0,
-                    h - 19.0,
-                    11.0,
-                    (0.62, 0.65, 0.74),
-                    false,
+                    &day_str,
+                    4.0,
+                    day_y,
+                    day_sz,
+                    (1.0, 1.0, 1.0),
+                    true,
                     pango::Alignment::Center,
-                    w - 12.0,
+                    w - 8.0,
                 );
+            } else {
+                let day_sz = 44.0;
+                let day_y = hdr_h + ((h - hdr_h - 18.0) - day_sz) * 0.36;
+                draw_cairo_text(
+                    cr,
+                    &day_str,
+                    4.0,
+                    day_y,
+                    day_sz,
+                    (1.0, 1.0, 1.0),
+                    true,
+                    pango::Alignment::Center,
+                    w - 8.0,
+                );
+
+                if events.is_empty() {
+                    draw_cairo_text(
+                        cr,
+                        "No events",
+                        6.0,
+                        h - 19.0,
+                        11.0,
+                        (0.62, 0.65, 0.74),
+                        false,
+                        pango::Alignment::Center,
+                        w - 12.0,
+                    );
+                }
             }
         } else {
             let ev = events[page - 1];
@@ -2910,6 +2973,104 @@ impl CalendarAction {
         let content_w = (w - rail_reserve - 8.0).max(60.0);
 
         if page == 0 {
+            if self.disable_events {
+                // Dedicated Date-Only Dial Card: tear-off calendar block left + full date typography right
+                let tile_x = 8.0;
+                let tile_y = 8.0;
+                let tile_w = 70.0;
+                let tile_h = h - 16.0;
+                let hdr_h = 22.0;
+
+                let _ = cr.save();
+                cr.new_path();
+                draw_pill(cr, tile_x, tile_y, tile_w, tile_h, 10.0);
+                cr.clip();
+                cr.set_source_rgba(0.13, 0.14, 0.19, 0.94);
+                let _ = cr.paint();
+                cr.set_source_rgba(ar, ag, ab, 0.94);
+                cr.rectangle(tile_x, tile_y, tile_w, hdr_h);
+                let _ = cr.fill();
+                let _ = cr.restore();
+
+                let month_short = MONTHS_SHORT
+                    .get((today.month as usize).saturating_sub(1))
+                    .copied()
+                    .unwrap_or("JAN");
+                draw_cairo_text(
+                    cr,
+                    month_short,
+                    tile_x + 2.0,
+                    tile_y + 4.0,
+                    11.0,
+                    (1.0, 1.0, 1.0),
+                    true,
+                    pango::Alignment::Center,
+                    tile_w - 4.0,
+                );
+                let day_sz = 38.0;
+                let body_h = tile_h - hdr_h;
+                draw_cairo_text(
+                    cr,
+                    &format!("{}", today.day),
+                    tile_x + 2.0,
+                    tile_y + hdr_h + (body_h - day_sz) * 0.30,
+                    day_sz,
+                    (1.0, 1.0, 1.0),
+                    true,
+                    pango::Alignment::Center,
+                    tile_w - 4.0,
+                );
+
+                let rx = tile_x + tile_w + 11.0;
+                let rw = (w - rx - rail_reserve).max(40.0);
+                let wday_full = WEEKDAYS_FULL
+                    .get(today.weekday() as usize)
+                    .copied()
+                    .unwrap_or("DAY");
+                let month_full = MONTHS_FULL
+                    .get((today.month as usize).saturating_sub(1))
+                    .copied()
+                    .unwrap_or("January");
+                let md_text = format!("{month_full} {}", today.day);
+                let md_sz = if md_text.len() >= 11 { 13.5 } else { 15.5 };
+                let week_num = today.iso_week_number();
+
+                draw_cairo_text(
+                    cr,
+                    wday_full,
+                    rx,
+                    17.0,
+                    11.5,
+                    (ar, ag, ab),
+                    true,
+                    pango::Alignment::Left,
+                    rw,
+                );
+                draw_cairo_text(
+                    cr,
+                    &md_text,
+                    rx,
+                    36.0,
+                    md_sz,
+                    (0.96, 0.97, 1.0),
+                    true,
+                    pango::Alignment::Left,
+                    rw,
+                );
+                draw_cairo_text(
+                    cr,
+                    &format!("{} · Week {week_num}", today.year),
+                    rx,
+                    61.0,
+                    11.0,
+                    (0.64, 0.68, 0.78),
+                    false,
+                    pango::Alignment::Left,
+                    rw,
+                );
+                return;
+            }
+
             // Top of vertical scroll: Today's Date block (left) + Today agenda summary (right)
             let tile_x = 7.0;
             let tile_y = 8.0;
@@ -3258,17 +3419,27 @@ impl CalendarAction {
 impl BallistaAction for CalendarAction {
     fn on_load(&mut self, ctx: &mut ActionContext) {
         self.sync_from_settings(ctx);
-        self.cached_snapshot =
-            CalendarService::global().snapshot(self.source_mode, &self.custom_ics);
-        let ev_count = self.visible_events().len();
-        if self.current_page > ev_count {
+        if self.disable_events {
+            self.cached_snapshot = CalendarSnapshot::default();
+            self.pending_refresh_rev = None;
+            self.last_interaction = None;
             self.snap_to_page(0);
+        } else {
+            self.cached_snapshot =
+                CalendarService::global().snapshot(self.source_mode, &self.custom_ics);
+            let ev_count = self.visible_events().len();
+            if self.current_page > ev_count {
+                self.snap_to_page(0);
+            }
         }
         self.last_rendered_key = self.compute_render_key();
         ctx.mark_dirty();
     }
 
     fn on_key_down(&mut self, ctx: &mut ActionContext) {
+        if self.disable_events {
+            return;
+        }
         let ev_count = self.visible_events().len();
         if ev_count == 0 {
             self.pending_refresh_rev = Some(self.cached_snapshot.revision);
@@ -3333,6 +3504,9 @@ impl BallistaAction for CalendarAction {
     }
 
     fn on_dial_press(&mut self, ctx: &mut ActionContext) {
+        if self.disable_events {
+            return;
+        }
         if self.current_page > 0 {
             self.animate_to(0, 0.0);
             self.last_interaction = None;
@@ -3345,6 +3519,9 @@ impl BallistaAction for CalendarAction {
     }
 
     fn tick_interval(&self) -> Option<Duration> {
+        if self.disable_events {
+            return Some(Duration::from_secs(10));
+        }
         if self.anim_active {
             Some(Duration::from_millis(16))
         } else if self.cached_snapshot.fetched_at.is_none() || self.pending_refresh_rev.is_some() {
@@ -3357,6 +3534,14 @@ impl BallistaAction for CalendarAction {
     }
 
     fn on_tick(&mut self, ctx: &mut ActionContext) {
+        if self.disable_events {
+            let next_key = self.compute_render_key();
+            if next_key != self.last_rendered_key {
+                self.last_rendered_key = next_key;
+                ctx.mark_dirty();
+            }
+            return;
+        }
         // Fast-path during active 60 FPS spring animation: advance visual_pos without polling D-Bus
         if self.anim_active {
             if self.step_spring() {
@@ -3413,6 +3598,9 @@ impl BallistaAction for CalendarAction {
     }
 
     fn config_rows(&self, ctx: &ConfigContext) -> Vec<BridgeConfigRow> {
+        if ctx.get_bool("disable_events", false) {
+            return build_calendar_config_rows(ctx, &CalendarSnapshot::default());
+        }
         let source_mode = ctx
             .get_usize("source_mode", 0)
             .min(SOURCE_MODE_OPTIONS.len() - 1);
@@ -3423,7 +3611,16 @@ impl BallistaAction for CalendarAction {
 
     fn on_config_changed(&mut self, ctx: &mut ActionContext, row_idx: usize, change: ConfigChange) {
         let mut trigger_refresh = false;
+        let prev_disabled = self.disable_events;
         match row_idx {
+            ROW_DISABLE_EVENTS => {
+                if let Some(act) = change.active {
+                    ctx.set_setting("disable_events", json!(act));
+                    if !act && prev_disabled {
+                        trigger_refresh = true;
+                    }
+                }
+            }
             0 => {
                 if let Some(sel) = change.selected {
                     ctx.set_setting("source_mode", json!(sel));
@@ -3475,16 +3672,23 @@ impl BallistaAction for CalendarAction {
         }
 
         self.sync_from_settings(ctx);
-        if trigger_refresh {
-            self.pending_refresh_rev = Some(self.cached_snapshot.revision);
-            CalendarService::global().request_refresh(self.source_mode, &self.custom_ics);
-        }
-        self.cached_snapshot =
-            CalendarService::global().snapshot(self.source_mode, &self.custom_ics);
-        let ev_count = self.visible_events().len();
-        if self.current_page > ev_count {
-            self.snap_to_page(0);
+        if self.disable_events {
+            self.cached_snapshot = CalendarSnapshot::default();
+            self.pending_refresh_rev = None;
             self.last_interaction = None;
+            self.snap_to_page(0);
+        } else {
+            if trigger_refresh {
+                self.pending_refresh_rev = Some(self.cached_snapshot.revision);
+                CalendarService::global().request_refresh(self.source_mode, &self.custom_ics);
+            }
+            self.cached_snapshot =
+                CalendarService::global().snapshot(self.source_mode, &self.custom_ics);
+            let ev_count = self.visible_events().len();
+            if self.current_page > ev_count {
+                self.snap_to_page(0);
+                self.last_interaction = None;
+            }
         }
         self.last_rendered_key = self.compute_render_key();
         ctx.push(HostCommand::RefreshConfigRows);
@@ -3492,7 +3696,7 @@ impl BallistaAction for CalendarAction {
     }
 
     fn on_button_clicked(&mut self, ctx: &mut ActionContext, row_idx: usize) {
-        if row_idx == 8 {
+        if row_idx == 8 && !self.disable_events {
             self.sync_from_settings(ctx);
             self.pending_refresh_rev = Some(self.cached_snapshot.revision);
             CalendarService::global().request_refresh(self.source_mode, &self.custom_ics);
@@ -3529,15 +3733,21 @@ fn build_calendar_config_rows(
     ctx: &ConfigContext,
     snap: &CalendarSnapshot,
 ) -> Vec<BridgeConfigRow> {
+    let disable_events = ctx.get_bool("disable_events", false);
     let source_mode = ctx
         .get_usize("source_mode", 0)
         .min(SOURCE_MODE_OPTIONS.len() - 1);
     let saved_cal_id = ctx.get_str("calendar_id", "");
     let custom_ics = ctx.get_str("custom_ics", "");
 
+    let mut r_disable = make_row(ROW_DISABLE_EVENTS, "SwitchRow", "Disable Events");
+    r_disable.subtitle = "Show today's date only without syncing or displaying events".into();
+    r_disable.active = disable_events;
+
     let mut r0 = make_row(0, "ComboRow", "Source");
     r0.options = SOURCE_MODE_OPTIONS.iter().map(|s| s.to_string()).collect();
     r0.selected = source_mode;
+    r0.visible = !disable_events;
 
     let mut cal_opts = vec!["All Enabled Calendars".to_string()];
     let mut cal_sel = 0usize;
@@ -3550,30 +3760,34 @@ fn build_calendar_config_rows(
     let mut r1 = make_row(1, "ComboRow", "Calendar");
     r1.options = cal_opts;
     r1.selected = cal_sel;
-    r1.visible = source_mode != 3 && !snap.sources.is_empty();
+    r1.visible = !disable_events && source_mode != 3 && !snap.sources.is_empty();
 
     let mut r2 = make_row(2, "EntryRow", "ICS File / URL");
     r2.text = custom_ics.clone();
     // Shown in explicit ICS mode, or in Auto mode when no desktop calendar daemon is active (e.g. XFCE / tiling WM)
-    r2.visible = source_mode == 3
-        || (source_mode == 0 && (snap.sources.is_empty() || !custom_ics.trim().is_empty()));
+    r2.visible = !disable_events
+        && (source_mode == 3
+            || (source_mode == 0 && (snap.sources.is_empty() || !custom_ics.trim().is_empty())));
 
     let mut r3 = make_row(3, "SwitchRow", "Hide Past Events");
     r3.active = ctx.get_bool("hide_past", false);
+    r3.visible = !disable_events;
 
     let mut r4 = make_row(4, "SwitchRow", "Include Birthdays");
     r4.active = ctx.get_bool("include_birthdays", true);
-    r4.visible = source_mode != 3 && snap.sources.iter().any(|s| s.is_contacts);
+    r4.visible = !disable_events && source_mode != 3 && snap.sources.iter().any(|s| s.is_contacts);
 
     let mut r5 = make_row(5, "ComboRow", "Time Format");
     r5.options = TIME_FORMAT_OPTIONS.iter().map(|s| s.to_string()).collect();
     r5.selected = ctx.get_usize("time_format", 0).min(1);
+    r5.visible = !disable_events;
 
     let mut r6 = make_row(6, "ComboRow", "Auto-Return");
     r6.options = AUTO_RETURN_OPTIONS.iter().map(|s| s.to_string()).collect();
     r6.selected = ctx
         .get_usize("auto_return", 1)
         .min(AUTO_RETURN_OPTIONS.len() - 1);
+    r6.visible = !disable_events;
 
     let mut r7 = make_row(7, "ColorRow", "Date Color");
     r7.color = ctx.get_str("accent_color", "#9146ff");
@@ -3582,21 +3796,24 @@ fn build_calendar_config_rows(
     r8.button_label = "Refresh".into();
     r8.subtitle = "Refresh today's calendar events now".into();
     r8.inline = true;
+    r8.visible = !disable_events;
 
-    let mut rows = vec![r0, r1, r2, r3, r4, r5, r6, r7, r8];
+    let mut rows = vec![r_disable, r0, r1, r2, r3, r4, r5, r6, r7, r8];
 
-    if let Some(ref hint) = snap.status_hint {
-        let mut r_hint = make_row(9, "CalloutRow", "Calendar Setup");
-        r_hint.subtitle = hint.clone();
-        r_hint.button_icon = "x-office-calendar-symbolic".into();
-        rows.push(r_hint);
-    }
+    if !disable_events {
+        if let Some(ref hint) = snap.status_hint {
+            let mut r_hint = make_row(9, "CalloutRow", "Calendar Setup");
+            r_hint.subtitle = hint.clone();
+            r_hint.button_icon = "x-office-calendar-symbolic".into();
+            rows.push(r_hint);
+        }
 
-    if ctx.surface == SlotSurface::Dial {
-        let mut r_info = make_row(10, "ActionRow", "Dial Controls");
-        r_info.subtitle =
-            "Rotate: Scroll Events Up / Down · Press: Return to Date / Refresh".into();
-        rows.push(r_info);
+        if ctx.surface == SlotSurface::Dial {
+            let mut r_info = make_row(10, "ActionRow", "Dial Controls");
+            r_info.subtitle =
+                "Rotate: Scroll Events Up / Down · Press: Return to Date / Refresh".into();
+            rows.push(r_info);
+        }
     }
 
     rows
@@ -3813,5 +4030,79 @@ Selected=true\n";
             .auto_return_duration()
             .map(|d| act.last_interaction.unwrap().elapsed() >= d)
             .unwrap_or(false));
+    }
+
+    #[test]
+    fn disable_events_mode_hides_event_rows_skips_polling_and_renders_date_only() {
+        // ISO-8601 week calculation edge cases
+        assert_eq!(
+            CivilDate { year: 2025, month: 12, day: 29 }.iso_week_number(),
+            1
+        );
+        assert_eq!(
+            CivilDate { year: 2026, month: 1, day: 1 }.iso_week_number(),
+            1
+        );
+        assert_eq!(
+            CivilDate { year: 2026, month: 12, day: 13 }.iso_week_number(),
+            50
+        );
+
+        let mut settings = HashMap::new();
+        settings.insert("disable_events".into(), json!(true));
+        let profiles = vec!["Default".to_string()];
+
+        let mut act = CalendarAction::new();
+        act.snap_to_page(2);
+        {
+            let mut ctx = ActionContext::new("key_0", &mut settings, &profiles, "Default", 0, 1, 80);
+            act.on_load(&mut ctx);
+            assert!(act.disable_events);
+            assert_eq!(act.current_page, 0);
+            assert!(act.visible_events().is_empty());
+            assert_eq!(act.tick_interval(), Some(Duration::from_secs(10)));
+
+            // Presses & rotations are clean no-ops when events are disabled
+            act.on_key_down(&mut ctx);
+            assert_eq!(act.current_page, 0);
+            act.on_dial_rotate(&mut ctx, 1);
+            assert_eq!(act.current_page, 0);
+            act.on_dial_press(&mut ctx);
+            assert_eq!(act.current_page, 0);
+        }
+
+        // Config rows collapse to ONLY "Disable Events" and "Date Color" (even on Dial and with a status hint)
+        let snap_with_hint = CalendarSnapshot {
+            status_hint: Some("No desktop Online Accounts calendar found.".into()),
+            ..CalendarSnapshot::default()
+        };
+        let cfg_ctx = ConfigContext {
+            slot: "dial_0",
+            surface: SlotSurface::Dial,
+            settings: &settings,
+            available_profiles: &profiles,
+            active_profile_name: "Default",
+            current_page_idx: 0,
+            total_pages: 1,
+            current_brightness: 80,
+            device_key: "dev",
+            available_decks: &[],
+        };
+        let rows = build_calendar_config_rows(&cfg_ctx, &snap_with_hint);
+        let visible_titles: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.visible)
+            .map(|r| r.title.as_str())
+            .collect();
+        assert_eq!(visible_titles, vec!["Disable Events", "Date Color"]);
+
+        // Both Date-Only Key and Date-Only Dial render cleanly via Cairo
+        let key_surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 120, 120).unwrap();
+        let key_cr = cairo::Context::new(&key_surf).unwrap();
+        assert!(act.render_visual_for_surface(&key_cr, 120.0, 120.0, SlotSurface::Key));
+
+        let dial_surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 200, 100).unwrap();
+        let dial_cr = cairo::Context::new(&dial_surf).unwrap();
+        assert!(act.render_visual_for_surface(&dial_cr, 200.0, 100.0, SlotSurface::Dial));
     }
 }

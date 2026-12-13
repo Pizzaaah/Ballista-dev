@@ -478,6 +478,205 @@ impl DeckWallpaperLayout {
     }
 }
 
+/// Reason why automatic page wallpaper coverage picked `GridOnly` vs `GridAndTouchStrip`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WallpaperModeDetectionReason {
+    /// Device has no touchscreen; always `GridOnly`.
+    NonTouchDevice,
+    /// Filename stem contained an explicit creator hint (e.g. `_buttons`, `_buttons_only`, `_full`, `_touchstrip`).
+    FilenameHint,
+    /// Image dimensions / aspect ratio closely matched the device's `GridOnly` or `GridAndTouchStrip` canvas.
+    DimensionsMatch(u32, u32),
+    /// Generic image dimensions on a page that already has an explicit Touch Strip backdrop.
+    ExistingTouchStripOverride(Option<(u32, u32)>),
+    /// Generic image dimensions with no conflicting Touch Strip override; defaulted to full deck.
+    DefaultFull(Option<(u32, u32)>),
+}
+
+/// Result of automatic page wallpaper coverage detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetectedWallpaperMode {
+    pub mode: PageWallpaperMode,
+    pub reason: WallpaperModeDetectionReason,
+}
+
+impl DetectedWallpaperMode {
+    /// Short human-readable summary shown in the Configure Page dialog right after picking a file.
+    pub fn detection_summary(self) -> Option<String> {
+        let mode_lbl = match self.mode {
+            PageWallpaperMode::GridAndTouchStrip => "Buttons + Touch Strip",
+            PageWallpaperMode::GridOnly => "Buttons Only",
+        };
+        match self.reason {
+            WallpaperModeDetectionReason::NonTouchDevice => None,
+            WallpaperModeDetectionReason::FilenameHint => {
+                Some(format!("Auto-detected from filename → {mode_lbl}"))
+            }
+            WallpaperModeDetectionReason::DimensionsMatch(w, h) => {
+                Some(format!("Auto-detected from {w}×{h} px → {mode_lbl}"))
+            }
+            WallpaperModeDetectionReason::ExistingTouchStripOverride(Some((w, h))) => Some(format!(
+                "{w}×{h} px — kept Touch Strip independent (page already has a custom Touch Strip background)"
+            )),
+            WallpaperModeDetectionReason::ExistingTouchStripOverride(None) => Some(
+                "Kept Touch Strip independent (page already has a custom Touch Strip background)"
+                    .to_string(),
+            ),
+            WallpaperModeDetectionReason::DefaultFull(Some((w, h))) => Some(format!(
+                "{w}×{h} px — spans full deck by default (toggle switch above to restrict to buttons)"
+            )),
+            WallpaperModeDetectionReason::DefaultFull(None) => None,
+        }
+    }
+}
+
+fn detect_wallpaper_mode_from_filename(path_or_name: &str) -> Option<PageWallpaperMode> {
+    let stem = std::path::Path::new(path_or_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(path_or_name)
+        .to_ascii_lowercase();
+    let tokens: Vec<&str> = stem
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let has_token = |needle: &str| tokens.contains(&needle);
+    let has_pair = |a: &str, b: &str| tokens.windows(2).any(|w| w[0] == a && w[1] == b);
+
+    // 1. Explicit negative / buttons-only hints take precedence (e.g. "buttons_only", "no_strip")
+    if has_token("buttonsonly")
+        || has_token("keysonly")
+        || has_token("gridonly")
+        || has_token("keygrid")
+        || has_token("nostrip")
+        || has_token("notouch")
+        || has_token("notouchstrip")
+        || has_pair("buttons", "only")
+        || has_pair("button", "only")
+        || has_pair("keys", "only")
+        || has_pair("key", "only")
+        || has_pair("grid", "only")
+        || has_pair("key", "grid")
+        || has_pair("no", "strip")
+        || has_pair("no", "touch")
+        || has_pair("no", "touchstrip")
+        || has_pair("without", "strip")
+        || has_pair("without", "touch")
+    {
+        return Some(PageWallpaperMode::GridOnly);
+    }
+
+    // 2. Explicit full-deck / touch-strip hints (checked before trailing "buttons" so
+    //    names like "buttons_and_touch_strip" resolve to GridAndTouchStrip)
+    let last = *tokens.last().unwrap_or(&"");
+    if has_token("touchstrip")
+        || has_token("fulldeck")
+        || has_token("withstrip")
+        || has_token("withtouch")
+        || has_token("fullstrip")
+        || has_pair("touch", "strip")
+        || has_pair("buttons", "strip")
+        || has_pair("buttons", "touch")
+        || has_pair("with", "strip")
+        || has_pair("with", "touch")
+        || has_pair("full", "deck")
+        || matches!(last, "full" | "strip" | "touch")
+    {
+        return Some(PageWallpaperMode::GridAndTouchStrip);
+    }
+
+    // 3. Trailing creator suffix (e.g. "cyberpunk_buttons.png", "theme_keys.png")
+    if matches!(last, "buttons" | "keys") {
+        return Some(PageWallpaperMode::GridOnly);
+    }
+
+    None
+}
+
+/// Pure metadata-based coverage detection for a page wallpaper:
+/// 1. Explicit filename hints (`_buttons`, `_buttons_only`, `_touchstrip`, `_full`, etc.)
+/// 2. Tight aspect-ratio match (≤ 3.5%) against the device's `GridOnly` vs `GridAndTouchStrip` canvas
+/// 3. Fallback: `GridOnly` if the page already has an explicit Touch Strip backdrop, else `GridAndTouchStrip`
+pub fn detect_page_wallpaper_mode_from_meta(
+    kind: DeviceKind,
+    path_or_name: &str,
+    dims: Option<(u32, u32)>,
+    has_touch_strip_override: bool,
+) -> DetectedWallpaperMode {
+    if !kind.has_touchscreen() {
+        return DetectedWallpaperMode {
+            mode: PageWallpaperMode::GridOnly,
+            reason: WallpaperModeDetectionReason::NonTouchDevice,
+        };
+    }
+
+    if let Some(mode) = detect_wallpaper_mode_from_filename(path_or_name) {
+        return DetectedWallpaperMode {
+            mode,
+            reason: WallpaperModeDetectionReason::FilenameHint,
+        };
+    }
+
+    if let Some((w, h)) = dims {
+        if w > 0 && h > 0 {
+            if let (Some(grid_layout), Some(full_layout)) = (
+                DeckWallpaperLayout::for_device(kind, PageWallpaperMode::GridOnly),
+                DeckWallpaperLayout::for_device(kind, PageWallpaperMode::GridAndTouchStrip),
+            ) {
+                let src_aspect = w as f64 / h as f64;
+                let grid_aspect = grid_layout.canvas_w as f64 / grid_layout.canvas_h as f64;
+                let full_aspect = full_layout.canvas_w as f64 / full_layout.canvas_h as f64;
+                let grid_err = ((src_aspect - grid_aspect) / grid_aspect).abs();
+                let full_err = ((src_aspect - full_aspect) / full_aspect).abs();
+
+                // 3.5% tight tolerance matches purpose-made 1x/2x/3x deck wallpapers
+                // (800x388, 800x400, 800x520, 1200x525, 1200x650) while leaving generic
+                // 16:9 (1920x1080) and 21:9 (3440x1440) desktop images to the smart fallback.
+                const TIGHT_ASPECT_TOL: f64 = 0.035;
+                if grid_err <= TIGHT_ASPECT_TOL && grid_err < full_err {
+                    return DetectedWallpaperMode {
+                        mode: PageWallpaperMode::GridOnly,
+                        reason: WallpaperModeDetectionReason::DimensionsMatch(w, h),
+                    };
+                }
+                if full_err <= TIGHT_ASPECT_TOL && full_err < grid_err {
+                    return DetectedWallpaperMode {
+                        mode: PageWallpaperMode::GridAndTouchStrip,
+                        reason: WallpaperModeDetectionReason::DimensionsMatch(w, h),
+                    };
+                }
+            }
+        }
+    }
+
+    if has_touch_strip_override {
+        DetectedWallpaperMode {
+            mode: PageWallpaperMode::GridOnly,
+            reason: WallpaperModeDetectionReason::ExistingTouchStripOverride(dims),
+        }
+    } else {
+        DetectedWallpaperMode {
+            mode: PageWallpaperMode::GridAndTouchStrip,
+            reason: WallpaperModeDetectionReason::DefaultFull(dims),
+        }
+    }
+}
+
+/// Detects the best default `PageWallpaperMode` for a newly chosen wallpaper file by reading
+/// its filename and image header dimensions (no full pixel decode).
+pub fn detect_page_wallpaper_mode(
+    kind: DeviceKind,
+    path: &str,
+    has_touch_strip_override: bool,
+) -> DetectedWallpaperMode {
+    let dims = image::image_dimensions(path).ok();
+    detect_page_wallpaper_mode_from_meta(kind, path, dims, has_touch_strip_override)
+}
+
 #[derive(Debug, Clone)]
 pub struct SlicedDeckWallpaperFrame {
     pub keys: Vec<RgbImage>,
@@ -2054,5 +2253,154 @@ mod tests {
         assert!(anim.frames[0].delay_ms >= 40);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_wallpaper_mode_auto_detects_filenames_dimensions_and_fallbacks() {
+        // 1. Non-touch devices always resolve to GridOnly
+        let mk2 = detect_page_wallpaper_mode_from_meta(
+            DeviceKind::StreamDeckMK2,
+            "cyberpunk_full.png",
+            Some((800, 520)),
+            false,
+        );
+        assert_eq!(mk2.mode, PageWallpaperMode::GridOnly);
+        assert_eq!(mk2.reason, WallpaperModeDetectionReason::NonTouchDevice);
+
+        // 2. Explicit filename hints override dimensions
+        let fn_buttons = detect_page_wallpaper_mode_from_meta(
+            DeviceKind::StreamDeckPlus,
+            "/tmp/nebula_buttons_only.png",
+            Some((1920, 1080)),
+            false,
+        );
+        assert_eq!(fn_buttons.mode, PageWallpaperMode::GridOnly);
+        assert_eq!(fn_buttons.reason, WallpaperModeDetectionReason::FilenameHint);
+
+        let fn_suffix = detect_page_wallpaper_mode_from_meta(
+            DeviceKind::StreamDeckPlusXL,
+            "/tmp/theme_buttons.png",
+            Some((1920, 1080)),
+            false,
+        );
+        assert_eq!(fn_suffix.mode, PageWallpaperMode::GridOnly);
+        assert_eq!(fn_suffix.reason, WallpaperModeDetectionReason::FilenameHint);
+
+        let fn_touch = detect_page_wallpaper_mode_from_meta(
+            DeviceKind::StreamDeckPlus,
+            "/tmp/theme_buttons_and_touch_strip.png",
+            Some((1920, 1080)),
+            true,
+        );
+        assert_eq!(fn_touch.mode, PageWallpaperMode::GridAndTouchStrip);
+        assert_eq!(fn_touch.reason, WallpaperModeDetectionReason::FilenameHint);
+
+        let fn_full = detect_page_wallpaper_mode_from_meta(
+            DeviceKind::StreamDeckPlusXL,
+            "/tmp/cyberpunk_full.webp",
+            Some((1920, 1080)),
+            true,
+        );
+        assert_eq!(fn_full.mode, PageWallpaperMode::GridAndTouchStrip);
+        assert_eq!(fn_full.reason, WallpaperModeDetectionReason::FilenameHint);
+
+        // False-positive guard: "tron_grid_1920x1080.png" and "full_moon.jpg" must NOT trigger filename hints
+        let fp_grid = detect_page_wallpaper_mode_from_meta(
+            DeviceKind::StreamDeckPlus,
+            "/tmp/tron_grid_1920x1080.png",
+            Some((1920, 1080)),
+            false,
+        );
+        assert_eq!(fp_grid.mode, PageWallpaperMode::GridAndTouchStrip);
+        assert_eq!(
+            fp_grid.reason,
+            WallpaperModeDetectionReason::DefaultFull(Some((1920, 1080)))
+        );
+
+        let fp_full = detect_page_wallpaper_mode_from_meta(
+            DeviceKind::StreamDeckPlus,
+            "/tmp/full_moon.jpg",
+            Some((1920, 1080)),
+            true,
+        );
+        assert_eq!(fp_full.mode, PageWallpaperMode::GridOnly);
+        assert_eq!(
+            fp_full.reason,
+            WallpaperModeDetectionReason::ExistingTouchStripOverride(Some((1920, 1080)))
+        );
+
+        // 3. Exact & 2x dimensions match on Stream Deck + and Stream Deck + XL
+        let plus_grid = detect_page_wallpaper_mode_from_meta(
+            DeviceKind::StreamDeckPlus,
+            "/tmp/wallpaper.png",
+            Some((1600, 776)),
+            false,
+        );
+        assert_eq!(plus_grid.mode, PageWallpaperMode::GridOnly);
+        assert_eq!(
+            plus_grid.reason,
+            WallpaperModeDetectionReason::DimensionsMatch(1600, 776)
+        );
+
+        let plus_full = detect_page_wallpaper_mode_from_meta(
+            DeviceKind::StreamDeckPlus,
+            "/tmp/wallpaper.png",
+            Some((800, 520)),
+            true,
+        );
+        assert_eq!(plus_full.mode, PageWallpaperMode::GridAndTouchStrip);
+        assert_eq!(
+            plus_full.reason,
+            WallpaperModeDetectionReason::DimensionsMatch(800, 520)
+        );
+
+        let pxl_grid = detect_page_wallpaper_mode_from_meta(
+            DeviceKind::StreamDeckPlusXL,
+            "/tmp/wallpaper.png",
+            Some((2400, 1050)),
+            false,
+        );
+        assert_eq!(pxl_grid.mode, PageWallpaperMode::GridOnly);
+        assert_eq!(
+            pxl_grid.reason,
+            WallpaperModeDetectionReason::DimensionsMatch(2400, 1050)
+        );
+
+        let pxl_full = detect_page_wallpaper_mode_from_meta(
+            DeviceKind::StreamDeckPlusXL,
+            "/tmp/wallpaper.png",
+            Some((1200, 650)),
+            false,
+        );
+        assert_eq!(pxl_full.mode, PageWallpaperMode::GridAndTouchStrip);
+        assert_eq!(
+            pxl_full.reason,
+            WallpaperModeDetectionReason::DimensionsMatch(1200, 650)
+        );
+
+        // 4. Generic 16:9 / 21:9 images on Plus XL respect existing Touch Strip override
+        let pxl_generic_ov = detect_page_wallpaper_mode_from_meta(
+            DeviceKind::StreamDeckPlusXL,
+            "/tmp/sunset.jpg",
+            Some((1920, 1080)),
+            true,
+        );
+        assert_eq!(pxl_generic_ov.mode, PageWallpaperMode::GridOnly);
+        assert_eq!(
+            pxl_generic_ov.reason,
+            WallpaperModeDetectionReason::ExistingTouchStripOverride(Some((1920, 1080)))
+        );
+
+        let pxl_generic_default = detect_page_wallpaper_mode_from_meta(
+            DeviceKind::StreamDeckPlusXL,
+            "/tmp/ultrawide.jpg",
+            Some((3440, 1440)),
+            false,
+        );
+        assert_eq!(pxl_generic_default.mode, PageWallpaperMode::GridAndTouchStrip);
+        assert_eq!(
+            pxl_generic_default.reason,
+            WallpaperModeDetectionReason::DefaultFull(Some((3440, 1440)))
+        );
     }
 }

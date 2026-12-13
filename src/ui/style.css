@@ -506,6 +506,20 @@ headerbar.ballista-headerbar button.header-store-btn.has-updates:hover {
     background-color: alpha(@window_fg_color, 0.08);
 }
 
+.page-config-btn {
+    min-width: 32px;
+    min-height: 32px;
+    border-radius: 16px;
+    padding: 0;
+    color: @ballista_fg_muted;
+    transition: all 140ms ease;
+}
+
+.page-config-btn:hover {
+    color: @ballista_fg_strong;
+    background-color: alpha(@window_fg_color, 0.08);
+}
+
 /* Pure-text custom Page Title centered above the key grid (no pill/chrome) */
 .canvas-page-title {
     font-size: 20px;

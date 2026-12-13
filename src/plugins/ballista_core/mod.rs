@@ -9,6 +9,7 @@ pub mod multi_action;
 pub mod run_command;
 pub mod system_metrics;
 pub mod timer_dial;
+pub mod volume;
 
 use crate::native_sdk::{
     ActionDescriptor, BallistaAction, BallistaPlugin, TargetCaps, BALLISTA_CORE_PLUGIN_ID,
@@ -86,6 +87,16 @@ impl BallistaPlugin for BallistaCorePlugin {
                 name: "Media".into(),
                 description: "Native MPRIS2 media control (Play/Pause, Next, Previous, Stop, and Track Info with album art).".into(),
                 icon_name: "audio-x-generic-symbolic".into(),
+                caps: TargetCaps::KEYS_AND_DIALS,
+                default_title: String::new(),
+                title_editable: TargetCaps::NONE,
+                show_in_sidebar: true,
+            },
+            ActionDescriptor {
+                id: "ballista.volume".into(),
+                name: "Volume Control".into(),
+                description: "Native PipeWire output, input, and application volume with DX Radial & Slider dials, live VU meter, dual-device switching, mute keys, and exclusive 1×2 vertical key sliders.".into(),
+                icon_name: "audio-volume-high-symbolic".into(),
                 caps: TargetCaps::KEYS_AND_DIALS,
                 default_title: String::new(),
                 title_editable: TargetCaps::NONE,
@@ -172,6 +183,7 @@ impl BallistaPlugin for BallistaCorePlugin {
             "ballista.clock" => Some(Box::new(clock::ClockAction::new())),
             "ballista.calendar" => Some(Box::new(calendar::CalendarAction::new())),
             "ballista.media" => Some(Box::new(media::MediaAction::new())),
+            "ballista.volume" => Some(Box::new(volume::VolumeControlAction::new())),
             "ballista.folder" => Some(Box::new(folder::FolderAction::new())),
             "ballista.folder_back" => Some(Box::new(folder::FolderBackAction::new())),
             "ballista.multi_action" => Some(Box::new(multi_action::MultiActionRunner::new())),
@@ -192,11 +204,11 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
-    fn ballista_core_registers_all_11_visible_actions_with_strict_surface_caps() {
+    fn ballista_core_registers_all_12_visible_actions_with_strict_surface_caps() {
         let plugin = BallistaCorePlugin::new();
         let descs = plugin.actions();
         let visible: Vec<&ActionDescriptor> = descs.iter().filter(|d| d.show_in_sidebar).collect();
-        assert_eq!(visible.len(), 11);
+        assert_eq!(visible.len(), 12);
 
         let cap_of = |id: &str| {
             descs
@@ -208,6 +220,7 @@ mod tests {
 
         // Dual-Surface Showcase Actions (Keys + Dials)
         assert_eq!(cap_of("ballista.media"), TargetCaps::KEYS_AND_DIALS);
+        assert_eq!(cap_of("ballista.volume"), TargetCaps::KEYS_AND_DIALS);
         assert_eq!(cap_of("ballista.system_metrics"), TargetCaps::KEYS_AND_DIALS);
         assert_eq!(cap_of("ballista.clock"), TargetCaps::KEYS_AND_DIALS);
         assert_eq!(cap_of("ballista.calendar"), TargetCaps::KEYS_AND_DIALS);
