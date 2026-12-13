@@ -2960,6 +2960,14 @@ impl MainWindow {
                     if !matches!(target, InspectorTarget::Key(_)) && states.len() > 1 {
                         states.truncate(1);
                     }
+                    if target == InspectorTarget::Touchscreen {
+                        // Touch Strip `icon_path` stores the user's standalone Touch Strip Wallpaper;
+                        // never auto-seed it with a plugin's fallback store `icon.png`.
+                        for st in &mut states {
+                            st.icon_path = None;
+                            st.custom_icon_override = false;
+                        }
+                    }
                     if !states.is_empty() {
                         action.appearance = states[0].clone();
                         action.states = states;

@@ -1,5 +1,10 @@
 # Changelogs
 
+## 0.2.5
+- Fixed dropping panoramic **Touch Strip Actions** (such as **TouchPulse**) onto the Stream Deck + / + XL Touch Strip:
+  - Stopped seeding the plugin's fallback store `assets/icon.png` into `touchscreen_action.appearance.icon_path`, so newly dropped Touch Strip actions start cleanly transparent instead of stretching the plugin's icon across the strip as a wallpaper.
+  - Preserves any existing standalone Touch Strip wallpaper when dropping or replacing a Touch Strip action.
+
 ## 0.2.4
 - Added native Rust **Core `Volume Control`** (`ballista.volume`) inside **Ballista Core** (`KEYS_AND_DIALS`):
   - **PipeWire-Native Backend**: Event-driven `pw-dump -m -N` + `wpctl` discovery for output sinks, input sources, and per-application playback streams with passive real-time VU metering, `100%` / `150%` ceiling option, and **Dual-Device Switch** (including optional `wpctl set-default`).
