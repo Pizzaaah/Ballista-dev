@@ -1536,3 +1536,40 @@ button.inspector-callout-btn:hover {
     background-color: alpha(@accent_bg_color, 0.16);
     border-color: @accent_bg_color;
 }
+
+/* Interactive Hotkey Capture button (HotkeyRow & Multi-Action Hotkey step) */
+button.hotkey-capture-btn {
+    background-color: @ballista_elevated_bg;
+    border: 1px solid @ballista_border_strong;
+    border-radius: 7px;
+    padding: 4px 10px;
+    min-height: 30px;
+    font-size: 12px;
+    font-weight: 600;
+    color: @ballista_fg;
+    box-shadow: none;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+button.hotkey-capture-btn:hover {
+    background-color: alpha(@accent_bg_color, 0.16);
+    border-color: @accent_bg_color;
+    color: @ballista_fg_strong;
+}
+
+button.hotkey-capture-btn.hotkey-capture-compact {
+    padding: 4px 7px;
+    min-width: 30px;
+}
+
+button.hotkey-capture-btn.hotkey-capturing {
+    background-color: @accent_bg_color;
+    border-color: @accent_bg_color;
+    color: @accent_fg_color;
+}
+
+button.hotkey-capture-btn.hotkey-capturing:hover {
+    background-color: alpha(@accent_bg_color, 0.88);
+    border-color: @accent_bg_color;
+    color: @accent_fg_color;
+}

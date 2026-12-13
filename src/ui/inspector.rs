@@ -30,6 +30,321 @@ pub struct MultiStepConfigureReq {
 
 const MULTI_REORDER_PREFIX: &str = "__multi_reorder__:";
 
+struct ActiveHotkeyCapture {
+    id: u64,
+    root: gtk::Widget,
+    key_ctrl: gtk::EventControllerKey,
+    focus_handler: Option<(gtk::Window, glib::SignalHandlerId)>,
+    restore_ui: Rc<dyn Fn()>,
+}
+
+thread_local! {
+    static NEXT_HOTKEY_CAPTURE_ID: Cell<u64> = const { Cell::new(1) };
+    static ACTIVE_HOTKEY_CAPTURE: RefCell<Option<ActiveHotkeyCapture>> = const { RefCell::new(None) };
+}
+
+fn finish_hotkey_capture_session(defer_remove_controller: bool) {
+    let prev = ACTIVE_HOTKEY_CAPTURE.with(|cell| cell.borrow_mut().take());
+    if let Some(cap) = prev {
+        if let Some((win, sig_id)) = cap.focus_handler {
+            win.disconnect(sig_id);
+        }
+        (cap.restore_ui)();
+        if defer_remove_controller {
+            let root = cap.root;
+            let ctrl = cap.key_ctrl;
+            glib::idle_add_local_once(move || {
+                root.remove_controller(&ctrl);
+            });
+        } else {
+            cap.root.remove_controller(&cap.key_ctrl);
+        }
+    }
+}
+
+fn active_hotkey_capture_id() -> Option<u64> {
+    ACTIVE_HOTKEY_CAPTURE.with(|cell| cell.borrow().as_ref().map(|c| c.id))
+}
+
+fn is_gdk_modifier(key: gtk::gdk::Key) -> bool {
+    matches!(
+        key,
+        gtk::gdk::Key::Control_L
+            | gtk::gdk::Key::Control_R
+            | gtk::gdk::Key::Shift_L
+            | gtk::gdk::Key::Shift_R
+            | gtk::gdk::Key::Alt_L
+            | gtk::gdk::Key::Alt_R
+            | gtk::gdk::Key::Meta_L
+            | gtk::gdk::Key::Meta_R
+            | gtk::gdk::Key::Super_L
+            | gtk::gdk::Key::Super_R
+            | gtk::gdk::Key::ISO_Level3_Shift
+    )
+}
+
+fn gdk_key_to_token(key: gtk::gdk::Key) -> Option<&'static str> {
+    use gtk::gdk::Key;
+    match key {
+        Key::Escape => Some("Esc"),
+        Key::Return => Some("Enter"),
+        Key::Tab | Key::ISO_Left_Tab => Some("Tab"),
+        Key::BackSpace => Some("Backspace"),
+        Key::space => Some("Space"),
+        Key::Home => Some("Home"),
+        Key::End => Some("End"),
+        Key::Up => Some("Up"),
+        Key::Down => Some("Down"),
+        Key::Left => Some("Left"),
+        Key::Right => Some("Right"),
+        Key::Page_Up => Some("PageUp"),
+        Key::Page_Down => Some("PageDown"),
+        Key::Insert => Some("Insert"),
+        Key::Delete => Some("Delete"),
+        Key::Num_Lock => Some("NumLock"),
+        Key::KP_0 | Key::KP_Insert => Some("Numpad0"),
+        Key::KP_1 | Key::KP_End => Some("Numpad1"),
+        Key::KP_2 | Key::KP_Down => Some("Numpad2"),
+        Key::KP_3 | Key::KP_Page_Down => Some("Numpad3"),
+        Key::KP_4 | Key::KP_Left => Some("Numpad4"),
+        Key::KP_5 | Key::KP_Begin => Some("Numpad5"),
+        Key::KP_6 | Key::KP_Right => Some("Numpad6"),
+        Key::KP_7 | Key::KP_Home => Some("Numpad7"),
+        Key::KP_8 | Key::KP_Up => Some("Numpad8"),
+        Key::KP_9 | Key::KP_Page_Up => Some("Numpad9"),
+        Key::KP_Add => Some("Numpad+"),
+        Key::KP_Subtract => Some("Numpad-"),
+        Key::KP_Multiply => Some("Numpad*"),
+        Key::KP_Divide => Some("Numpad/"),
+        Key::KP_Decimal | Key::KP_Delete => Some("Numpad."),
+        Key::KP_Enter => Some("NumpadEnter"),
+        Key::KP_Equal => Some("Numpad="),
+        Key::KP_Separator => Some("Numpad,"),
+        Key::F1 => Some("F1"),
+        Key::F2 => Some("F2"),
+        Key::F3 => Some("F3"),
+        Key::F4 => Some("F4"),
+        Key::F5 => Some("F5"),
+        Key::F6 => Some("F6"),
+        Key::F7 => Some("F7"),
+        Key::F8 => Some("F8"),
+        Key::F9 => Some("F9"),
+        Key::F10 => Some("F10"),
+        Key::F11 => Some("F11"),
+        Key::F12 => Some("F12"),
+        Key::F13 => Some("F13"),
+        Key::F14 => Some("F14"),
+        Key::F15 => Some("F15"),
+        Key::F16 => Some("F16"),
+        Key::F17 => Some("F17"),
+        Key::F18 => Some("F18"),
+        Key::F19 => Some("F19"),
+        Key::F20 => Some("F20"),
+        Key::AudioMute => Some("Mute"),
+        Key::AudioLowerVolume => Some("VolumeDown"),
+        Key::AudioRaiseVolume => Some("VolumeUp"),
+        Key::AudioPlay => Some("PlayPause"),
+        Key::AudioNext => Some("Next"),
+        Key::AudioPrev => Some("Prev"),
+        _ => None,
+    }
+}
+
+/// Wires an interactive "Capture Key" button to an `Entry` field.
+/// While active, installs a root-level `Capture`-phase `EventControllerKey` that intercepts
+/// physical key presses (including Numpad `KEY_KP*`, `Esc`, `Tab`, `Delete`, and modifier chords),
+/// previews held modifiers live, and auto-cancels cleanly on second click, slot switch, or blur.
+fn attach_hotkey_capture(entry: &Entry, btn: &Button, compact: bool) {
+    let my_id = NEXT_HOTKEY_CAPTURE_ID.with(|c| {
+        let id = c.get();
+        c.set(id + 1);
+        id
+    });
+
+    let set_idle_ui: Rc<dyn Fn()> = {
+        let b = btn.clone();
+        Rc::new(move || {
+            b.remove_css_class("hotkey-capturing");
+            if compact {
+                b.set_icon_name("input-keyboard-symbolic");
+                b.set_tooltip_text(Some("Capture Key"));
+            } else {
+                let inner = Box::new(Orientation::Horizontal, 5);
+                inner.set_halign(gtk::Align::Center);
+                let ico = gtk::Image::from_icon_name("input-keyboard-symbolic");
+                ico.set_pixel_size(14);
+                let lbl = Label::new(Some("Capture Key"));
+                inner.append(&ico);
+                inner.append(&lbl);
+                b.set_child(Some(&inner));
+                b.set_tooltip_text(Some("Click and press any keyboard key or shortcut"));
+            }
+        })
+    };
+    set_idle_ui();
+
+    let set_listening_ui: Rc<dyn Fn(&str)> = {
+        let b = btn.clone();
+        Rc::new(move |preview: &str| {
+            b.add_css_class("hotkey-capturing");
+            let text = if preview.is_empty() {
+                "Press key…"
+            } else {
+                preview
+            };
+            if compact {
+                b.set_label(if preview.is_empty() { "…" } else { preview });
+                b.set_tooltip_text(Some("Listening — press any key or click to cancel"));
+            } else {
+                b.set_label(text);
+                b.set_tooltip_text(Some("Listening — press any key or click to cancel"));
+            }
+        })
+    };
+
+    {
+        let entry_c = entry.clone();
+        let btn_c = btn.clone();
+        let idle_c = set_idle_ui.clone();
+        let listen_c = set_listening_ui.clone();
+        btn.connect_clicked(move |_| {
+            if active_hotkey_capture_id() == Some(my_id) {
+                finish_hotkey_capture_session(false);
+                return;
+            }
+            finish_hotkey_capture_session(false);
+
+            let Some(root) = btn_c.root() else {
+                return;
+            };
+            let root_widget: gtk::Widget = root.clone().upcast();
+            listen_c("");
+
+            let key_ctrl = gtk::EventControllerKey::new();
+            key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
+
+            let finished = Rc::new(Cell::new(false));
+            {
+                let finished_p = finished.clone();
+                let entry_p = entry_c.clone();
+                let listen_p = listen_c.clone();
+                key_ctrl.connect_key_pressed(move |_, keyval, keycode, state| {
+                    if finished_p.get() {
+                        return glib::Propagation::Proceed;
+                    }
+                    let evdev = keycode.saturating_sub(8) as u16;
+                    let mut ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+                    let mut shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+                    let mut alt = state.contains(gtk::gdk::ModifierType::ALT_MASK);
+                    let mut super_key = state.contains(gtk::gdk::ModifierType::SUPER_MASK)
+                        || state.contains(gtk::gdk::ModifierType::META_MASK);
+
+                    if crate::plugins::ballista_core::hotkey::is_evdev_modifier(evdev)
+                        || is_gdk_modifier(keyval)
+                    {
+                        match evdev {
+                            29 | 97 => ctrl = true,
+                            42 | 54 => shift = true,
+                            56 | 100 => alt = true,
+                            125 | 126 => super_key = true,
+                            _ => match keyval {
+                                gtk::gdk::Key::Control_L | gtk::gdk::Key::Control_R => ctrl = true,
+                                gtk::gdk::Key::Shift_L | gtk::gdk::Key::Shift_R => shift = true,
+                                gtk::gdk::Key::Alt_L | gtk::gdk::Key::Alt_R => alt = true,
+                                gtk::gdk::Key::Super_L
+                                | gtk::gdk::Key::Super_R
+                                | gtk::gdk::Key::Meta_L
+                                | gtk::gdk::Key::Meta_R => super_key = true,
+                                _ => {}
+                            },
+                        }
+                        let preview = crate::plugins::ballista_core::hotkey::format_captured_chord(
+                            ctrl, shift, alt, super_key, None,
+                        );
+                        listen_p(&preview);
+                        return glib::Propagation::Stop;
+                    }
+
+                    let token = crate::plugins::ballista_core::hotkey::evdev_keycode_to_token(evdev)
+                        .or_else(|| gdk_key_to_token(keyval));
+                    if let Some(tok) = token {
+                        finished_p.set(true);
+                        let combo = crate::plugins::ballista_core::hotkey::format_captured_chord(
+                            ctrl,
+                            shift,
+                            alt,
+                            super_key,
+                            Some(tok),
+                        );
+                        finish_hotkey_capture_session(true);
+                        entry_p.set_text(&combo);
+                    }
+                    glib::Propagation::Stop
+                });
+            }
+
+            {
+                let finished_r = finished.clone();
+                let listen_r = listen_c.clone();
+                key_ctrl.connect_key_released(move |_, keyval, keycode, state| {
+                    if finished_r.get() {
+                        return;
+                    }
+                    let evdev = keycode.saturating_sub(8) as u16;
+                    if !crate::plugins::ballista_core::hotkey::is_evdev_modifier(evdev)
+                        && !is_gdk_modifier(keyval)
+                    {
+                        return;
+                    }
+                    let mut ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+                    let mut shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+                    let mut alt = state.contains(gtk::gdk::ModifierType::ALT_MASK);
+                    let mut super_key = state.contains(gtk::gdk::ModifierType::SUPER_MASK)
+                        || state.contains(gtk::gdk::ModifierType::META_MASK);
+                    match evdev {
+                        29 | 97 => ctrl = false,
+                        42 | 54 => shift = false,
+                        56 | 100 => alt = false,
+                        125 | 126 => super_key = false,
+                        _ => {}
+                    }
+                    let preview = crate::plugins::ballista_core::hotkey::format_captured_chord(
+                        ctrl, shift, alt, super_key, None,
+                    );
+                    listen_r(&preview);
+                });
+            }
+
+            root_widget.add_controller(key_ctrl.clone());
+
+            let focus_handler = root.downcast::<gtk::Window>().ok().map(|win| {
+                let sig = win.connect_is_active_notify(move |w| {
+                    if !w.is_active() && active_hotkey_capture_id() == Some(my_id) {
+                        finish_hotkey_capture_session(false);
+                    }
+                });
+                (win, sig)
+            });
+
+            ACTIVE_HOTKEY_CAPTURE.with(|cell| {
+                *cell.borrow_mut() = Some(ActiveHotkeyCapture {
+                    id: my_id,
+                    root: root_widget,
+                    key_ctrl,
+                    focus_handler,
+                    restore_ui: idle_c.clone(),
+                });
+            });
+        });
+    }
+
+    btn.connect_unmap(move |_| {
+        if active_hotkey_capture_id() == Some(my_id) {
+            finish_hotkey_capture_session(false);
+        }
+    });
+}
+
 /// Maps a sidebar action dragged by the user into an executable `MultiActionStep`.
 /// Returns `None` for recursive (`ballista.multi_action`), folder, or non-triggerable/dial-only actions.
 pub fn selected_action_to_multi_step(
@@ -1876,6 +2191,7 @@ impl PropertyInspector {
                 "ComboRow"
                     | "SwitchRow"
                     | "EntryRow"
+                    | "HotkeyRow"
                     | "PasswordRow"
                     | "SpinRow"
                     | "ScaleRow"
@@ -1975,6 +2291,18 @@ impl PropertyInspector {
                             entry.set_editable(row.editable);
                             if !entry.has_focus() && entry.text().as_str() != row.text {
                                 entry.set_text(&row.text);
+                            }
+                        }
+                    }
+                    "HotkeyRow" => {
+                        if let Some(hb) = widget.downcast_ref::<Box>() {
+                            if let Some(first) = hb.first_child() {
+                                if let Some(entry) = first.downcast_ref::<Entry>() {
+                                    entry.set_editable(row.editable);
+                                    if !entry.has_focus() && entry.text().as_str() != row.text {
+                                        entry.set_text(&row.text);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2344,6 +2672,10 @@ impl PropertyInspector {
                 "EntryRow" => {
                     let entry = Entry::new();
                     entry.set_text(&row.text);
+                    if !row.subtitle.is_empty() {
+                        entry.set_placeholder_text(Some(&row.subtitle));
+                        entry.set_tooltip_text(Some(&row.subtitle));
+                    }
                     entry.set_editable(row.editable);
                     entry.set_sensitive(row.sensitive);
                     entry.set_size_request(if is_inline { 160 } else { 280 }, -1);
@@ -2361,6 +2693,41 @@ impl PropertyInspector {
 
                     row_box.append(&entry);
                     self.rendered_live_widgets.borrow_mut().push(entry.upcast());
+                }
+                "HotkeyRow" => {
+                    let hk_box = Box::new(Orientation::Horizontal, 6);
+                    hk_box.set_sensitive(row.sensitive);
+
+                    let entry = Entry::new();
+                    entry.set_text(&row.text);
+                    if !row.subtitle.is_empty() {
+                        entry.set_placeholder_text(Some(&row.subtitle));
+                        entry.set_tooltip_text(Some(&row.subtitle));
+                    }
+                    entry.set_editable(row.editable);
+                    entry.set_size_request(if is_inline { 115 } else { 190 }, -1);
+
+                    let on_row_changed = self.on_config_row_changed.clone();
+                    entry.connect_changed(move |e| {
+                        if sync_flag.get() {
+                            return;
+                        }
+                        let val = e.text().to_string();
+                        if let Some(ref cb) = *on_row_changed.borrow() {
+                            cb(slot_clone.clone(), row_idx, None, None, Some(val), None, None);
+                        }
+                    });
+
+                    let capture_btn = Button::new();
+                    capture_btn.add_css_class("hotkey-capture-btn");
+                    capture_btn.set_valign(gtk::Align::Center);
+                    capture_btn.set_focus_on_click(false);
+                    attach_hotkey_capture(&entry, &capture_btn, is_inline);
+
+                    hk_box.append(&entry);
+                    hk_box.append(&capture_btn);
+                    row_box.append(&hk_box);
+                    self.rendered_live_widgets.borrow_mut().push(hk_box.upcast());
                 }
                 "PasswordRow" => {
                     let entry = gtk::PasswordEntry::new();
@@ -2951,7 +3318,7 @@ impl PropertyInspector {
                         });
                     }
                     let entry = Entry::new();
-                    entry.set_placeholder_text(Some("Ctrl+Shift+M"));
+                    entry.set_placeholder_text(Some("Ctrl+Shift+M or Numpad1"));
                     entry.set_text(keys);
                     entry.set_size_request(100, -1);
                     entry.set_hexpand(true);
@@ -2971,8 +3338,16 @@ impl PropertyInspector {
                             f(s_str.clone(), k_str.clone(), next, false);
                         }
                     });
+                    let capture_btn = Button::new();
+                    capture_btn.add_css_class("hotkey-capture-btn");
+                    capture_btn.add_css_class("hotkey-capture-compact");
+                    capture_btn.set_valign(gtk::Align::Center);
+                    capture_btn.set_focus_on_click(false);
+                    attach_hotkey_capture(&entry, &capture_btn, true);
+
                     content_box.append(&mode_btn);
                     content_box.append(&entry);
+                    content_box.append(&capture_btn);
                 }
                 MultiActionStep::TypeText { text, .. } => {
                     let mode_btn = Button::with_label("Text");

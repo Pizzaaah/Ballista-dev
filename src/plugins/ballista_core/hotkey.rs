@@ -244,14 +244,17 @@ impl BallistaAction for HotkeyAction {
 
     fn config_rows(&self, ctx: &ConfigContext) -> Vec<BridgeConfigRow> {
         if ctx.surface == SlotSurface::Dial {
-            let mut r0 = make_row(0, "EntryRow", "Rotate CCW (Left)");
+            let mut r0 = make_row(0, "HotkeyRow", "Rotate CCW (Left)");
             r0.text = ctx.get_str("dial_ccw", "Ctrl+Z");
+            r0.subtitle = "e.g. Ctrl+Z, Numpad-, KP_Subtract".into();
 
-            let mut r1 = make_row(1, "EntryRow", "Dial Press");
+            let mut r1 = make_row(1, "HotkeyRow", "Dial Press");
             r1.text = ctx.get_str("dial_press", "Space");
+            r1.subtitle = "e.g. Space, Numpad0, NumpadEnter".into();
 
-            let mut r2 = make_row(2, "EntryRow", "Rotate CW (Right)");
+            let mut r2 = make_row(2, "HotkeyRow", "Rotate CW (Right)");
             r2.text = ctx.get_str("dial_cw", "Ctrl+Y");
+            r2.subtitle = "e.g. Ctrl+Y, Numpad+, KP_Add".into();
 
             let mut r3 = make_row(3, "ColorRow", "Accent Color");
             r3.color = ctx.get_str("accent_color", "#9146ff");
@@ -265,12 +268,14 @@ impl BallistaAction for HotkeyAction {
         r0.options = HOTKEY_MODES.iter().map(|s| s.to_string()).collect();
         r0.selected = mode;
 
-        let mut r1 = make_row(1, "EntryRow", "Hotkey (e.g. Ctrl+Shift+M)");
+        let mut r1 = make_row(1, "HotkeyRow", "Keyboard Key");
         r1.text = ctx.get_str("combo_a", "");
+        r1.subtitle = "Press Capture Key or type e.g. Ctrl+Shift+M, Numpad1".into();
         r1.visible = mode != 2;
 
-        let mut r2 = make_row(2, "EntryRow", "Second Hotkey (State 2)");
+        let mut r2 = make_row(2, "HotkeyRow", "Second Key (State 2)");
         r2.text = ctx.get_str("combo_b", "");
+        r2.subtitle = "Press Capture Key or type e.g. Numpad2, Ctrl+Alt+F5".into();
         r2.visible = mode == 1;
 
         let mut r3 = make_row(3, "EntryRow", "Text to Type");
@@ -417,19 +422,134 @@ impl BallistaAction for HotkeyAction {
     }
 }
 
-/// Fires a key combination (e.g. "Ctrl+Shift+M") natively via Linux uinput,
+/// Splits a hotkey chord string (e.g. `"Ctrl+Shift+Numpad1"`, `"Ctrl+Numpad+"`) into individual
+/// key tokens while preserving a trailing `+` belonging to a Numpad/KP plus key (such as `"Numpad+"` or `"KP+"`).
+fn split_hotkey_tokens(combo: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = combo.trim().chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '+' {
+            let trimmed = current.trim();
+            let norm: String = trimmed
+                .to_lowercase()
+                .chars()
+                .filter(|&c| c != ' ' && c != '_')
+                .collect();
+            let next_is_sep_or_end = i + 1 >= chars.len()
+                || chars[i + 1] == '+'
+                || chars[i + 1].is_whitespace();
+            if matches!(norm.as_str(), "numpad" | "num" | "kp" | "keypad") && next_is_sep_or_end {
+                let mut combined = trimmed.to_string();
+                combined.push('+');
+                tokens.push(combined);
+                current.clear();
+                i += 1;
+                // Skip optional whitespace and a following chord delimiter `+`
+                while i < chars.len() && chars[i].is_whitespace() {
+                    i += 1;
+                }
+                if i < chars.len() && chars[i] == '+' {
+                    i += 1;
+                }
+                continue;
+            }
+            if !trimmed.is_empty() {
+                tokens.push(trimmed.to_string());
+            }
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+        i += 1;
+    }
+
+    let tail = current.trim();
+    if !tail.is_empty() {
+        tokens.push(tail.to_string());
+    }
+    tokens
+}
+
+fn parse_hotkey_chord(combo: &str) -> Vec<u16> {
+    split_hotkey_tokens(combo)
+        .into_iter()
+        .filter_map(|t| parse_linux_keycode(&t))
+        .collect()
+}
+
+fn to_xdotool_keysym(token: &str) -> String {
+    let norm: String = token
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|&c| c != ' ' && c != '_')
+        .collect();
+    match norm.as_str() {
+        "ctrl" | "control" | "lctrl" | "rctrl" => "ctrl".to_string(),
+        "shift" | "lshift" | "rshift" => "shift".to_string(),
+        "alt" | "lalt" | "ralt" | "altgr" => "alt".to_string(),
+        "super" | "meta" | "win" | "cmd" => "super".to_string(),
+        "enter" | "return" => "Return".to_string(),
+        "esc" | "escape" => "Escape".to_string(),
+        "space" => "space".to_string(),
+        "tab" => "Tab".to_string(),
+        "numpad0" | "num0" | "kp0" | "keypad0" => "KP_0".to_string(),
+        "numpad1" | "num1" | "kp1" | "keypad1" => "KP_1".to_string(),
+        "numpad2" | "num2" | "kp2" | "keypad2" => "KP_2".to_string(),
+        "numpad3" | "num3" | "kp3" | "keypad3" => "KP_3".to_string(),
+        "numpad4" | "num4" | "kp4" | "keypad4" => "KP_4".to_string(),
+        "numpad5" | "num5" | "kp5" | "keypad5" => "KP_5".to_string(),
+        "numpad6" | "num6" | "kp6" | "keypad6" => "KP_6".to_string(),
+        "numpad7" | "num7" | "kp7" | "keypad7" => "KP_7".to_string(),
+        "numpad8" | "num8" | "kp8" | "keypad8" => "KP_8".to_string(),
+        "numpad9" | "num9" | "kp9" | "keypad9" => "KP_9".to_string(),
+        "numpad+" | "numpadplus" | "numpadadd" | "num+" | "numplus" | "numadd"
+        | "kp+" | "kpplus" | "kpadd" | "keypad+" | "keypadplus" | "keypadadd" => {
+            "KP_Add".to_string()
+        }
+        "numpad-" | "numpadminus" | "numpadsubtract" | "numpadsub" | "num-" | "numminus"
+        | "numsubtract" | "numsub" | "kp-" | "kpminus" | "kpsubtract" | "kpsub"
+        | "keypad-" | "keypadminus" | "keypadsubtract" => "KP_Subtract".to_string(),
+        "numpad*" | "numpadmultiply" | "numpadmul" | "numpadasterisk" | "num*"
+        | "nummultiply" | "nummul" | "kp*" | "kpmultiply" | "kpmul" | "kpasterisk"
+        | "keypad*" | "keypadmultiply" => "KP_Multiply".to_string(),
+        "numpad/" | "numpaddivide" | "numpaddiv" | "numpadslash" | "num/" | "numdivide"
+        | "numdiv" | "numslash" | "kp/" | "kpdivide" | "kpdiv" | "kpslash" | "keypad/"
+        | "keypaddivide" => "KP_Divide".to_string(),
+        "numpad." | "numpaddecimal" | "numpaddot" | "numpadperiod" | "numpaddelete"
+        | "num." | "numdecimal" | "numdot" | "numperiod" | "kp." | "kpdecimal"
+        | "kpdot" | "keypad." | "keypaddecimal" | "keypaddot" => "KP_Decimal".to_string(),
+        "numpadenter" | "numpadreturn" | "numenter" | "numreturn" | "kpenter"
+        | "kpreturn" | "keypadenter" => "KP_Enter".to_string(),
+        "numpad=" | "numpadequal" | "num=" | "numequal" | "kp=" | "kpequal" | "keypad="
+        | "keypadequal" => "KP_Equal".to_string(),
+        "numpad," | "numpadcomma" | "num," | "numcomma" | "kp," | "kpcomma" | "keypad,"
+        | "keypadcomma" => "KP_Separator".to_string(),
+        "numlock" => "Num_Lock".to_string(),
+        _ => token.trim().to_string(),
+    }
+}
+
+fn format_xdotool_chord(combo: &str) -> String {
+    split_hotkey_tokens(combo)
+        .into_iter()
+        .map(|p| to_xdotool_keysym(&p))
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// Fires a key combination (e.g. "Ctrl+Shift+M" or "Ctrl+Numpad1") natively via Linux uinput,
 /// with graceful fallbacks to `ydotool`, `wtype`, or `xdotool`.
 pub fn fire_hotkey(combo: &str) {
     let trimmed = combo.trim();
     if trimmed.is_empty() {
         return;
     }
-    let keycodes: Vec<u16> = trimmed
-        .split('+')
-        .map(|t| t.trim())
-        .filter(|t| !t.is_empty())
-        .filter_map(parse_linux_keycode)
-        .collect();
+    let keycodes = parse_hotkey_chord(trimmed);
 
     if !keycodes.is_empty() && send_uinput_chord(&keycodes) {
         return;
@@ -450,21 +570,7 @@ pub fn fire_hotkey(combo: &str) {
     }
 
     // Fallback 2: xdotool (X11 / XWayland)
-    let xdo_combo = trimmed
-        .split('+')
-        .map(|p| match p.trim().to_lowercase().as_str() {
-            "ctrl" | "control" => "ctrl".to_string(),
-            "shift" => "shift".to_string(),
-            "alt" => "alt".to_string(),
-            "super" | "meta" | "win" | "cmd" => "super".to_string(),
-            "enter" | "return" => "Return".to_string(),
-            "esc" | "escape" => "Escape".to_string(),
-            "space" => "space".to_string(),
-            "tab" => "Tab".to_string(),
-            other => other.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("+");
+    let xdo_combo = format_xdotool_chord(trimmed);
     if Command::new("xdotool").args(["key", "--clearmodifiers", &xdo_combo]).status().map(|s| s.success()).unwrap_or(false) {
         return;
     }
@@ -705,8 +811,101 @@ fn send_uinput_text(text: &str, press_enter: bool) -> bool {
     })
 }
 
+/// Returns true if a Linux evdev keycode corresponds to a keyboard modifier key.
+pub fn is_evdev_modifier(evdev: u16) -> bool {
+    matches!(evdev, 29 | 97 | 42 | 54 | 56 | 100 | 125 | 126)
+}
+
+/// Converts a Linux evdev keycode (e.g. `hardware_keycode.saturating_sub(8)` from GTK4 on Linux)
+/// into the canonical Ballista hotkey token string accepted by `parse_linux_keycode`.
+pub fn evdev_keycode_to_token(evdev: u16) -> Option<&'static str> {
+    match evdev {
+        1 => Some("Esc"),
+        2 => Some("1"), 3 => Some("2"), 4 => Some("3"), 5 => Some("4"), 6 => Some("5"),
+        7 => Some("6"), 8 => Some("7"), 9 => Some("8"), 10 => Some("9"), 11 => Some("0"),
+        12 => Some("-"), 13 => Some("="), 14 => Some("Backspace"), 15 => Some("Tab"),
+        16 => Some("Q"), 17 => Some("W"), 18 => Some("E"), 19 => Some("R"), 20 => Some("T"),
+        21 => Some("Y"), 22 => Some("U"), 23 => Some("I"), 24 => Some("O"), 25 => Some("P"),
+        26 => Some("["), 27 => Some("]"), 28 => Some("Enter"),
+        30 => Some("A"), 31 => Some("S"), 32 => Some("D"), 33 => Some("F"), 34 => Some("G"),
+        35 => Some("H"), 36 => Some("J"), 37 => Some("K"), 38 => Some("L"),
+        39 => Some(";"), 40 => Some("'"), 41 => Some("`"), 43 => Some("\\"),
+        44 => Some("Z"), 45 => Some("X"), 46 => Some("C"), 47 => Some("V"), 48 => Some("B"),
+        49 => Some("N"), 50 => Some("M"), 51 => Some(","), 52 => Some("."), 53 => Some("/"),
+        55 => Some("Numpad*"),
+        57 => Some("Space"),
+        59 => Some("F1"), 60 => Some("F2"), 61 => Some("F3"), 62 => Some("F4"),
+        63 => Some("F5"), 64 => Some("F6"), 65 => Some("F7"), 66 => Some("F8"),
+        67 => Some("F9"), 68 => Some("F10"),
+        69 => Some("NumLock"),
+        71 => Some("Numpad7"), 72 => Some("Numpad8"), 73 => Some("Numpad9"),
+        74 => Some("Numpad-"),
+        75 => Some("Numpad4"), 76 => Some("Numpad5"), 77 => Some("Numpad6"),
+        78 => Some("Numpad+"),
+        79 => Some("Numpad1"), 80 => Some("Numpad2"), 81 => Some("Numpad3"),
+        82 => Some("Numpad0"), 83 => Some("Numpad."),
+        87 => Some("F11"), 88 => Some("F12"),
+        96 => Some("NumpadEnter"),
+        98 => Some("Numpad/"),
+        102 => Some("Home"), 103 => Some("Up"), 104 => Some("PageUp"),
+        105 => Some("Left"), 106 => Some("Right"), 107 => Some("End"),
+        108 => Some("Down"), 109 => Some("PageDown"),
+        110 => Some("Insert"), 111 => Some("Delete"),
+        113 => Some("Mute"), 114 => Some("VolumeDown"), 115 => Some("VolumeUp"),
+        117 => Some("Numpad="),
+        121 => Some("Numpad,"),
+        163 => Some("Next"), 164 => Some("PlayPause"), 165 => Some("Prev"),
+        183 => Some("F13"), 184 => Some("F14"), 185 => Some("F15"), 186 => Some("F16"),
+        187 => Some("F17"), 188 => Some("F18"), 189 => Some("F19"), 190 => Some("F20"),
+        _ => None,
+    }
+}
+
+/// Formats active modifiers + an optional primary key token into a canonical chord string.
+/// When `key_token` is `None`, returns a live modifier preview such as `"Ctrl+Shift+…"` (or `""`).
+pub fn format_captured_chord(
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    super_key: bool,
+    key_token: Option<&str>,
+) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(5);
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if super_key {
+        parts.push("Super");
+    }
+    match key_token {
+        Some(tok) => {
+            parts.push(tok);
+            parts.join("+")
+        }
+        None => {
+            if parts.is_empty() {
+                String::new()
+            } else {
+                format!("{}+…", parts.join("+"))
+            }
+        }
+    }
+}
+
 fn parse_linux_keycode(token: &str) -> Option<u16> {
-    match token.to_lowercase().as_str() {
+    let norm: String = token
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|&c| c != ' ' && c != '_')
+        .collect();
+    match norm.as_str() {
         "ctrl" | "control" | "lctrl" => Some(29),
         "rctrl" => Some(97),
         "shift" | "lshift" => Some(42),
@@ -733,6 +932,38 @@ fn parse_linux_keycode(token: &str) -> Option<u16> {
         "f9" => Some(67), "f10" => Some(68), "f11" => Some(87), "f12" => Some(88),
         "f13" => Some(183), "f14" => Some(184), "f15" => Some(185), "f16" => Some(186),
         "f17" => Some(187), "f18" => Some(188), "f19" => Some(189), "f20" => Some(190),
+        // Numpad / Keypad (Linux evdev KEY_KP* & KEY_NUMLOCK)
+        "numlock" => Some(69),
+        "numpad0" | "num0" | "kp0" | "keypad0" => Some(82),
+        "numpad1" | "num1" | "kp1" | "keypad1" => Some(79),
+        "numpad2" | "num2" | "kp2" | "keypad2" => Some(80),
+        "numpad3" | "num3" | "kp3" | "keypad3" => Some(81),
+        "numpad4" | "num4" | "kp4" | "keypad4" => Some(75),
+        "numpad5" | "num5" | "kp5" | "keypad5" => Some(76),
+        "numpad6" | "num6" | "kp6" | "keypad6" => Some(77),
+        "numpad7" | "num7" | "kp7" | "keypad7" => Some(71),
+        "numpad8" | "num8" | "kp8" | "keypad8" => Some(72),
+        "numpad9" | "num9" | "kp9" | "keypad9" => Some(73),
+        "numpad+" | "numpadplus" | "numpadadd" | "num+" | "numplus" | "numadd"
+        | "kp+" | "kpplus" | "kpadd" | "keypad+" | "keypadplus" | "keypadadd" => Some(78),
+        "numpad-" | "numpadminus" | "numpadsubtract" | "numpadsub" | "num-" | "numminus"
+        | "numsubtract" | "numsub" | "kp-" | "kpminus" | "kpsubtract" | "kpsub"
+        | "keypad-" | "keypadminus" | "keypadsubtract" => Some(74),
+        "numpad*" | "numpadmultiply" | "numpadmul" | "numpadasterisk" | "num*"
+        | "nummultiply" | "nummul" | "kp*" | "kpmultiply" | "kpmul" | "kpasterisk"
+        | "keypad*" | "keypadmultiply" => Some(55),
+        "numpad/" | "numpaddivide" | "numpaddiv" | "numpadslash" | "num/" | "numdivide"
+        | "numdiv" | "numslash" | "kp/" | "kpdivide" | "kpdiv" | "kpslash" | "keypad/"
+        | "keypaddivide" => Some(98),
+        "numpad." | "numpaddecimal" | "numpaddot" | "numpadperiod" | "numpaddelete"
+        | "num." | "numdecimal" | "numdot" | "numperiod" | "kp." | "kpdecimal"
+        | "kpdot" | "keypad." | "keypaddecimal" | "keypaddot" => Some(83),
+        "numpadenter" | "numpadreturn" | "numenter" | "numreturn" | "kpenter"
+        | "kpreturn" | "keypadenter" => Some(96),
+        "numpad=" | "numpadequal" | "num=" | "numequal" | "kp=" | "kpequal" | "keypad="
+        | "keypadequal" => Some(117),
+        "numpad," | "numpadcomma" | "num," | "numcomma" | "kp," | "kpcomma" | "keypad,"
+        | "keypadcomma" => Some(121),
         "home" => Some(102), "up" => Some(103), "pageup" | "pgup" => Some(104),
         "left" => Some(105), "right" => Some(106), "end" => Some(107),
         "down" => Some(108), "pagedown" | "pgdn" => Some(109),
@@ -771,5 +1002,79 @@ fn ascii_to_keycode(ch: char) -> Option<(bool, u16)> {
         '&' => Some((true, 8)), '*' => Some((true, 9)), '(' => Some((true, 10)),
         ')' => Some((true, 11)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numpad_digits_and_aliases_map_to_linux_kp_evdev_codes() {
+        let expected = [
+            ("Numpad0", "Num0", "KP0", "KP_0", "Numpad 0", 82u16),
+            ("Numpad1", "Num1", "KP1", "KP_1", "Numpad 1", 79u16),
+            ("Numpad2", "Num2", "KP2", "KP_2", "Numpad 2", 80u16),
+            ("Numpad3", "Num3", "KP3", "KP_3", "Numpad 3", 81u16),
+            ("Numpad4", "Num4", "KP4", "KP_4", "Numpad 4", 75u16),
+            ("Numpad5", "Num5", "KP5", "KP_5", "Numpad 5", 76u16),
+            ("Numpad6", "Num6", "KP6", "KP_6", "Numpad 6", 77u16),
+            ("Numpad7", "Num7", "KP7", "KP_7", "Numpad 7", 71u16),
+            ("Numpad8", "Num8", "KP8", "KP_8", "Numpad 8", 72u16),
+            ("Numpad9", "Num9", "KP9", "KP_9", "Numpad 9", 73u16),
+        ];
+        for (a, b, c, d, e, code) in expected {
+            assert_eq!(parse_linux_keycode(a), Some(code), "failed for {a}");
+            assert_eq!(parse_linux_keycode(b), Some(code), "failed for {b}");
+            assert_eq!(parse_linux_keycode(c), Some(code), "failed for {c}");
+            assert_eq!(parse_linux_keycode(d), Some(code), "failed for {d}");
+            assert_eq!(parse_linux_keycode(e), Some(code), "failed for {e}");
+        }
+
+        // Top-row digits stay distinct from Numpad evdev keycodes
+        assert_eq!(parse_linux_keycode("1"), Some(2));
+        assert_eq!(parse_linux_keycode("0"), Some(11));
+    }
+
+    #[test]
+    fn numpad_operators_chords_and_xdotool_keysyms_parse_cleanly() {
+        assert_eq!(parse_hotkey_chord("Numpad+"), vec![78]);
+        assert_eq!(parse_hotkey_chord("Ctrl+Numpad+"), vec![29, 78]);
+        assert_eq!(parse_hotkey_chord("Ctrl+Shift+KP_Add"), vec![29, 42, 78]);
+        assert_eq!(parse_hotkey_chord("Alt+Num-"), vec![56, 74]);
+        assert_eq!(parse_hotkey_chord("Numpad*"), vec![55]);
+        assert_eq!(parse_hotkey_chord("KP_Divide"), vec![98]);
+        assert_eq!(parse_hotkey_chord("Numpad."), vec![83]);
+        assert_eq!(parse_hotkey_chord("Shift+NumpadEnter"), vec![42, 96]);
+        assert_eq!(parse_hotkey_chord("Numpad="), vec![117]);
+        assert_eq!(parse_hotkey_chord("KP_Comma"), vec![121]);
+        assert_eq!(parse_hotkey_chord("NumLock"), vec![69]);
+
+        assert_eq!(format_xdotool_chord("Ctrl+Numpad1"), "ctrl+KP_1");
+        assert_eq!(format_xdotool_chord("Ctrl+Numpad+"), "ctrl+KP_Add");
+        assert_eq!(format_xdotool_chord("Shift+Numpad-"), "shift+KP_Subtract");
+        assert_eq!(format_xdotool_chord("Alt+NumpadEnter"), "alt+KP_Enter");
+        assert_eq!(format_xdotool_chord("NumLock"), "Num_Lock");
+    }
+
+    #[test]
+    fn evdev_capture_tokens_roundtrip_back_to_identical_evdev_keycodes() {
+        let samples = [
+            1u16, 2, 11, 14, 15, 16, 28, 30, 55, 57, 59, 68, 69, 71, 72, 73, 74, 75, 76, 77, 78,
+            79, 80, 81, 82, 83, 87, 88, 96, 98, 102, 111, 117, 121, 183, 190,
+        ];
+        for code in samples {
+            let tok = evdev_keycode_to_token(code).expect("expected token for evdev code");
+            assert_eq!(parse_hotkey_chord(tok), vec![code], "roundtrip failed for evdev {code} ({tok})");
+        }
+
+        assert_eq!(
+            format_captured_chord(true, true, false, false, Some("Numpad+")),
+            "Ctrl+Shift+Numpad+"
+        );
+        assert_eq!(parse_hotkey_chord("Ctrl+Shift+Numpad+"), vec![29, 42, 78]);
+        assert_eq!(format_captured_chord(true, false, true, false, None), "Ctrl+Alt+…");
+        assert!(is_evdev_modifier(29));
+        assert!(!is_evdev_modifier(79));
     }
 }

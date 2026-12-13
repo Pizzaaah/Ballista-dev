@@ -1,5 +1,12 @@
 # Changelogs
 
+## 0.2.2
+- Added full **Numpad Key** support (`KEY_KP0`–`KEY_KP9`, `KEY_KPPLUS`, `KEY_KPMINUS`, `KEY_KPASTERISK`, `KEY_KPSLASH`, `KEY_KPDOT`, `KEY_KPENTER`, `KEY_KPEQUAL`, `KEY_KPCOMMA`, and `KEY_NUMLOCK`) across Linux `/dev/uinput`, `ydotool`, and X11 `xdotool` (`KP_*` keysyms):
+  - Supports flexible aliases including `Numpad0`–`Numpad9`, `Num0`–`Num9`, `KP_0`–`KP_9`, `Numpad+` / `NumpadAdd`, `Numpad-` / `NumpadSubtract`, `Numpad*`, `Numpad/`, `Numpad.`, `NumpadEnter`, and `NumLock`, with smart chord splitting so shortcuts like `Ctrl+Numpad+` parse cleanly.
+- Added an interactive **`Capture Key`** recorder (`HotkeyRow`) for **Hotkey & Text** (`Keyboard Key`, `Second Key (State 2)`, and Stream Deck + **Dial Jog** bindings) as well as a compact capture button on **Multi-Action** Hotkey steps:
+  - Click **`Capture Key`** and press any physical key or modifier combination (including Numpad keys, `Esc`, `Tab`, `Delete`, `F1`–`F20`, and chords) with live held-modifier preview (`Ctrl+Shift+…`), exact hardware evdev capture even with NumLock off, and safe shortcut isolation while listening.
+- Added placeholder and hover-tooltip support for inspector `EntryRow` subtitles.
+
 ## 0.2.1
 - Added an **Integrated Collapsible Actions Sidebar Divider** with a centered **`>` / `<`** toggle built directly into the draggable resize border:
   - Replaced the horizontal `gtk::Paned` with a sleek `14px` vertical divider rail featuring smooth, jitter-free drag-to-resize on the upper and lower grips (`220–560px` range), double-click to reset to default width (`320px`), and a single clean accent highlight line on hover/drag.
