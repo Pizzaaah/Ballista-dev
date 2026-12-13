@@ -29,6 +29,13 @@ pub struct WindowState {
     pub window_width: i32,
     pub window_height: i32,
     pub sidebar_position: i32,
+    /// Persisted width (in pixels) of the right-hand Actions sidebar.
+    /// When 0 (legacy configs), derived from `window_width - sidebar_position`.
+    #[serde(default)]
+    pub sidebar_width: i32,
+    /// Whether the right-hand Actions sidebar is currently collapsed/hidden
+    #[serde(default)]
+    pub sidebar_hidden: bool,
     pub work_paned_position: i32,
     #[serde(default)]
     pub close_behavior: CloseBehavior,
@@ -62,6 +69,8 @@ impl Default for WindowState {
             window_width: 1160,
             window_height: 780,
             sidebar_position: 820,
+            sidebar_width: 320,
+            sidebar_hidden: false,
             work_paned_position: 440,
             close_behavior: CloseBehavior::Ask,
             app_theme: AppTheme::MidnightDark,
@@ -223,6 +232,21 @@ impl WindowState {
             self.collapsed_sidebar_plugins.remove(plugin_id);
         }
     }
+
+    /// Returns the persisted sidebar width clamped to safe bounds, gracefully deriving
+    /// from legacy `window_width - sidebar_position` when migrating older `window_state.json`.
+    pub fn resolved_sidebar_width(&self) -> i32 {
+        if self.sidebar_width >= 220 {
+            self.sidebar_width.clamp(220, 560)
+        } else {
+            let derived = self.window_width - self.sidebar_position;
+            if (220..=560).contains(&derived) {
+                derived
+            } else {
+                320
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -260,5 +284,20 @@ mod tests {
         let legacy = r#"{"window_width":1160,"window_height":780,"sidebar_position":820,"work_paned_position":440}"#;
         let parsed: WindowState = serde_json::from_str(legacy).unwrap();
         assert_eq!(parsed.app_theme, AppTheme::MidnightDark);
+        assert!(!parsed.sidebar_hidden);
+        assert_eq!(parsed.resolved_sidebar_width(), 340);
+    }
+
+    #[test]
+    fn sidebar_hidden_persists_through_serde() {
+        let mut st = WindowState::default();
+        assert!(!st.sidebar_hidden);
+        st.sidebar_hidden = true;
+        st.sidebar_width = 290;
+
+        let json = serde_json::to_string(&st).unwrap();
+        let restored: WindowState = serde_json::from_str(&json).unwrap();
+        assert!(restored.sidebar_hidden);
+        assert_eq!(restored.resolved_sidebar_width(), 290);
     }
 }

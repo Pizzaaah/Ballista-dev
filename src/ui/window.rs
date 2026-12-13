@@ -302,10 +302,10 @@ impl MainWindow {
         header.populate_devices(&connected_devices.borrow());
         toolbar_view.add_top_bar(&header.header_bar);
 
-        // 3. Resizable Paned Split
-        let paned = Paned::new(Orientation::Horizontal);
-        paned.set_vexpand(true);
-        paned.set_hexpand(true);
+        // 3. Main Horizontal Workspace + Integrated Draggable Sidebar Divider
+        let main_hbox = gtk::Box::new(Orientation::Horizontal, 0);
+        main_hbox.set_vexpand(true);
+        main_hbox.set_hexpand(true);
 
         let work_paned = Paned::new(Orientation::Vertical);
         work_paned.set_vexpand(true);
@@ -359,18 +359,244 @@ impl MainWindow {
         let mut sidebar_inner = Sidebar::new();
         sidebar_inner.set_drag_caps_cell(canvas.active_drag_caps.clone());
         let sidebar = Rc::new(sidebar_inner);
-        paned.set_start_child(Some(&work_paned));
-        paned.set_resize_start_child(true);
-        paned.set_shrink_start_child(false);
 
-        paned.set_end_child(Some(&sidebar.container));
-        paned.set_resize_end_child(true);
-        paned.set_shrink_end_child(false);
-        paned.set_position(state.sidebar_position);
+        let sidebar_hidden = Rc::new(Cell::new(state.sidebar_hidden));
+        let sidebar_width = Rc::new(Cell::new(state.resolved_sidebar_width()));
+        sidebar.container.set_hexpand(false);
+        sidebar.container.set_size_request(sidebar_width.get(), -1);
+        if state.sidebar_hidden {
+            sidebar.container.set_visible(false);
+        }
+
+        // Unified draggable resize divider with centered `<` / `>` toggle built directly into the border
+        let sidebar_divider = gtk::CenterBox::new();
+        sidebar_divider.set_orientation(Orientation::Vertical);
+        sidebar_divider.set_hexpand(false);
+        sidebar_divider.set_vexpand(true);
+        sidebar_divider.add_css_class("sidebar-divider-rail");
+        if state.sidebar_hidden {
+            sidebar_divider.add_css_class("collapsed");
+        }
+
+        let top_grip = gtk::Box::new(Orientation::Vertical, 0);
+        top_grip.set_vexpand(true);
+        top_grip.set_hexpand(true);
+        let bottom_grip = gtk::Box::new(Orientation::Vertical, 0);
+        bottom_grip.set_vexpand(true);
+        bottom_grip.set_hexpand(true);
+
+        let initial_grip_cursor = if state.sidebar_hidden { "pointer" } else { "col-resize" };
+        top_grip.set_cursor_from_name(Some(initial_grip_cursor));
+        bottom_grip.set_cursor_from_name(Some(initial_grip_cursor));
+
+        let sidebar_toggle_icon = gtk::Image::from_icon_name(if state.sidebar_hidden {
+            "pan-start-symbolic"
+        } else {
+            "pan-end-symbolic"
+        });
+        sidebar_toggle_icon.set_pixel_size(12);
+
+        let sidebar_toggle_btn = gtk::Button::new();
+        sidebar_toggle_btn.set_child(Some(&sidebar_toggle_icon));
+        sidebar_toggle_btn.add_css_class("sidebar-divider-toggle");
+        sidebar_toggle_btn.set_halign(gtk::Align::Fill);
+        sidebar_toggle_btn.set_valign(gtk::Align::Center);
+        sidebar_toggle_btn.set_focus_on_click(false);
+        sidebar_toggle_btn.set_cursor_from_name(Some("pointer"));
+        sidebar_toggle_btn.set_tooltip_text(Some(if state.sidebar_hidden {
+            "Show Actions Sidebar (Ctrl+\\)"
+        } else {
+            "Hide Actions Sidebar (Ctrl+\\)"
+        }));
+
+        sidebar_divider.set_start_widget(Some(&top_grip));
+        sidebar_divider.set_center_widget(Some(&sidebar_toggle_btn));
+        sidebar_divider.set_end_widget(Some(&bottom_grip));
+
+        main_hbox.append(&work_paned);
+        main_hbox.append(&sidebar_divider);
+        main_hbox.append(&sidebar.container);
+
+        let set_sidebar_hidden: Rc<dyn Fn(bool)> = {
+            let hidden_flag = sidebar_hidden.clone();
+            let sb_w = sidebar_width.clone();
+            let sb_container = sidebar.container.clone();
+            let divider_ref = sidebar_divider.clone();
+            let top_g = top_grip.clone();
+            let bot_g = bottom_grip.clone();
+            let toggle_btn = sidebar_toggle_btn.clone();
+            let toggle_ico = sidebar_toggle_icon.clone();
+            let hbox_ref = main_hbox.clone();
+            let win_ref = window.clone();
+            Rc::new(move |hide: bool| {
+                if hidden_flag.get() == hide {
+                    return;
+                }
+                hidden_flag.set(hide);
+                if hide {
+                    sb_container.set_visible(false);
+                    divider_ref.add_css_class("collapsed");
+                    top_g.set_cursor_from_name(Some("pointer"));
+                    bot_g.set_cursor_from_name(Some("pointer"));
+                    toggle_ico.set_icon_name(Some("pan-start-symbolic"));
+                    toggle_btn.set_tooltip_text(Some("Show Actions Sidebar (Ctrl+\\)"));
+                } else {
+                    let total_w = hbox_ref.width();
+                    let clamped_w = if total_w > 640 {
+                        sb_w.get().clamp(220, (total_w - 420).clamp(220, 560))
+                    } else {
+                        sb_w.get().clamp(220, 560)
+                    };
+                    sb_w.set(clamped_w);
+                    sb_container.set_size_request(clamped_w, -1);
+                    sb_container.set_visible(true);
+                    divider_ref.remove_css_class("collapsed");
+                    top_g.set_cursor_from_name(Some("col-resize"));
+                    bot_g.set_cursor_from_name(Some("col-resize"));
+                    toggle_ico.set_icon_name(Some("pan-end-symbolic"));
+                    toggle_btn.set_tooltip_text(Some("Hide Actions Sidebar (Ctrl+\\)"));
+                }
+                let persist_w = sb_w.get();
+                let win_w = win_ref.width().max(600);
+                let persist_pos = (win_w - persist_w).max(320);
+                WindowState::mutate_debounced(move |s| {
+                    s.sidebar_hidden = hide;
+                    s.sidebar_width = persist_w;
+                    s.sidebar_position = persist_pos;
+                });
+            })
+        };
+
+        {
+            let hidden_click = sidebar_hidden.clone();
+            let set_hidden_click = set_sidebar_hidden.clone();
+            sidebar_toggle_btn.connect_clicked(move |_| {
+                set_hidden_click(!hidden_click.get());
+            });
+        }
+
+        // Attach drag-to-resize + click/double-click directly to the upper and lower rail grips
+        // so clicks on the centered `>` / `<` toggle button can never accidentally initiate a drag.
+        for grip in [&top_grip, &bottom_grip] {
+            let drag = gtk::GestureDrag::new();
+            let drag_active = Rc::new(Cell::new(false));
+            let drag_start_root_x = Rc::new(Cell::new(0.0f64));
+            let drag_start_w = Rc::new(Cell::new(sidebar_width.get()));
+
+            let hidden_b = sidebar_hidden.clone();
+            let active_b = drag_active.clone();
+            let start_rx_b = drag_start_root_x.clone();
+            let start_w_b = drag_start_w.clone();
+            let sb_w_b = sidebar_width.clone();
+            let grip_b = grip.clone();
+            let div_b = sidebar_divider.clone();
+            let hbox_b = main_hbox.clone();
+            drag.connect_drag_begin(move |_, start_x, start_y| {
+                if hidden_b.get() {
+                    active_b.set(false);
+                    return;
+                }
+                if let Some(pt) = grip_b.compute_point(
+                    &hbox_b,
+                    &gtk::graphene::Point::new(start_x as f32, start_y as f32),
+                ) {
+                    start_rx_b.set(pt.x() as f64);
+                    start_w_b.set(sb_w_b.get());
+                    active_b.set(true);
+                    div_b.add_css_class("dragging");
+                }
+            });
+
+            let hidden_u = sidebar_hidden.clone();
+            let active_u = drag_active.clone();
+            let start_rx_u = drag_start_root_x.clone();
+            let start_w_u = drag_start_w.clone();
+            let sb_w_u = sidebar_width.clone();
+            let sb_cont_u = sidebar.container.clone();
+            let grip_u = grip.clone();
+            let hbox_u = main_hbox.clone();
+            drag.connect_drag_update(move |gesture, offset_x, offset_y| {
+                if !active_u.get() || hidden_u.get() {
+                    return;
+                }
+                let (sx, sy) = gesture.start_point().unwrap_or((0.0, 0.0));
+                if let Some(pt) = grip_u.compute_point(
+                    &hbox_u,
+                    &gtk::graphene::Point::new((sx + offset_x) as f32, (sy + offset_y) as f32),
+                ) {
+                    let delta_x = pt.x() as f64 - start_rx_u.get();
+                    let max_w = (hbox_u.width() - 420).clamp(220, 560);
+                    let new_w = (start_w_u.get() - delta_x.round() as i32).clamp(220, max_w);
+                    if new_w != sb_w_u.get() {
+                        sb_w_u.set(new_w);
+                        sb_cont_u.set_size_request(new_w, -1);
+                    }
+                }
+            });
+
+            let active_e = drag_active.clone();
+            let sb_w_e = sidebar_width.clone();
+            let div_e = sidebar_divider.clone();
+            let win_e = window.clone();
+            let wp_e = work_paned.clone();
+            drag.connect_drag_end(move |_, _, _| {
+                div_e.remove_css_class("dragging");
+                if !active_e.replace(false) {
+                    return;
+                }
+                let w = win_e.width().max(600);
+                let h = win_e.height().max(400);
+                let sb_w = sb_w_e.get();
+                let sb_pos = (w - sb_w).max(320);
+                let wp_pos = wp_e.position();
+                WindowState::mutate_debounced(move |s| {
+                    s.window_width = w;
+                    s.window_height = h;
+                    s.sidebar_width = sb_w;
+                    s.sidebar_position = sb_pos;
+                    s.work_paned_position = wp_pos;
+                });
+            });
+
+            let active_c = drag_active.clone();
+            let div_c = sidebar_divider.clone();
+            drag.connect_cancel(move |_, _| {
+                div_c.remove_css_class("dragging");
+                active_c.set(false);
+            });
+
+            grip.add_controller(drag);
+
+            // Click anywhere on collapsed rail unhides; double-click open rail resets default width (320px)
+            let rail_click = gtk::GestureClick::new();
+            let hidden_rc = sidebar_hidden.clone();
+            let set_hidden_rc = set_sidebar_hidden.clone();
+            let sb_w_rc = sidebar_width.clone();
+            let sb_cont_rc = sidebar.container.clone();
+            let win_rc = window.clone();
+            rail_click.connect_released(move |_, n_press, _, _| {
+                if hidden_rc.get() {
+                    if n_press == 1 {
+                        set_hidden_rc(false);
+                    }
+                } else if n_press == 2 {
+                    let default_w = 320;
+                    sb_w_rc.set(default_w);
+                    sb_cont_rc.set_size_request(default_w, -1);
+                    let w = win_rc.width().max(600);
+                    let sb_pos = (w - default_w).max(320);
+                    WindowState::mutate_debounced(move |s| {
+                        s.sidebar_width = default_w;
+                        s.sidebar_position = sb_pos;
+                    });
+                }
+            });
+            grip.add_controller(rail_click);
+        }
 
         // Window State Persistence & Dynamic Canvas Scaling:
         let win_pos1 = window.clone();
-        let paned_pos1 = paned.clone();
+        let sb_w_pos1 = sidebar_width.clone();
         let canvas_scale_paned = canvas.clone();
         let prof_scale_paned = profile.clone();
         work_paned.connect_position_notify(move |p| {
@@ -383,27 +609,14 @@ impl MainWindow {
             }
             let w = win_pos1.width().max(600);
             let h = win_pos1.height().max(400);
-            let sb_pos = paned_pos1.position();
+            let sb_w = sb_w_pos1.get();
+            let sb_pos = (w - sb_w).max(320);
             WindowState::mutate_debounced(move |s| {
                 s.window_width = w;
                 s.window_height = h;
+                s.sidebar_width = sb_w;
                 s.sidebar_position = sb_pos;
                 s.work_paned_position = pos;
-            });
-        });
-
-        let win_pos2 = window.clone();
-        let work_paned_pos2 = work_paned.clone();
-        paned.connect_position_notify(move |p| {
-            let pos = p.position();
-            let w = win_pos2.width().max(600);
-            let h = win_pos2.height().max(400);
-            let wp_pos = work_paned_pos2.position();
-            WindowState::mutate_debounced(move |s| {
-                s.window_width = w;
-                s.window_height = h;
-                s.sidebar_position = pos;
-                s.work_paned_position = wp_pos;
             });
         });
 
@@ -459,7 +672,8 @@ impl MainWindow {
             let quitting = is_quitting.clone();
             let shut_done = shutdown_transition_done.clone();
             let win_q = window.clone();
-            let paned_q = paned.clone();
+            let sb_hidden_q = sidebar_hidden.clone();
+            let sb_w_q = sidebar_width.clone();
             let work_paned_q = work_paned.clone();
             let pm_q = plugin_manager.clone();
             let hw_q = hardware_manager.clone();
@@ -479,10 +693,13 @@ impl MainWindow {
                 hotplug_stop_q.store(true, std::sync::atomic::Ordering::SeqCst);
                 let w = win_q.width().max(600);
                 let h = win_q.height().max(400);
+                let sb_w = sb_w_q.get();
                 let s = WindowState {
                     window_width: w,
                     window_height: h,
-                    sidebar_position: paned_q.position(),
+                    sidebar_position: (w - sb_w).max(320),
+                    sidebar_width: sb_w,
+                    sidebar_hidden: sb_hidden_q.get(),
                     work_paned_position: work_paned_q.position(),
                     ..WindowState::load_cached()
                 };
@@ -608,12 +825,26 @@ impl MainWindow {
 
             let search_action = gio::SimpleAction::new("focus-search", None);
             let search_ent = sidebar.search_entry.clone();
+            let sb_hidden_search = sidebar_hidden.clone();
+            let set_sb_hidden_search = set_sidebar_hidden.clone();
             search_action.connect_activate(move |_, _| {
+                if sb_hidden_search.get() {
+                    set_sb_hidden_search(false);
+                }
                 search_ent.grab_focus();
                 search_ent.select_region(0, -1);
             });
             app.add_action(&search_action);
             app.set_accels_for_action("app.focus-search", &["<Primary>f"]);
+
+            let toggle_sidebar_action = gio::SimpleAction::new("toggle-sidebar", None);
+            let sb_hidden_accel = sidebar_hidden.clone();
+            let set_sb_hidden_accel = set_sidebar_hidden.clone();
+            toggle_sidebar_action.connect_activate(move |_, _| {
+                set_sb_hidden_accel(!sb_hidden_accel.get());
+            });
+            app.add_action(&toggle_sidebar_action);
+            app.set_accels_for_action("app.toggle-sidebar", &["<Primary>backslash", "F9"]);
 
             let prefs_action = gio::SimpleAction::new("preferences", None);
             let prefs_btn = header.settings_button.clone();
@@ -638,7 +869,8 @@ impl MainWindow {
 
         // Window Close Request: Ask / Minimize to Tray / Quit cleanly
         let win_close = window.clone();
-        let paned_close = paned.clone();
+        let sb_hidden_close = sidebar_hidden.clone();
+        let sb_w_close = sidebar_width.clone();
         let work_paned_close = work_paned.clone();
         let persist_close = persist_profiles.clone();
         let quit_close = perform_full_quit.clone();
@@ -649,10 +881,13 @@ impl MainWindow {
             }
             let w = win_close.width().max(600);
             let h = win_close.height().max(400);
+            let sb_w = sb_w_close.get();
             let mut st = WindowState::load_cached();
             st.window_width = w;
             st.window_height = h;
-            st.sidebar_position = paned_close.position();
+            st.sidebar_width = sb_w;
+            st.sidebar_position = (w - sb_w).max(320);
+            st.sidebar_hidden = sb_hidden_close.get();
             st.work_paned_position = work_paned_close.position();
             st.save();
             persist_close();
@@ -719,7 +954,7 @@ impl MainWindow {
         });
 
         let toast_overlay = adw::ToastOverlay::new();
-        toast_overlay.set_child(Some(&paned));
+        toast_overlay.set_child(Some(&main_hbox));
         toolbar_view.set_content(Some(&toast_overlay));
         window.set_content(Some(&toolbar_view));
 

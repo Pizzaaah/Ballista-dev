@@ -41,6 +41,7 @@ impl Sidebar {
     pub fn new() -> Self {
         let container = Box::new(Orientation::Vertical, 6);
         container.add_css_class("action-sidebar");
+        container.set_hexpand(false);
         container.set_size_request(240, -1);
 
         // Search Bar at Top
@@ -268,6 +269,7 @@ impl Sidebar {
         let title_label = Label::new(Some(category_name));
         title_label.set_xalign(0.0);
         title_label.set_hexpand(true);
+        title_label.set_ellipsize(pango::EllipsizeMode::End);
         title_label.add_css_class("sidebar-category-title");
 
         let count_badge = Label::new(Some(&format!("{}", actions.len())));
@@ -321,6 +323,7 @@ impl Sidebar {
 
             let sub = Label::new(Some(category_name));
             sub.set_xalign(0.0);
+            sub.set_ellipsize(pango::EllipsizeMode::End);
             sub.add_css_class("dim-label");
 
             label_box.append(&title);

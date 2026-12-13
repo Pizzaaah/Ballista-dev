@@ -1,5 +1,12 @@
 # Changelogs
 
+## 0.2.1
+- Added an **Integrated Collapsible Actions Sidebar Divider** with a centered **`>` / `<`** toggle built directly into the draggable resize border:
+  - Replaced the horizontal `gtk::Paned` with a sleek `14px` vertical divider rail featuring smooth, jitter-free drag-to-resize on the upper and lower grips (`220–560px` range), double-click to reset to default width (`320px`), and a single clean accent highlight line on hover/drag.
+  - Clicking **`>`** hides the Actions sidebar and expands the Stream Deck canvas and Property Inspector to full width; clicking **`<`** (or anywhere along the docked right-edge rail) immediately restores your exact previous sidebar width.
+  - Added keyboard shortcuts (**`Ctrl+\`** and **`F9`**) to toggle the sidebar, automatic unhide when focusing search via **`Ctrl+F`**, and persistent `sidebar_hidden` / `sidebar_width` state across restarts (migrating legacy `sidebar_position` configs seamlessly).
+  - Added clean text ellipsizing on sidebar category titles and row subtitles so narrowing the sidebar stays crisp down to `220px`.
+
 ## 0.2.0
 - Added **Hardware Live Compositing for Animated Touch Strip Wallpapers** (GIF, WebP, and APNG) on **Stream Deck +** (`800×100`) and **Stream Deck + XL** (`1200×100`):
   - Animated wallpapers now continue playing smoothly underneath panoramic **Touch Strip Actions** (such as **TouchPulse** live RGBA overlays and native Cairo strip renderers) as well as **Per-Dial Actions** (live `SetFrame` dial cards with persistent labels, native Cairo dials, and static dial icons/labels).
