@@ -15,6 +15,17 @@ pub enum TouchscreenSwipeMode {
     Disabled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageWallpaperMode {
+    /// Covers only the button grid (leaves the Touch Strip independent on SD+ / SD+ XL).
+    GridOnly,
+    /// Covers both the button grid and the Touch Strip as one continuous image on SD+ / SD+ XL.
+    /// Automatically treated as `GridOnly` on all other Stream Deck models.
+    #[default]
+    GridAndTouchStrip,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Page {
     pub id: usize,
@@ -26,6 +37,12 @@ pub struct Page {
     pub touchscreen_action: Option<KeyAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub touchscreen_swipe_mode: Option<TouchscreenSwipeMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallpaper_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallpaper_mode: Option<PageWallpaperMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallpaper_dim: Option<u8>,
 }
 
 impl Page {
@@ -37,7 +54,60 @@ impl Page {
             dial_actions: HashMap::new(),
             touchscreen_action: None,
             touchscreen_swipe_mode: None,
+            wallpaper_path: None,
+            wallpaper_mode: None,
+            wallpaper_dim: None,
         }
+    }
+
+    /// Returns the configured page wallpaper file path when non-empty.
+    pub fn effective_wallpaper_path(&self) -> Option<&str> {
+        self.wallpaper_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+    }
+
+    /// Resolves the effective wallpaper coverage mode for `kind`.
+    /// Only Stream Deck + and Stream Deck + XL can cover the Touch Strip; all other decks use `GridOnly`.
+    pub fn effective_wallpaper_mode(&self, kind: DeviceKind) -> PageWallpaperMode {
+        if !kind.has_touchscreen() {
+            return PageWallpaperMode::GridOnly;
+        }
+        self.wallpaper_mode
+            .unwrap_or(PageWallpaperMode::GridAndTouchStrip)
+    }
+
+    /// Returns the clamped background dim percentage (`0..=80`).
+    pub fn effective_wallpaper_dim(&self) -> u8 {
+        self.wallpaper_dim.unwrap_or(0).min(80)
+    }
+
+    /// Returns `true` when an explicit Touch Strip wallpaper image or solid strip `bg_color`
+    /// is configured in the Touchscreen Inspector (takes priority over the page wallpaper's strip slice).
+    pub fn has_explicit_touch_strip_backdrop(&self) -> bool {
+        self.touchscreen_action.as_ref().is_some_and(|act| {
+            let app = act.active_appearance();
+            let has_img = app
+                .icon_path
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|p| !p.is_empty() && std::path::Path::new(p).exists());
+            let has_bg = app
+                .bg_color
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|c| !c.is_empty());
+            has_img || has_bg
+        })
+    }
+
+    /// Returns `true` when this page's wallpaper should paint the Touch Strip slice on `kind`.
+    pub fn uses_page_wallpaper_on_touch_strip(&self, kind: DeviceKind) -> bool {
+        kind.has_touchscreen()
+            && self.effective_wallpaper_path().is_some()
+            && self.effective_wallpaper_mode(kind) == PageWallpaperMode::GridAndTouchStrip
+            && !self.has_explicit_touch_strip_backdrop()
     }
 
     /// Returns `true` when an interactive panoramic Touch Strip plugin action is installed on this page.
@@ -512,6 +582,69 @@ impl Profile {
             return false;
         }
         pg.name = next;
+        true
+    }
+
+    /// Returns `(wallpaper_path, effective_mode, dim_pct)` for page `idx` in the active context.
+    pub fn active_page_wallpaper(&self, idx: usize) -> (Option<String>, PageWallpaperMode, u8) {
+        let Some(pg) = self.active_page_ref(idx) else {
+            return (
+                None,
+                if self.device_kind.has_touchscreen() {
+                    PageWallpaperMode::GridAndTouchStrip
+                } else {
+                    PageWallpaperMode::GridOnly
+                },
+                0,
+            );
+        };
+        (
+            pg.effective_wallpaper_path().map(str::to_string),
+            pg.effective_wallpaper_mode(self.device_kind),
+            pg.effective_wallpaper_dim(),
+        )
+    }
+
+    /// Updates page wallpaper settings on page `idx` in the active navigation context (top-level or folder).
+    /// Returns `true` when any wallpaper setting actually changed.
+    pub fn set_page_wallpaper_at(
+        &mut self,
+        idx: usize,
+        path: Option<String>,
+        mode: PageWallpaperMode,
+        dim: u8,
+    ) -> bool {
+        if idx >= self.active_pages_len() {
+            return false;
+        }
+        let kind = self.device_kind;
+        let next_path = path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let next_mode = if next_path.is_some() && kind.has_touchscreen() {
+            Some(mode)
+        } else {
+            None
+        };
+        let next_dim = if next_path.is_some() {
+            let clamped = dim.min(80);
+            if clamped == 0 { None } else { Some(clamped) }
+        } else {
+            None
+        };
+
+        let Some(pg) = self.active_page_mut(idx) else {
+            return false;
+        };
+        if pg.wallpaper_path == next_path
+            && pg.wallpaper_mode == next_mode
+            && pg.wallpaper_dim == next_dim
+        {
+            return false;
+        }
+        pg.wallpaper_path = next_path;
+        pg.wallpaper_mode = next_mode;
+        pg.wallpaper_dim = next_dim;
         true
     }
 
@@ -2112,5 +2245,52 @@ mod tests {
         store.reset_startup_pages();
         assert_eq!(store.profiles[0].current_page_idx, 0);
         assert_eq!(store.profiles[0].active_page_idx(), 0);
+    }
+
+    #[test]
+    fn page_wallpaper_settings_precedence_and_device_clamping() {
+        let mut plus = Profile::new_for_device("Plus", DeviceKind::StreamDeckPlus);
+        assert!(plus.set_page_wallpaper_at(
+            0,
+            Some("/tmp/wall.gif".to_string()),
+            PageWallpaperMode::GridAndTouchStrip,
+            35
+        ));
+        let (path, mode, dim) = plus.active_page_wallpaper(0);
+        assert_eq!(path.as_deref(), Some("/tmp/wall.gif"));
+        assert_eq!(mode, PageWallpaperMode::GridAndTouchStrip);
+        assert_eq!(dim, 35);
+        assert!(plus.pages[0].uses_page_wallpaper_on_touch_strip(DeviceKind::StreamDeckPlus));
+
+        // Explicit Touch Strip bg_color overrides the page wallpaper's touch strip slice
+        let ts = plus.pages[0].get_or_create_touchscreen();
+        ts.appearance.bg_color = Some("#102030".to_string());
+        if let Some(st) = ts.states.first_mut() {
+            st.bg_color = Some("#102030".to_string());
+        }
+        assert!(plus.pages[0].has_explicit_touch_strip_backdrop());
+        assert!(!plus.pages[0].uses_page_wallpaper_on_touch_strip(DeviceKind::StreamDeckPlus));
+
+        // GridOnly mode keeps touch strip independent even without an explicit strip backdrop
+        plus.pages[0].touchscreen_action = None;
+        assert!(plus.set_page_wallpaper_at(
+            0,
+            Some("/tmp/wall.gif".to_string()),
+            PageWallpaperMode::GridOnly,
+            99 // clamped to 80
+        ));
+        assert_eq!(plus.active_page_wallpaper(0).2, 80);
+        assert!(!plus.pages[0].uses_page_wallpaper_on_touch_strip(DeviceKind::StreamDeckPlus));
+
+        // Non-touchscreen deck (MK.2) strictly resolves to GridOnly and never uses touch strip
+        let mut mk2 = Profile::new_for_device("MK2", DeviceKind::StreamDeckMK2);
+        assert!(mk2.set_page_wallpaper_at(
+            0,
+            Some("/tmp/wall.png".to_string()),
+            PageWallpaperMode::GridAndTouchStrip,
+            20
+        ));
+        assert_eq!(mk2.active_page_wallpaper(0).1, PageWallpaperMode::GridOnly);
+        assert!(!mk2.pages[0].uses_page_wallpaper_on_touch_strip(DeviceKind::StreamDeckMK2));
     }
 }

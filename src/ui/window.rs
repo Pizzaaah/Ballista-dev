@@ -6617,11 +6617,25 @@ impl MainWindow {
                             toast_pctx(&format!("Pasted \"{src_name}\" onto {dst_name}"));
                         }
                         PageContextCommand::Configure => {
-                            let (expected_prof_id, expected_folder_ids, in_folder, cur_name) = {
+                            let (
+                                expected_prof_id,
+                                expected_folder_ids,
+                                in_folder,
+                                dev_kind,
+                                cur_name,
+                                cur_wp_path,
+                                cur_wp_mode,
+                                cur_wp_dim,
+                                has_touch_override,
+                            ) = {
                                 let p = prof_pctx.borrow();
                                 if page_idx >= p.active_pages_len() {
                                     return;
                                 }
+                                let (wp_path, wp_mode, wp_dim) = p.active_page_wallpaper(page_idx);
+                                let touch_ov = p
+                                    .active_page_ref(page_idx)
+                                    .is_some_and(|pg| pg.has_explicit_touch_strip_backdrop());
                                 (
                                     p.id.clone(),
                                     p.folder_stack
@@ -6629,7 +6643,12 @@ impl MainWindow {
                                         .map(|(fid, _)| fid.clone())
                                         .collect::<Vec<_>>(),
                                     p.is_in_folder(),
+                                    p.device_kind,
                                     p.active_page_custom_name(page_idx).unwrap_or_default(),
+                                    wp_path,
+                                    wp_mode,
+                                    wp_dim,
+                                    touch_ov,
                                 )
                             };
 
@@ -6638,6 +6657,7 @@ impl MainWindow {
                             let active_by_dev_cfg = active_by_dev_pctx.clone();
                             let canvas_cfg = canvas_pctx.clone();
                             let insp_cfg = insp_pctx.clone();
+                            let hw_cfg = hw_pctx.clone();
                             let nh_cfg = nh_pctx.clone();
                             let devs_cfg = devs_pctx.clone();
                             let act_cfg = act_pctx.clone();
@@ -6647,13 +6667,19 @@ impl MainWindow {
 
                             show_configure_page_dialog(
                                 &win_pctx,
+                                dev_kind,
                                 page_idx,
                                 in_folder,
                                 &cur_name,
-                                move |new_name| {
+                                cur_wp_path,
+                                cur_wp_mode,
+                                cur_wp_dim,
+                                has_touch_override,
+                                move |res| {
                                     let clamped_name: String =
-                                        new_name.trim().chars().take(32).collect();
-                                    let (name_changed, final_name) = {
+                                        res.name.trim().chars().take(32).collect();
+                                    let cleared_wp = res.wallpaper_path.is_none();
+                                    let (name_changed, wp_changed, is_active_page, final_name) = {
                                         let mut p = prof_cfg.borrow_mut();
                                         let cur_folders: Vec<String> = p
                                             .folder_stack
@@ -6666,10 +6692,17 @@ impl MainWindow {
                                         {
                                             return;
                                         }
-                                        let changed = p.rename_page_at(page_idx, &clamped_name);
-                                        (changed, p.active_page_display_name(page_idx))
+                                        let nc = p.rename_page_at(page_idx, &clamped_name);
+                                        let wc = p.set_page_wallpaper_at(
+                                            page_idx,
+                                            res.wallpaper_path,
+                                            res.wallpaper_mode,
+                                            res.wallpaper_dim,
+                                        );
+                                        let active_pg = p.active_page_idx() == page_idx;
+                                        (nc, wc, active_pg, p.active_page_display_name(page_idx))
                                     };
-                                    if !name_changed {
+                                    if !name_changed && !wp_changed {
                                         return;
                                     }
                                     let dkey = {
@@ -6690,24 +6723,48 @@ impl MainWindow {
                                         canvas_cfg.render_profile_page(&p);
                                         canvas_cfg.refresh_page_metadata(&p);
                                         insp_cfg.sync_page_header(&p);
+                                        if is_active_page && (wp_changed || p.device_kind.has_info_screen()) {
+                                            Self::sync_hardware(
+                                                &devs_cfg,
+                                                *act_cfg.borrow(),
+                                                &hw_cfg,
+                                                &p,
+                                            );
+                                        }
                                         dkey
                                     };
                                     persist_cfg();
-                                    sync_deck_control_after_page_change(
-                                        &dkey,
-                                        &prof_cfg,
-                                        &profs_cfg,
-                                        &active_by_dev_cfg,
-                                        &devs_cfg,
-                                        &insp_cfg,
-                                        &nh_cfg,
-                                        &disp_cfg,
-                                        &persist_cfg,
-                                    );
-                                    toast_cfg(&format!(
-                                        "Page {} renamed to \"{final_name}\"",
-                                        page_idx + 1
-                                    ));
+                                    if name_changed {
+                                        sync_deck_control_after_page_change(
+                                            &dkey,
+                                            &prof_cfg,
+                                            &profs_cfg,
+                                            &active_by_dev_cfg,
+                                            &devs_cfg,
+                                            &insp_cfg,
+                                            &nh_cfg,
+                                            &disp_cfg,
+                                            &persist_cfg,
+                                        );
+                                    }
+                                    let msg = match (name_changed, wp_changed) {
+                                        (true, true) => format!(
+                                            "Updated Page {} (\"{final_name}\") and wallpaper",
+                                            page_idx + 1
+                                        ),
+                                        (true, false) => format!(
+                                            "Page {} renamed to \"{final_name}\"",
+                                            page_idx + 1
+                                        ),
+                                        (false, true) if cleared_wp => {
+                                            format!("Page {} wallpaper cleared", page_idx + 1)
+                                        }
+                                        (false, true) => {
+                                            format!("Page {} wallpaper updated", page_idx + 1)
+                                        }
+                                        (false, false) => return,
+                                    };
+                                    toast_cfg(&msg);
                                 },
                             );
                         }
@@ -9181,11 +9238,24 @@ fn sync_device_runtime(
     }
 }
 
-fn show_configure_page_dialog<F: Fn(String) + 'static>(
-    parent: &impl IsA<gtk::Widget>,
+struct ConfigurePageResult {
+    name: String,
+    wallpaper_path: Option<String>,
+    wallpaper_mode: crate::models::PageWallpaperMode,
+    wallpaper_dim: u8,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_configure_page_dialog<F: Fn(ConfigurePageResult) + 'static>(
+    parent: &adw::ApplicationWindow,
+    kind: DeviceKind,
     page_idx: usize,
     in_folder: bool,
     current_name: &str,
+    current_wallpaper: Option<String>,
+    current_mode: crate::models::PageWallpaperMode,
+    current_dim: u8,
+    has_touch_strip_override: bool,
     on_save: F,
 ) {
     let page_num = page_idx + 1;
@@ -9197,7 +9267,7 @@ fn show_configure_page_dialog<F: Fn(String) + 'static>(
 
     let dialog = adw::Dialog::builder()
         .title(&heading_text)
-        .content_width(400)
+        .content_width(450)
         .build();
 
     let root = gtk::Box::new(Orientation::Vertical, 14);
@@ -9221,7 +9291,7 @@ fn show_configure_page_dialog<F: Fn(String) + 'static>(
     header_row.append(&close_btn);
     root.append(&header_row);
 
-    // Settings Group: Page Name
+    // Settings Group 1: Page Name
     let group = adw::PreferencesGroup::new();
 
     let name_row = adw::EntryRow::builder()
@@ -9258,6 +9328,304 @@ fn show_configure_page_dialog<F: Fn(String) + 'static>(
     hint.set_margin_start(4);
     root.append(&hint);
 
+    // Pending wallpaper state (applied transactionally on Save)
+    let pending_wp_path: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(current_wallpaper));
+    let pending_wp_mode: Rc<Cell<crate::models::PageWallpaperMode>> =
+        Rc::new(Cell::new(if kind.has_touchscreen() {
+            current_mode
+        } else {
+            crate::models::PageWallpaperMode::GridOnly
+        }));
+    let pending_wp_dim: Rc<Cell<u8>> = Rc::new(Cell::new(current_dim.min(80)));
+
+    // Settings Group 2: Page Wallpaper (visual decks only; hidden on Stream Deck Pedal)
+    if kind.is_visual() {
+        let wp_group = adw::PreferencesGroup::builder()
+            .title("Page Wallpaper")
+            .build();
+
+        let preview_pic = gtk::Picture::new();
+        preview_pic.set_can_shrink(true);
+        preview_pic.set_content_fit(gtk::ContentFit::Contain);
+        preview_pic.set_halign(gtk::Align::Center);
+        preview_pic.set_visible(false);
+
+        let preview_wrap = gtk::Box::new(Orientation::Vertical, 0);
+        preview_wrap.set_halign(gtk::Align::Center);
+        preview_wrap.set_margin_top(2);
+        preview_wrap.set_margin_bottom(2);
+        preview_wrap.append(&preview_pic);
+
+        let wp_file_row = adw::ActionRow::builder()
+            .title("Wallpaper Image")
+            .subtitle("None (default black)")
+            .build();
+
+        let choose_btn = gtk::Button::with_label("Choose…");
+        choose_btn.set_valign(gtk::Align::Center);
+
+        let clear_btn = gtk::Button::from_icon_name("user-trash-symbolic");
+        clear_btn.add_css_class("flat");
+        clear_btn.set_valign(gtk::Align::Center);
+        clear_btn.set_tooltip_text(Some("Clear page wallpaper"));
+
+        let file_btn_box = gtk::Box::new(Orientation::Horizontal, 6);
+        file_btn_box.set_valign(gtk::Align::Center);
+        file_btn_box.append(&choose_btn);
+        file_btn_box.append(&clear_btn);
+        wp_file_row.add_suffix(&file_btn_box);
+
+        // Optional Coverage ComboRow (Stream Deck + & Stream Deck + XL only)
+        let coverage_row_opt = if kind.has_touchscreen() {
+            let model = gtk::StringList::new(&["Buttons + Touch Strip", "Buttons Only"]);
+            let crow = adw::ComboRow::builder()
+                .title("Coverage")
+                .model(&model)
+                .build();
+            crow.set_selected(match pending_wp_mode.get() {
+                crate::models::PageWallpaperMode::GridAndTouchStrip => 0,
+                crate::models::PageWallpaperMode::GridOnly => 1,
+            });
+            wp_group.add(&crow);
+            Some(crow)
+        } else {
+            None
+        };
+
+        wp_group.add(&wp_file_row);
+
+        // Background Dim slider (0%..80%)
+        let dim_row = adw::ActionRow::builder()
+            .title("Background Dim")
+            .subtitle("Darken wallpaper behind keys for better text legibility")
+            .build();
+
+        let dim_adj = gtk::Adjustment::new(
+            pending_wp_dim.get() as f64,
+            0.0,
+            80.0,
+            5.0,
+            10.0,
+            0.0,
+        );
+        let dim_scale = gtk::Scale::new(Orientation::Horizontal, Some(&dim_adj));
+        dim_scale.set_draw_value(false);
+        dim_scale.set_size_request(130, -1);
+        dim_scale.set_valign(gtk::Align::Center);
+
+        let dim_lbl = gtk::Label::new(Some(&format!("{}%", pending_wp_dim.get())));
+        dim_lbl.add_css_class("dim-label");
+        dim_lbl.add_css_class("caption");
+        dim_lbl.set_width_chars(4);
+        dim_lbl.set_xalign(1.0);
+        dim_lbl.set_valign(gtk::Align::Center);
+
+        let dim_box = gtk::Box::new(Orientation::Horizontal, 6);
+        dim_box.set_valign(gtk::Align::Center);
+        dim_box.append(&dim_scale);
+        dim_box.append(&dim_lbl);
+        dim_row.add_suffix(&dim_box);
+        wp_group.add(&dim_row);
+
+        let dims_hint = gtk::Label::new(None);
+        dims_hint.add_css_class("dim-label");
+        dims_hint.add_css_class("caption");
+        dims_hint.set_xalign(0.0);
+        dims_hint.set_wrap(true);
+        dims_hint.set_margin_start(4);
+
+        let refresh_wp_ui: Rc<dyn Fn()> = {
+            let wp_path_r = pending_wp_path.clone();
+            let wp_mode_r = pending_wp_mode.clone();
+            let wp_dim_r = pending_wp_dim.clone();
+            let file_row_r = wp_file_row.clone();
+            let clear_r = clear_btn.clone();
+            let dim_row_r = dim_row.clone();
+            let dim_lbl_r = dim_lbl.clone();
+            let prev_pic_r = preview_pic.clone();
+            let prev_wrap_r = preview_wrap.clone();
+            let dims_hint_r = dims_hint.clone();
+            let cov_row_r = coverage_row_opt.clone();
+
+            Rc::new(move || {
+                let mode = wp_mode_r.get();
+                let dim = wp_dim_r.get();
+                let path_opt = wp_path_r.borrow().clone();
+
+                if let Some(ref crow) = cov_row_r {
+                    let sub = match mode {
+                        crate::models::PageWallpaperMode::GridAndTouchStrip => {
+                            "Spans the button grid and Touch Strip as one image"
+                        }
+                        crate::models::PageWallpaperMode::GridOnly => {
+                            "Spans the button grid only (Touch Strip stays independent)"
+                        }
+                    };
+                    crow.set_subtitle(sub);
+                }
+
+                let mut hint_lines: Vec<String> = Vec::new();
+                if let Some(layout) = crate::core::animation::DeckWallpaperLayout::for_device(kind, mode) {
+                    let (w1, h1, w2, h2) = layout.recommended_dimensions();
+                    let scope = match (kind.has_touchscreen(), mode) {
+                        (true, crate::models::PageWallpaperMode::GridAndTouchStrip) => {
+                            "Buttons + Touch Strip"
+                        }
+                        _ => "Button Grid",
+                    };
+                    hint_lines.push(format!(
+                        "{scope} — Recommended: {w1}×{h1} px (2×: {w2}×{h2}) • PNG, JPEG, GIF, WebP"
+                    ));
+                }
+                if kind.has_touchscreen()
+                    && mode == crate::models::PageWallpaperMode::GridAndTouchStrip
+                    && has_touch_strip_override
+                {
+                    hint_lines.push(
+                        "Note: This page has a custom Touch Strip background/wallpaper that overrides the Touch Strip area."
+                            .to_string(),
+                    );
+                }
+                dims_hint_r.set_text(&hint_lines.join("\n"));
+
+                dim_lbl_r.set_text(&format!("{dim}%"));
+
+                if let Some(ref p) = path_opt {
+                    let fname = std::path::Path::new(p)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(p.as_str());
+                    let is_anim = crate::core::animation::GifAnimation::may_be_animated(p)
+                        && crate::core::animation::GifAnimation::is_animated_media(p);
+                    let subtitle = if !std::path::Path::new(p).exists() {
+                        format!("{fname} (file missing)")
+                    } else if is_anim {
+                        format!("{fname} • Animated")
+                    } else {
+                        fname.to_string()
+                    };
+                    file_row_r.set_subtitle(&subtitle);
+                    clear_r.set_sensitive(true);
+                    dim_row_r.set_sensitive(true);
+
+                    if let Some((rgba, pw, ph)) =
+                        crate::core::animation::render_page_wallpaper_preview_rgba(
+                            p, kind, mode, dim, 380, 150,
+                        )
+                    {
+                        let bytes = glib::Bytes::from_owned(rgba);
+                        let tex = gtk::gdk::MemoryTexture::new(
+                            pw as i32,
+                            ph as i32,
+                            gtk::gdk::MemoryFormat::R8g8b8a8,
+                            &bytes,
+                            (pw * 4) as usize,
+                        );
+                        prev_pic_r.set_size_request(pw as i32, ph as i32);
+                        prev_pic_r.set_paintable(Some(&tex));
+                        prev_pic_r.set_visible(true);
+                        prev_wrap_r.set_visible(true);
+                    } else {
+                        prev_pic_r.set_visible(false);
+                        prev_wrap_r.set_visible(false);
+                    }
+                } else {
+                    file_row_r.set_subtitle("None (default black)");
+                    clear_r.set_sensitive(false);
+                    dim_row_r.set_sensitive(false);
+                    prev_pic_r.set_paintable(gtk::gdk::Paintable::NONE);
+                    prev_pic_r.set_visible(false);
+                    prev_wrap_r.set_visible(false);
+                }
+            })
+        };
+
+        refresh_wp_ui();
+
+        if let Some(ref crow) = coverage_row_opt {
+            let mode_c = pending_wp_mode.clone();
+            let refresh_c = refresh_wp_ui.clone();
+            crow.connect_selected_notify(move |row| {
+                let m = if row.selected() == 0 {
+                    crate::models::PageWallpaperMode::GridAndTouchStrip
+                } else {
+                    crate::models::PageWallpaperMode::GridOnly
+                };
+                mode_c.set(m);
+                refresh_c();
+            });
+        }
+
+        {
+            let dim_c = pending_wp_dim.clone();
+            let refresh_c = refresh_wp_ui.clone();
+            dim_adj.connect_value_changed(move |adj| {
+                let v = (adj.value().round() as u8).min(80);
+                if dim_c.get() != v {
+                    dim_c.set(v);
+                    refresh_c();
+                }
+            });
+        }
+
+        {
+            let wp_c = pending_wp_path.clone();
+            let refresh_c = refresh_wp_ui.clone();
+            clear_btn.connect_clicked(move |_| {
+                *wp_c.borrow_mut() = None;
+                refresh_c();
+            });
+        }
+
+        {
+            let parent_pick = parent.clone();
+            let wp_c = pending_wp_path.clone();
+            let refresh_c = refresh_wp_ui.clone();
+            choose_btn.connect_clicked(move |_| {
+                let fd = gtk::FileDialog::builder()
+                    .title("Choose Page Wallpaper")
+                    .build();
+                let filter = gtk::FileFilter::new();
+                filter.set_name(Some(
+                    "Wallpaper Images & GIFs (*.png, *.jpg, *.jpeg, *.gif, *.webp, *.bmp)",
+                ));
+                filter.add_mime_type("image/png");
+                filter.add_mime_type("image/apng");
+                filter.add_mime_type("image/jpeg");
+                filter.add_mime_type("image/gif");
+                filter.add_mime_type("image/webp");
+                filter.add_mime_type("image/bmp");
+                filter.add_pattern("*.png");
+                filter.add_pattern("*.apng");
+                filter.add_pattern("*.jpg");
+                filter.add_pattern("*.jpeg");
+                filter.add_pattern("*.gif");
+                filter.add_pattern("*.webp");
+                filter.add_pattern("*.bmp");
+                let filters = gio::ListStore::new::<gtk::FileFilter>();
+                filters.append(&filter);
+                fd.set_filters(Some(&filters));
+
+                let wp_done = wp_c.clone();
+                let refresh_done = refresh_c.clone();
+                fd.open(Some(&parent_pick), gio::Cancellable::NONE, move |res| {
+                    if let Ok(file) = res {
+                        if let Some(path) = file.path() {
+                            let raw_str = path.to_string_lossy().to_string();
+                            let resolved = resolve_possible_ellipsis_path(&raw_str);
+                            *wp_done.borrow_mut() = Some(resolved);
+                            refresh_done();
+                        }
+                    }
+                });
+            });
+        }
+
+        root.append(&wp_group);
+        root.append(&preview_wrap);
+        root.append(&dims_hint);
+    }
+
     // Footer Actions
     let footer = gtk::Box::new(Orientation::Horizontal, 8);
     footer.set_halign(gtk::Align::End);
@@ -9275,12 +9643,20 @@ fn show_configure_page_dialog<F: Fn(String) + 'static>(
     let on_save_rc = Rc::new(on_save);
     let do_save: Rc<dyn Fn()> = {
         let name_s = name_row.clone();
+        let wp_s = pending_wp_path.clone();
+        let mode_s = pending_wp_mode.clone();
+        let dim_s = pending_wp_dim.clone();
         let dlg_s = dialog.clone();
         let cb_s = on_save_rc.clone();
         Rc::new(move || {
-            let name = name_s.text().to_string();
+            let result = ConfigurePageResult {
+                name: name_s.text().to_string(),
+                wallpaper_path: wp_s.borrow().clone(),
+                wallpaper_mode: mode_s.get(),
+                wallpaper_dim: dim_s.get(),
+            };
             dlg_s.close();
-            cb_s(name);
+            cb_s(result);
         })
     };
 

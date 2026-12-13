@@ -1,4 +1,4 @@
-use crate::models::{DeviceKind, KeyImageFormat};
+use crate::models::{DeviceKind, KeyImageFormat, PageWallpaperMode};
 use image::codecs::gif::GifDecoder;
 use image::codecs::png::PngDecoder;
 use image::codecs::webp::WebPDecoder;
@@ -365,6 +365,360 @@ impl GifAnimation {
 
         Some(frames)
     }
+}
+
+// ========================= Page Wallpaper Slicing (Static + Animated) =========================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WallpaperRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Bezel-compensated virtual canvas geometry for slicing a single page wallpaper across
+/// every LCD key (and optionally the Touch Strip on Stream Deck + / Stream Deck + XL).
+#[derive(Debug, Clone)]
+pub struct DeckWallpaperLayout {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub mode: PageWallpaperMode,
+    pub canvas_w: u32,
+    pub canvas_h: u32,
+    pub key_w: u32,
+    pub key_h: u32,
+    pub key_rects: Vec<WallpaperRect>,
+    pub touch_rect: Option<WallpaperRect>,
+    pub touch_native: Option<(u32, u32)>,
+}
+
+impl DeckWallpaperLayout {
+    pub fn for_device(kind: DeviceKind, requested_mode: PageWallpaperMode) -> Option<Self> {
+        if !kind.is_visual() {
+            return None;
+        }
+        let (key_w, key_h) = kind.key_image_size()?;
+        let (rows, cols) = kind.grid_dimensions();
+        let mode = if kind.has_touchscreen() {
+            requested_mode
+        } else {
+            PageWallpaperMode::GridOnly
+        };
+
+        let (cell_w, cell_h, gap_x, gap_y, canvas_w, grid_h, strip_gap, touch_native) = match kind {
+            DeviceKind::StreamDeckPlus => {
+                // 4 * 182 + 3 * 24 = 800 (exact native Touch Strip width); 2 * 182 + 24 = 388
+                (182u32, 182u32, 24u32, 24u32, 800u32, 388u32, 32u32, kind.touchscreen_size())
+            }
+            DeviceKind::StreamDeckPlusXL => {
+                // 9 * 120 + 8 * 15 = 1200 (exact native Touch Strip width); 4 * 120 + 3 * 15 = 525
+                (120u32, 120u32, 15u32, 15u32, 1200u32, 525u32, 25u32, kind.touchscreen_size())
+            }
+            _ => {
+                let gap = match kind {
+                    DeviceKind::StreamDeckStudio => ((key_w as f64) * 0.12).round() as u32,
+                    _ => ((key_w as f64) * 0.14).round() as u32,
+                }
+                .max(4);
+                let cw = cols as u32 * key_w + (cols as u32).saturating_sub(1) * gap;
+                let gh = rows as u32 * key_h + (rows as u32).saturating_sub(1) * gap;
+                (key_w, key_h, gap, gap, cw, gh, 0u32, None)
+            }
+        };
+
+        let mut key_rects = Vec::with_capacity(rows * cols);
+        for r in 0..rows {
+            for c in 0..cols {
+                key_rects.push(WallpaperRect {
+                    x: c as u32 * (cell_w + gap_x),
+                    y: r as u32 * (cell_h + gap_y),
+                    w: cell_w,
+                    h: cell_h,
+                });
+            }
+        }
+
+        let (canvas_h, touch_rect, active_touch_native) = match (mode, touch_native) {
+            (PageWallpaperMode::GridAndTouchStrip, Some((tw, th))) => {
+                let ty = grid_h + strip_gap;
+                (
+                    ty + th,
+                    Some(WallpaperRect {
+                        x: 0,
+                        y: ty,
+                        w: canvas_w,
+                        h: th,
+                    }),
+                    Some((tw, th)),
+                )
+            }
+            _ => (grid_h, None, None),
+        };
+
+        Some(Self {
+            mode,
+            canvas_w,
+            canvas_h,
+            key_w,
+            key_h,
+            key_rects,
+            touch_rect,
+            touch_native: active_touch_native,
+        })
+    }
+
+    /// Returns `(1x_w, 1x_h, 2x_w, 2x_h)` recommended creator dimensions for the Configure Page hint.
+    pub fn recommended_dimensions(&self) -> (u32, u32, u32, u32) {
+        (
+            self.canvas_w,
+            self.canvas_h,
+            self.canvas_w * 2,
+            self.canvas_h * 2,
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SlicedDeckWallpaperFrame {
+    pub keys: Vec<RgbImage>,
+    pub touch_strip: Option<RgbImage>,
+    pub delay_ms: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct AnimatedDeckWallpaper {
+    pub frames: Vec<SlicedDeckWallpaperFrame>,
+}
+
+/// Center-crops (`Cover`) an RGBA image to `(dst_w, dst_h)` without stretching, composites
+/// alpha over pure black, and applies an optional `dim_pct` (`0..=80`) darkening pass.
+fn scale_cover_rgba_to_rgb_dimmed(
+    src: &RgbaImage,
+    dst_w: u32,
+    dst_h: u32,
+    dim_pct: u8,
+    filter: image::imageops::FilterType,
+) -> RgbImage {
+    let (sw, sh) = src.dimensions();
+    if sw == 0 || sh == 0 || dst_w == 0 || dst_h == 0 {
+        return RgbImage::new(dst_w.max(1), dst_h.max(1));
+    }
+
+    let src_aspect = sw as f64 / sh as f64;
+    let dst_aspect = dst_w as f64 / dst_h as f64;
+    let (crop_x, crop_y, crop_w, crop_h) = if src_aspect > dst_aspect {
+        let cw = ((sh as f64 * dst_aspect).round() as u32).clamp(1, sw);
+        ((sw - cw) / 2, 0, cw, sh)
+    } else {
+        let ch = ((sw as f64 / dst_aspect).round() as u32).clamp(1, sh);
+        (0, (sh - ch) / 2, sw, ch)
+    };
+
+    let cropped = image::imageops::crop_imm(src, crop_x, crop_y, crop_w, crop_h).to_image();
+    let resized = if crop_w == dst_w && crop_h == dst_h {
+        cropped
+    } else {
+        image::imageops::resize(&cropped, dst_w, dst_h, filter)
+    };
+
+    let brightness = (100u32).saturating_sub(dim_pct.min(80) as u32);
+    let raw = resized.as_raw();
+    let mut rgb = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 3);
+    for px in raw.chunks_exact(4) {
+        let a = px[3] as u32;
+        if a == 0 {
+            rgb.push(0);
+            rgb.push(0);
+            rgb.push(0);
+        } else if a == 255 && brightness == 100 {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        } else {
+            // Combine alpha-over-black and dim scaling cleanly in integer math
+            let factor = a * brightness; // max 255 * 100 = 25500
+            rgb.push(((px[0] as u32 * factor + 12750) / 25500) as u8);
+            rgb.push(((px[1] as u32 * factor + 12750) / 25500) as u8);
+            rgb.push(((px[2] as u32 * factor + 12750) / 25500) as u8);
+        }
+    }
+    RgbImage::from_raw(dst_w, dst_h, rgb).unwrap_or_else(|| RgbImage::new(dst_w, dst_h))
+}
+
+fn slice_canvas_rgb(
+    canvas: &RgbImage,
+    layout: &DeckWallpaperLayout,
+    delay_ms: u32,
+    filter: image::imageops::FilterType,
+) -> SlicedDeckWallpaperFrame {
+    let mut keys = Vec::with_capacity(layout.key_rects.len());
+    for rect in &layout.key_rects {
+        let sub = image::imageops::crop_imm(canvas, rect.x, rect.y, rect.w, rect.h).to_image();
+        if rect.w == layout.key_w && rect.h == layout.key_h {
+            keys.push(sub);
+        } else {
+            keys.push(image::imageops::resize(
+                &sub,
+                layout.key_w,
+                layout.key_h,
+                filter,
+            ));
+        }
+    }
+
+    let touch_strip = match (layout.touch_rect, layout.touch_native) {
+        (Some(tr), Some((tw, th))) => {
+            let sub = image::imageops::crop_imm(canvas, tr.x, tr.y, tr.w, tr.h).to_image();
+            if tr.w == tw && tr.h == th {
+                Some(sub)
+            } else {
+                Some(image::imageops::resize(&sub, tw, th, filter))
+            }
+        }
+        _ => None,
+    };
+
+    SlicedDeckWallpaperFrame {
+        keys,
+        touch_strip,
+        delay_ms,
+    }
+}
+
+/// Loads a static image (PNG, JPEG, static WebP, BMP, or single-frame GIF) and slices it
+/// into per-key RGB tiles (+ optional Touch Strip RGB slice on SD+ / SD+ XL).
+pub fn load_static_page_wallpaper(
+    path: &str,
+    kind: DeviceKind,
+    mode: PageWallpaperMode,
+    dim_pct: u8,
+) -> Option<SlicedDeckWallpaperFrame> {
+    if !Path::new(path).exists() {
+        return None;
+    }
+    let layout = DeckWallpaperLayout::for_device(kind, mode)?;
+    let rgba = image::open(path).ok()?.to_rgba8();
+    let canvas = scale_cover_rgba_to_rgb_dimmed(
+        &rgba,
+        layout.canvas_w,
+        layout.canvas_h,
+        dim_pct,
+        image::imageops::FilterType::Lanczos3,
+    );
+    Some(slice_canvas_rgb(
+        &canvas,
+        &layout,
+        0,
+        image::imageops::FilterType::Lanczos3,
+    ))
+}
+
+/// Loads an animated GIF/WebP/APNG page wallpaper into lockstep per-key (+ optional Touch Strip)
+/// frames with adaptive frame-rate & frame-count guardrails for large XL / + XL decks.
+pub fn load_animated_page_wallpaper(
+    path: &str,
+    kind: DeviceKind,
+    mode: PageWallpaperMode,
+    dim_pct: u8,
+) -> Option<AnimatedDeckWallpaper> {
+    let layout = DeckWallpaperLayout::for_device(kind, mode)?;
+    let large_deck = kind.total_keys() > 15;
+    let min_delay_ms = if large_deck { 70 } else { 40 };
+    let max_frames = if large_deck { 90 } else { 120 };
+
+    let raw_frames = decode_animated_frames(path, min_delay_ms)?;
+    let mut frames = Vec::with_capacity(raw_frames.len().min(max_frames));
+    for (rgba, delay_ms) in raw_frames.into_iter().take(max_frames) {
+        let canvas = scale_cover_rgba_to_rgb_dimmed(
+            &rgba,
+            layout.canvas_w,
+            layout.canvas_h,
+            dim_pct,
+            image::imageops::FilterType::Triangle,
+        );
+        frames.push(slice_canvas_rgb(
+            &canvas,
+            &layout,
+            delay_ms,
+            image::imageops::FilterType::Triangle,
+        ));
+    }
+    if frames.len() <= 1 {
+        return None;
+    }
+    Some(AnimatedDeckWallpaper { frames })
+}
+
+/// Renders a crisp RGBA8888 thumbnail preview of a page wallpaper matching the target deck's
+/// virtual canvas aspect ratio (for the Configure Page dialog preview).
+pub fn render_page_wallpaper_preview_rgba(
+    path: &str,
+    kind: DeviceKind,
+    mode: PageWallpaperMode,
+    dim_pct: u8,
+    max_w: u32,
+    max_h: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    if !Path::new(path).exists() || max_w == 0 || max_h == 0 {
+        return None;
+    }
+    let layout = DeckWallpaperLayout::for_device(kind, mode)?;
+    let scale = (max_w as f64 / layout.canvas_w as f64)
+        .min(max_h as f64 / layout.canvas_h as f64)
+        .min(1.0);
+    let pw = ((layout.canvas_w as f64 * scale).round() as u32).max(16);
+    let ph = ((layout.canvas_h as f64 * scale).round() as u32).max(16);
+
+    let rgba_src = image::open(path).ok()?.to_rgba8();
+    let rgb = scale_cover_rgba_to_rgb_dimmed(
+        &rgba_src,
+        pw,
+        ph,
+        dim_pct,
+        image::imageops::FilterType::Triangle,
+    );
+    Some((rgb_image_to_rounded_rgba(&rgb, 10.0), pw, ph))
+}
+
+/// Converts an `RgbImage` into straight RGBA8888 bytes with optional rounded-corner alpha masking
+/// (for GTK4 `MemoryTexture` rendering in Studio Canvas and Configure Page previews).
+pub fn rgb_image_to_rounded_rgba(rgb: &RgbImage, radius: f64) -> Vec<u8> {
+    let (w, h) = rgb.dimensions();
+    let src = rgb.as_raw();
+    let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for px in src.chunks_exact(3) {
+        out.push(px[0]);
+        out.push(px[1]);
+        out.push(px[2]);
+        out.push(255);
+    }
+    if radius > 0.0 && w > 0 && h > 0 {
+        let r = (radius as f32).min(w as f32 * 0.5).min(h as f32 * 0.5);
+        let r2 = r * r;
+        let wf = w as f32;
+        let hf = h as f32;
+        for y in 0..h {
+            let yf = y as f32 + 0.5;
+            if yf >= r && yf <= hf - r {
+                continue;
+            }
+            for x in 0..w {
+                let xf = x as f32 + 0.5;
+                let in_tl = xf < r && yf < r && (xf - r).powi(2) + (yf - r).powi(2) > r2;
+                let in_tr = xf > wf - r && yf < r && (xf - (wf - r)).powi(2) + (yf - r).powi(2) > r2;
+                let in_bl = xf < r && yf > hf - r && (xf - r).powi(2) + (yf - (hf - r)).powi(2) > r2;
+                let in_br = xf > wf - r && yf > hf - r && (xf - (wf - r)).powi(2) + (yf - (hf - r)).powi(2) > r2;
+                if in_tl || in_tr || in_bl || in_br {
+                    let off = ((y * w + x) * 4) as usize;
+                    out[off] = 0;
+                    out[off + 1] = 0;
+                    out[off + 2] = 0;
+                    out[off + 3] = 0;
+                }
+            }
+        }
+    }
+    out
 }
 
 // ========================= Host-Driven RGBA8888 Slot Transitions =========================
@@ -1530,6 +1884,174 @@ mod tests {
         .expect("load SD+ XL rgb frames");
         assert_eq!(rgb_xl.frames.len(), 2);
         assert_eq!(rgb_xl.frames[0].0.dimensions(), (1200, 100));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deck_wallpaper_layout_enforces_device_coverage_and_slices_static_and_animated_media() {
+        // 1. Stream Deck + supports both GridOnly (800x388) and GridAndTouchStrip (800x520)
+        let plus_grid = DeckWallpaperLayout::for_device(
+            DeviceKind::StreamDeckPlus,
+            PageWallpaperMode::GridOnly,
+        )
+        .expect("SD+ GridOnly layout");
+        assert_eq!((plus_grid.canvas_w, plus_grid.canvas_h), (800, 388));
+        assert_eq!(plus_grid.key_rects.len(), 8);
+        assert!(plus_grid.touch_rect.is_none());
+
+        let plus_full = DeckWallpaperLayout::for_device(
+            DeviceKind::StreamDeckPlus,
+            PageWallpaperMode::GridAndTouchStrip,
+        )
+        .expect("SD+ full layout");
+        assert_eq!((plus_full.canvas_w, plus_full.canvas_h), (800, 520));
+        assert_eq!(plus_full.key_rects.len(), 8);
+        assert_eq!(
+            plus_full.touch_rect,
+            Some(WallpaperRect {
+                x: 0,
+                y: 420,
+                w: 800,
+                h: 100
+            })
+        );
+
+        // 2. Stream Deck + XL supports both GridOnly (1200x525) and GridAndTouchStrip (1200x650)
+        let pxl_grid = DeckWallpaperLayout::for_device(
+            DeviceKind::StreamDeckPlusXL,
+            PageWallpaperMode::GridOnly,
+        )
+        .expect("SD+ XL GridOnly layout");
+        assert_eq!((pxl_grid.canvas_w, pxl_grid.canvas_h), (1200, 525));
+        assert_eq!(pxl_grid.key_rects.len(), 36);
+        assert!(pxl_grid.touch_rect.is_none());
+
+        let pxl_full = DeckWallpaperLayout::for_device(
+            DeviceKind::StreamDeckPlusXL,
+            PageWallpaperMode::GridAndTouchStrip,
+        )
+        .expect("SD+ XL full layout");
+        assert_eq!((pxl_full.canvas_w, pxl_full.canvas_h), (1200, 650));
+        assert_eq!(pxl_full.key_rects.len(), 36);
+        assert_eq!(
+            pxl_full.touch_rect,
+            Some(WallpaperRect {
+                x: 0,
+                y: 550,
+                w: 1200,
+                h: 100
+            })
+        );
+
+        // 3. All other visual devices strictly clamp to GridOnly with no touch strip rect
+        for kind in [
+            DeviceKind::StreamDeckMini,
+            DeviceKind::StreamDeckOriginal,
+            DeviceKind::StreamDeckMK2,
+            DeviceKind::StreamDeckXL,
+            DeviceKind::StreamDeckNeo,
+            DeviceKind::StreamDeckStudio,
+        ] {
+            let layout = DeckWallpaperLayout::for_device(kind, PageWallpaperMode::GridAndTouchStrip)
+                .expect("visual layout");
+            assert_eq!(layout.mode, PageWallpaperMode::GridOnly);
+            assert!(layout.touch_rect.is_none());
+            assert_eq!(layout.key_rects.len(), kind.total_keys());
+            for r in &layout.key_rects {
+                assert!(r.x + r.w <= layout.canvas_w);
+                assert!(r.y + r.h <= layout.canvas_h);
+            }
+        }
+        assert!(DeckWallpaperLayout::for_device(
+            DeviceKind::StreamDeckPedal,
+            PageWallpaperMode::GridAndTouchStrip
+        )
+        .is_none());
+
+        // 4. Static PNG & JPEG slicing + dim scaling + animated GIF lockstep slicing
+        let dir = std::env::temp_dir().join(format!(
+            "ballista_page_wp_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Create a 2-tone test PNG: top half bright red (200, 0, 0), bottom half bright blue (0, 0, 200)
+        let png_path = dir.join("wall.png");
+        let mut img = RgbaImage::new(80, 52);
+        for y in 0..52 {
+            let px = if y < 26 {
+                image::Rgba([200, 0, 0, 255])
+            } else {
+                image::Rgba([0, 0, 200, 255])
+            };
+            for x in 0..80 {
+                img.put_pixel(x, y, px);
+            }
+        }
+        img.save(&png_path).expect("save png");
+        let png_str = png_path.to_string_lossy().to_string();
+
+        let sliced = load_static_page_wallpaper(
+            &png_str,
+            DeviceKind::StreamDeckPlus,
+            PageWallpaperMode::GridAndTouchStrip,
+            50,
+        )
+        .expect("slice SD+ full PNG");
+        assert_eq!(sliced.keys.len(), 8);
+        assert_eq!(sliced.keys[0].dimensions(), (120, 120));
+        // Top row should be dimmed red (~100, 0, 0); touch strip at bottom should be dimmed blue (~0, 0, 100)
+        let top_px = sliced.keys[0].get_pixel(60, 60).0;
+        assert!((top_px[0] as i32 - 100).abs() <= 4 && top_px[2] <= 4);
+        let strip = sliced.touch_strip.expect("touch strip slice present");
+        assert_eq!(strip.dimensions(), (800, 100));
+        let strip_px = strip.get_pixel(400, 50).0;
+        assert!(strip_px[0] <= 4 && (strip_px[2] as i32 - 100).abs() <= 4);
+
+        let sliced_grid_only = load_static_page_wallpaper(
+            &png_str,
+            DeviceKind::StreamDeckPlus,
+            PageWallpaperMode::GridOnly,
+            0,
+        )
+        .expect("slice SD+ grid only");
+        assert!(sliced_grid_only.touch_strip.is_none());
+
+        // Animated 2-frame GIF test
+        let gif_path = dir.join("anim.gif");
+        {
+            use image::codecs::gif::{GifEncoder, Repeat};
+            let file = std::fs::File::create(&gif_path).expect("create gif");
+            let mut enc = GifEncoder::new(file);
+            enc.set_repeat(Repeat::Infinite).expect("repeat");
+            let f1 = image::Frame::from_parts(
+                RgbaImage::from_pixel(16, 10, image::Rgba([0, 200, 0, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(60, 1),
+            );
+            let f2 = image::Frame::from_parts(
+                RgbaImage::from_pixel(16, 10, image::Rgba([200, 200, 0, 255])),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(60, 1),
+            );
+            enc.encode_frame(f1).expect("gif f1");
+            enc.encode_frame(f2).expect("gif f2");
+        }
+        let gif_str = gif_path.to_string_lossy().to_string();
+        let anim = load_animated_page_wallpaper(
+            &gif_str,
+            DeviceKind::StreamDeckPlus,
+            PageWallpaperMode::GridAndTouchStrip,
+            0,
+        )
+        .expect("load animated page wp");
+        assert_eq!(anim.frames.len(), 2);
+        assert_eq!(anim.frames[0].keys.len(), 8);
+        assert!(anim.frames[0].touch_strip.is_some());
+        assert!(anim.frames[0].delay_ms >= 40);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

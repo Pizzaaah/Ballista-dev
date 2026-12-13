@@ -813,6 +813,7 @@ pub struct Canvas {
     pub key_label_states: Rc<RefCell<Vec<Rc<RefCell<KeyLabelSlotState>>>>>,
     pub marquee_timer: Rc<RefCell<Option<glib::SourceId>>>,
     pub key_icons: Rc<RefCell<Vec<Picture>>>,
+    pub key_wallpaper_pics: Rc<RefCell<Vec<Picture>>>,
     pub touch_segments: Rc<RefCell<Vec<Box>>>,
     pub touch_native_canvases: Rc<RefCell<Vec<DrawingArea>>>,
     pub touch_labels: Rc<RefCell<Vec<DrawingArea>>>,
@@ -865,6 +866,8 @@ pub struct Canvas {
     touch_live_guards: Rc<RefCell<Vec<Option<LiveFrameGuard>>>>,
     last_rendered_page_key: Rc<RefCell<String>>,
     pub touch_wallpaper_sig: Rc<RefCell<Option<String>>>,
+    pub page_wallpaper_sig: Rc<RefCell<Option<String>>>,
+    page_wallpaper_timer: Rc<RefCell<Option<glib::SourceId>>>,
     pub page_pill_box: Box,
     pub page_chips_box: Box,
     pub page_chips: Rc<RefCell<Vec<Button>>>,
@@ -1010,6 +1013,7 @@ impl Canvas {
             key_label_states: Rc::new(RefCell::new(Vec::new())),
             marquee_timer: Rc::new(RefCell::new(None)),
             key_icons: Rc::new(RefCell::new(Vec::new())),
+            key_wallpaper_pics: Rc::new(RefCell::new(Vec::new())),
             touch_segments: Rc::new(RefCell::new(Vec::new())),
             touch_native_canvases: Rc::new(RefCell::new(Vec::new())),
             touch_labels: Rc::new(RefCell::new(Vec::new())),
@@ -1062,6 +1066,8 @@ impl Canvas {
             touch_live_guards: Rc::new(RefCell::new(Vec::new())),
             last_rendered_page_key: Rc::new(RefCell::new(String::new())),
             touch_wallpaper_sig: Rc::new(RefCell::new(None)),
+            page_wallpaper_sig: Rc::new(RefCell::new(None)),
+            page_wallpaper_timer: Rc::new(RefCell::new(None)),
             page_pill_box,
             page_chips_box,
             page_chips: Rc::new(RefCell::new(Vec::new())),
@@ -1514,12 +1520,17 @@ impl Canvas {
             src.remove();
         }
         self.key_icons.borrow_mut().clear();
+        self.key_wallpaper_pics.borrow_mut().clear();
         self.key_visual_sigs.borrow_mut().clear();
         self.touch_visual_sigs.borrow_mut().clear();
         self.key_live_guards.borrow_mut().clear();
         self.touch_live_guards.borrow_mut().clear();
         self.last_rendered_page_key.borrow_mut().clear();
         *self.touch_wallpaper_sig.borrow_mut() = None;
+        *self.page_wallpaper_sig.borrow_mut() = None;
+        if let Some(src) = self.page_wallpaper_timer.borrow_mut().take() {
+            src.remove();
+        }
         self.last_css.borrow_mut().clear();
         for (_, src) in self.active_ui_animations.borrow_mut().drain() {
             src.remove();
@@ -1590,6 +1601,7 @@ impl Canvas {
         let mut key_label_canvases = Vec::new();
         let mut key_label_states = Vec::new();
         let mut key_icons = Vec::new();
+        let mut key_wallpaper_pics = Vec::new();
 
         let inner_btn_w = (btn_size - 4).max(20);
         let inner_btn_h = (btn_height - 4).max(20);
@@ -1977,7 +1989,18 @@ impl Canvas {
                     });
                 }
 
+                let wp_pic = Picture::new();
+                wp_pic.set_can_shrink(true);
+                wp_pic.set_content_fit(gtk::ContentFit::Fill);
+                wp_pic.set_hexpand(true);
+                wp_pic.set_vexpand(true);
+                wp_pic.set_halign(gtk::Align::Fill);
+                wp_pic.set_valign(gtk::Align::Fill);
+                wp_pic.set_visible(false);
+                wp_pic.set_can_target(false);
+
                 overlay.set_child(Some(&sizer));
+                overlay.add_overlay(&wp_pic);
                 overlay.add_overlay(&native_da);
                 overlay.add_overlay(&icon);
                 overlay.add_overlay(&label_da);
@@ -1992,6 +2015,7 @@ impl Canvas {
                 key_label_canvases.push(label_da);
                 key_label_states.push(label_state);
                 key_icons.push(icon);
+                key_wallpaper_pics.push(wp_pic);
             }
         }
 
@@ -3074,6 +3098,7 @@ impl Canvas {
         *self.key_label_canvases.borrow_mut() = key_label_canvases;
         *self.key_label_states.borrow_mut() = key_label_states;
         *self.key_icons.borrow_mut() = key_icons;
+        *self.key_wallpaper_pics.borrow_mut() = key_wallpaper_pics;
         *self.dial_drop_hovered.borrow_mut() = dial_drop_hovered;
         *self.dial_pressed_states.borrow_mut() = dial_pressed_states;
         *self.dial_highlight_states.borrow_mut() = dial_highlight_states;
@@ -3848,6 +3873,250 @@ impl Canvas {
                 }
             }
 
+            // 1b. Page Wallpaper Layer (Static PNG/JPEG/WebP/BMP & Synchronized Animated GIF/WebP/APNG)
+            let kind_now = *self.current_kind.borrow();
+            let page_wp_path = page
+                .effective_wallpaper_path()
+                .filter(|p| std::path::Path::new(p).exists());
+            let page_wp_mode = page.effective_wallpaper_mode(kind_now);
+            let page_wp_dim = page.effective_wallpaper_dim();
+            let page_wp_covers_touch =
+                page_wp_path.is_some() && page.uses_page_wallpaper_on_touch_strip(kind_now);
+
+            {
+                let wp_pics = self.key_wallpaper_pics.borrow();
+                let touch_wp_pic = self.touch_wallpaper_pic.borrow().clone();
+
+                if let Some(path) = page_wp_path {
+                    let wp_sig = Some(format!(
+                        "{path}:{:?}:{kind_now:?}:{page_wp_mode:?}:dim={page_wp_dim}:touch={page_wp_covers_touch}",
+                        file_content_stamp(path)
+                    ));
+
+                    if *self.page_wallpaper_sig.borrow() != wp_sig {
+                        if let Some(src) = self.page_wallpaper_timer.borrow_mut().take() {
+                            src.remove();
+                        }
+                        if page_wp_covers_touch {
+                            if let Some(src) = self.active_ui_animations.borrow_mut().remove(&usize::MAX) {
+                                src.remove();
+                            }
+                            *self.touch_wallpaper_sig.borrow_mut() = None;
+                        }
+
+                        // Immediately apply static / first frame for zero flicker
+                        if let Some(sliced) = crate::core::animation::load_static_page_wallpaper(
+                            path,
+                            kind_now,
+                            page_wp_mode,
+                            page_wp_dim,
+                        ) {
+                            for (idx, pic) in wp_pics.iter().enumerate() {
+                                if let Some(tile) = sliced.keys.get(idx) {
+                                    let (tw, th) = tile.dimensions();
+                                    let radius = (tw.min(th) as f64 * (11.0 / 82.0)).clamp(6.0, 16.0);
+                                    let rgba = crate::core::animation::rgb_image_to_rounded_rgba(tile, radius);
+                                    let bytes = glib::Bytes::from_owned(rgba);
+                                    let tex = gtk::gdk::MemoryTexture::new(
+                                        tw as i32,
+                                        th as i32,
+                                        gtk::gdk::MemoryFormat::R8g8b8a8,
+                                        &bytes,
+                                        (tw * 4) as usize,
+                                    );
+                                    pic.set_paintable(Some(&tex));
+                                }
+                            }
+                            if page_wp_covers_touch {
+                                if let (Some(tpic), Some(strip_rgb)) =
+                                    (&touch_wp_pic, &sliced.touch_strip)
+                                {
+                                    let (sw, sh) = strip_rgb.dimensions();
+                                    let rgba = crate::core::animation::rgb_image_to_rounded_rgba(strip_rgb, 14.0);
+                                    let bytes = glib::Bytes::from_owned(rgba);
+                                    let tex = gtk::gdk::MemoryTexture::new(
+                                        sw as i32,
+                                        sh as i32,
+                                        gtk::gdk::MemoryFormat::R8g8b8a8,
+                                        &bytes,
+                                        (sw * 4) as usize,
+                                    );
+                                    tpic.set_content_fit(gtk::ContentFit::Fill);
+                                    tpic.set_paintable(Some(&tex));
+                                    tpic.set_visible(true);
+                                }
+                            }
+                        }
+
+                        // Decode animated GIF/WebP/APNG page wallpaper off the GTK main thread
+                        if crate::core::animation::GifAnimation::may_be_animated(path)
+                            && crate::core::animation::GifAnimation::is_animated_media(path)
+                        {
+                            type DecodedPageWpFrames = Vec<(
+                                Vec<(Vec<u8>, u32, u32)>,
+                                Option<(Vec<u8>, u32, u32)>,
+                                u32,
+                            )>;
+                            let (sender, receiver) =
+                                async_channel::bounded::<DecodedPageWpFrames>(1);
+                            let wp_pics_anim: Vec<Picture> = wp_pics.iter().cloned().collect();
+                            let touch_pic_anim = if page_wp_covers_touch {
+                                touch_wp_pic.clone()
+                            } else {
+                                None
+                            };
+                            let grid_anim = self.grid.borrow().clone();
+                            let timer_slot = self.page_wallpaper_timer.clone();
+                            let sig_check = self.page_wallpaper_sig.clone();
+                            let expected_sig = wp_sig.clone();
+
+                            glib::spawn_future_local(async move {
+                                if let Ok(raw_frames) = receiver.recv().await {
+                                    if *sig_check.borrow() != expected_sig || raw_frames.len() <= 1 {
+                                        return;
+                                    }
+                                    use gtk::prelude::Cast;
+                                    let mut tex_frames: Vec<(
+                                        Vec<gtk::gdk::Texture>,
+                                        Option<gtk::gdk::Texture>,
+                                        u32,
+                                    )> = Vec::with_capacity(raw_frames.len());
+                                    for (key_tiles, strip_opt, delay_ms) in raw_frames {
+                                        let mut k_texs = Vec::with_capacity(key_tiles.len());
+                                        for (rgba, tw, th) in key_tiles {
+                                            let bytes = glib::Bytes::from_owned(rgba);
+                                            let tex = gtk::gdk::MemoryTexture::new(
+                                                tw as i32,
+                                                th as i32,
+                                                gtk::gdk::MemoryFormat::R8g8b8a8,
+                                                &bytes,
+                                                (tw * 4) as usize,
+                                            );
+                                            k_texs.push(tex.upcast());
+                                        }
+                                        let s_tex = strip_opt.map(|(rgba, sw, sh)| {
+                                            let bytes = glib::Bytes::from_owned(rgba);
+                                            let tex = gtk::gdk::MemoryTexture::new(
+                                                sw as i32,
+                                                sh as i32,
+                                                gtk::gdk::MemoryFormat::R8g8b8a8,
+                                                &bytes,
+                                                (sw * 4) as usize,
+                                            );
+                                            tex.upcast()
+                                        });
+                                        tex_frames.push((k_texs, s_tex, delay_ms));
+                                    }
+
+                                    let frames_rc = std::rc::Rc::new(tex_frames);
+                                    let frame_idx = std::rc::Rc::new(std::cell::Cell::new(0usize));
+                                    let delay = frames_rc[0].2.max(50);
+
+                                    let frames_tick = frames_rc.clone();
+                                    let idx_tick = frame_idx.clone();
+                                    let source_id = glib::timeout_add_local(
+                                        std::time::Duration::from_millis(delay as u64),
+                                        move || {
+                                            if let Some(ref g) = grid_anim {
+                                                if !g.is_mapped() {
+                                                    return glib::ControlFlow::Continue;
+                                                }
+                                            }
+                                            let next_i = (idx_tick.get() + 1) % frames_tick.len();
+                                            idx_tick.set(next_i);
+                                            let (ref k_texs, ref s_tex, _) = frames_tick[next_i];
+                                            for (pic, tex) in wp_pics_anim.iter().zip(k_texs.iter()) {
+                                                if pic.is_visible() {
+                                                    pic.set_paintable(Some(tex));
+                                                }
+                                            }
+                                            if let (Some(tpic), Some(tex)) =
+                                                (&touch_pic_anim, s_tex)
+                                            {
+                                                tpic.set_paintable(Some(tex));
+                                            }
+                                            glib::ControlFlow::Continue
+                                        },
+                                    );
+                                    if let Some(old) = timer_slot.borrow_mut().replace(source_id) {
+                                        old.remove();
+                                    }
+                                }
+                            });
+
+                            let path_bg = path.to_string();
+                            std::thread::spawn(move || {
+                                if let Some(anim) = crate::core::animation::load_animated_page_wallpaper(
+                                    &path_bg,
+                                    kind_now,
+                                    page_wp_mode,
+                                    page_wp_dim,
+                                ) {
+                                    let mut out = Vec::with_capacity(anim.frames.len());
+                                    for f in anim.frames {
+                                        let mut key_tiles = Vec::with_capacity(f.keys.len());
+                                        for tile in &f.keys {
+                                            let (tw, th) = tile.dimensions();
+                                            let radius =
+                                                (tw.min(th) as f64 * (11.0 / 82.0)).clamp(6.0, 16.0);
+                                            key_tiles.push((
+                                                crate::core::animation::rgb_image_to_rounded_rgba(
+                                                    tile, radius,
+                                                ),
+                                                tw,
+                                                th,
+                                            ));
+                                        }
+                                        let strip_opt = if page_wp_covers_touch {
+                                            f.touch_strip.as_ref().map(|s| {
+                                                let (sw, sh) = s.dimensions();
+                                                (
+                                                    crate::core::animation::rgb_image_to_rounded_rgba(
+                                                        s, 14.0,
+                                                    ),
+                                                    sw,
+                                                    sh,
+                                                )
+                                            })
+                                        } else {
+                                            None
+                                        };
+                                        out.push((key_tiles, strip_opt, f.delay_ms));
+                                    }
+                                    let _ = sender.send_blocking(out);
+                                }
+                            });
+                        }
+
+                        *self.page_wallpaper_sig.borrow_mut() = wp_sig;
+                    }
+
+                    // Always enforce per-key `bg_color` override visibility on every render pass
+                    for (idx, pic) in wp_pics.iter().enumerate() {
+                        let has_explicit_bg = page
+                            .keys
+                            .get(&idx)
+                            .and_then(|a| a.active_appearance().bg_color.as_deref())
+                            .map(str::trim)
+                            .is_some_and(|c| !c.is_empty());
+                        pic.set_visible(!has_explicit_bg);
+                    }
+                    if page_wp_covers_touch {
+                        if let Some(ref tpic) = touch_wp_pic {
+                            tpic.set_visible(true);
+                        }
+                    }
+                } else {
+                    if let Some(src) = self.page_wallpaper_timer.borrow_mut().take() {
+                        src.remove();
+                    }
+                    *self.page_wallpaper_sig.borrow_mut() = None;
+                    for pic in wp_pics.iter() {
+                        pic.set_visible(false);
+                    }
+                }
+            }
+
             // 2. Touchscreen & Dial Slots Rendering
             drop(key_sigs);
             drop(key_meta);
@@ -3884,8 +4153,11 @@ impl Canvas {
             }
             drop(dial_meta);
 
-            // Layer 1 (Bottom): Touch Strip Wallpaper & Background Color
+            // Layer 1 (Bottom): Standalone Touch Strip Wallpaper & Background Color
+            // (Skipped when Page Wallpaper owns the Touch Strip slice in `GridAndTouchStrip` mode.)
+            if !page_wp_covers_touch {
             if let Some(ref pic) = *self.touch_wallpaper_pic.borrow() {
+                pic.set_content_fit(gtk::ContentFit::Cover);
                 let wallpaper_path = page
                     .touchscreen_action
                     .as_ref()
@@ -4007,6 +4279,7 @@ impl Canvas {
                     *self.touch_wallpaper_sig.borrow_mut() = None;
                     pic.set_visible(false);
                 }
+            }
             }
 
             if let Some(bg) = page

@@ -1,7 +1,11 @@
-use crate::core::animation::{apply_hardware_transform, encode_hardware_image, GifAnimation};
+use crate::core::animation::{
+    apply_hardware_transform, encode_hardware_image, load_animated_page_wallpaper,
+    load_static_page_wallpaper, GifAnimation, SlicedDeckWallpaperFrame,
+};
 use crate::core::branding::branding_frames_for;
 use crate::models::{
-    DeviceKind, KeyAppearance, KeyImageFormat, Profile, TextVerticalAlign, ELGATO_VENDOR_ID,
+    DeviceKind, KeyAppearance, KeyImageFormat, PageWallpaperMode, Profile, TextVerticalAlign,
+    ELGATO_VENDOR_ID,
 };
 use cairo::{Context, Format, ImageSurface};
 use gtk::gdk::prelude::GdkCairoContextExt;
@@ -418,10 +422,38 @@ struct TouchAnimOverlayState {
     dial_live_frames: HashMap<usize, CachedLiveDialFrame>,
 }
 
+#[derive(Clone)]
+struct CachedLiveKeyFrame {
+    action_uuid: String,
+    rgba: Arc<Vec<u8>>,
+    label_overlay: Option<Arc<Vec<u8>>>,
+}
+
+#[derive(Clone, Default)]
+struct PageWallpaperAnimState {
+    /// Monotonic counter bumped whenever any key overlay / live frame / occlusion set changes.
+    rev: u64,
+    /// True when this animated page wallpaper also paints the Touch Strip slice in lockstep.
+    covers_touch: bool,
+    /// Per-key static/native transparent overlay (premultiplied BGRA, `kw x kh`) composited over
+    /// each animated page wallpaper frame (icon / native Cairo + labels).
+    key_overlays_bgra: HashMap<usize, Arc<Vec<u8>>>,
+    /// Latest live `SetFrame` straight-alpha RGBA overlays pushed by key plugins (`key_idx -> frame`).
+    key_live_frames: HashMap<usize, CachedLiveKeyFrame>,
+    /// Key indices skipped by the page wallpaper worker (explicit `bg_color` override or own key GIF).
+    occluded_keys: HashSet<usize>,
+}
+
 #[derive(Clone, Default)]
 struct LiveBackdropCache {
     /// Per-key custom background RGB (`bg_color`); absent keys default to pure `#000000` black.
     key_bgs: HashMap<usize, [u8; 3]>,
+    /// Signature of the current Page Wallpaper (`path`, `mtime`, `size`, `kind`, `mode`, `dim`).
+    page_wp_sig: String,
+    /// Cached sliced static Page Wallpaper frame (per-key RGB tiles + optional Touch Strip slice).
+    page_wp_static: Option<Arc<SlicedDeckWallpaperFrame>>,
+    /// Live overlay stack composited on top of every animated Page Wallpaper frame.
+    page_wp_anim: PageWallpaperAnimState,
     /// Signature of the current Touch Strip wallpaper, strip `bg_color`, and per-dial `bg_color`s
     /// so 1 Hz single-slot updates skip rebuilding `touch_strip_rgb` when unchanged.
     touch_sig: String,
@@ -802,7 +834,9 @@ impl HardwareManager {
             let mut anims = self.active_animations.lock().unwrap();
             anims.retain(|k, (_, stop_flag)| {
                 let keep = active_prefixes.iter().any(|pref| {
-                    k.starts_with(&format!("key_{pref}_")) || k == &format!("touch_{pref}")
+                    k.starts_with(&format!("key_{pref}_"))
+                        || k == &format!("touch_{pref}")
+                        || k == &format!("page_wp_{pref}")
                 });
                 if !keep {
                     stop_flag.store(true, Ordering::SeqCst);
@@ -1988,8 +2022,81 @@ impl HardwareManager {
             .map_err(|e| format!("write_neo_screen_image failed: {e}"))
     }
 
+    /// Paints an `RgbImage` directly onto a Cairo context at `(0, 0)`.
+    fn paint_rgb_image_to_cairo(cr: &Context, img: &ImageBuffer<Rgb<u8>, Vec<u8>>) {
+        let (w, h) = img.dimensions();
+        if w == 0 || h == 0 {
+            return;
+        }
+        let mut bgrx = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        for px in img.as_raw().chunks_exact(3) {
+            bgrx.push(px[2]);
+            bgrx.push(px[1]);
+            bgrx.push(px[0]);
+            bgrx.push(255);
+        }
+        if let Ok(surf) =
+            ImageSurface::create_for_data(bgrx, Format::Rgb24, w as i32, h as i32, (w * 4) as i32)
+        {
+            let _ = cr.set_source_surface(&surf, 0.0, 0.0);
+            let _ = cr.paint();
+        }
+    }
+
+    fn page_wallpaper_cache_key(
+        path: &str,
+        kind: DeviceKind,
+        mode: PageWallpaperMode,
+        dim: u8,
+    ) -> Option<String> {
+        let meta = std::fs::metadata(path).ok()?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Some(format!(
+            "{path}:{mtime}:{}:{kind:?}:{mode:?}:dim={dim}",
+            meta.len()
+        ))
+    }
+
+    fn load_static_page_wallpaper_cached(
+        path: &str,
+        kind: DeviceKind,
+        mode: PageWallpaperMode,
+        dim: u8,
+    ) -> Option<Arc<SlicedDeckWallpaperFrame>> {
+        static CACHE: std::sync::OnceLock<
+            Mutex<HashMap<String, Arc<SlicedDeckWallpaperFrame>>>,
+        > = std::sync::OnceLock::new();
+        let key = Self::page_wallpaper_cache_key(path, kind, mode, dim)?;
+        let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(hit) = cell.lock().unwrap().get(&key).cloned() {
+            return Some(hit);
+        }
+        let sliced = Arc::new(load_static_page_wallpaper(path, kind, mode, dim)?);
+        let mut map = cell.lock().unwrap();
+        if map.len() >= 8 {
+            map.clear();
+        }
+        map.insert(key, sliced.clone());
+        Some(sliced)
+    }
+
+    fn compute_page_wallpaper_sig(kind: DeviceKind, page: &crate::models::Page) -> String {
+        let Some(path) = page.effective_wallpaper_path() else {
+            return String::new();
+        };
+        let mode = page.effective_wallpaper_mode(kind);
+        let dim = page.effective_wallpaper_dim();
+        Self::page_wallpaper_cache_key(path, kind, mode, dim).unwrap_or_default()
+    }
+
     /// Pre-renders the static key background + icon (or native Cairo vector visual) layer
     /// so marquee frames never reload icon assets from disk on each scroll tick.
+    #[allow(clippy::too_many_arguments)]
     fn render_key_base_layer(
         device_key: &str,
         kind: DeviceKind,
@@ -1998,6 +2105,7 @@ impl HardwareManager {
         icon_name: Option<&str>,
         is_active: bool,
         native_host: Option<&crate::native_sdk::NativePluginHost>,
+        page_wallpaper_tile: Option<&ImageBuffer<Rgb<u8>, Vec<u8>>>,
     ) -> Option<(u32, u32, i32, Vec<u8>)> {
         let (w, h) = kind.key_image_size()?;
         let min_dim = w.min(h);
@@ -2006,18 +2114,29 @@ impl HardwareManager {
             .expect("Failed to create Cairo image surface");
         let cr = Context::new(&surface).expect("Failed to create Cairo context");
 
-        // Pure Black Hardware Contract:
-        // Empty / unassigned keys are rendered 100% pure black with NO border and NO text
+        // Empty / unassigned keys show the page wallpaper slice when configured, or pure black otherwise.
         if !is_active {
-            cr.set_source_rgb(0.0, 0.0, 0.0);
-            let _ = cr.paint();
+            if let Some(tile) = page_wallpaper_tile {
+                Self::paint_rgb_image_to_cairo(&cr, tile);
+            } else {
+                cr.set_source_rgb(0.0, 0.0, 0.0);
+                let _ = cr.paint();
+            }
         } else {
             let custom_bg = appearance
                 .and_then(|a| a.bg_color.as_deref())
                 .and_then(parse_hex_color);
+            // Explicit per-key `bg_color` always overrides the page wallpaper.
             let (r, g, b) = custom_bg.unwrap_or((0.0, 0.0, 0.0));
-            cr.set_source_rgb(r, g, b);
-            let _ = cr.paint();
+            if custom_bg.is_some() {
+                cr.set_source_rgb(r, g, b);
+                let _ = cr.paint();
+            } else if let Some(tile) = page_wallpaper_tile {
+                Self::paint_rgb_image_to_cairo(&cr, tile);
+            } else {
+                cr.set_source_rgb(0.0, 0.0, 0.0);
+                let _ = cr.paint();
+            }
 
             let custom_icon_override = appearance
                 .and_then(|a| a.icon_path.as_deref())
@@ -2214,10 +2333,12 @@ impl HardwareManager {
         Some(arc)
     }
 
-    /// Paints the Touch Strip base backdrop (solid pure black -> optional strip `bg_color` ->
-    /// optional full-width wallpaper image). Always painted underneath all dial action slots.
+    /// Paints the Touch Strip base backdrop (solid pure black -> page wallpaper strip slice on
+    /// SD+/SD+ XL when in `GridAndTouchStrip` mode -> optional explicit strip `bg_color` and
+    /// explicit Touch Strip wallpaper image). Always painted underneath all dial action slots.
     fn paint_touchscreen_strip_background(
         cr: &Context,
+        kind: DeviceKind,
         page: &crate::models::Page,
         width: u32,
         height: u32,
@@ -2225,6 +2346,22 @@ impl HardwareManager {
         cr.set_source_rgb(0.0, 0.0, 0.0);
         cr.rectangle(0.0, 0.0, width as f64, height as f64);
         let _ = cr.fill();
+
+        if page.uses_page_wallpaper_on_touch_strip(kind) {
+            if let Some(wp_path) = page.effective_wallpaper_path() {
+                if let Some(sliced) = Self::load_static_page_wallpaper_cached(
+                    wp_path,
+                    kind,
+                    page.effective_wallpaper_mode(kind),
+                    page.effective_wallpaper_dim(),
+                ) {
+                    if let Some(ref strip_img) = sliced.touch_strip {
+                        Self::paint_rgb_image_to_cairo(cr, strip_img);
+                    }
+                }
+            }
+            return;
+        }
 
         if let Some(ref action) = page.touchscreen_action {
             let app = action.active_appearance();
@@ -2261,6 +2398,11 @@ impl HardwareManager {
         };
         let is_strip = page.has_touch_strip_action();
         let mut sig = format!("{tw}x{th}|strip={is_strip}|");
+        if page.uses_page_wallpaper_on_touch_strip(kind) {
+            sig.push_str("page_wp=");
+            sig.push_str(&Self::compute_page_wallpaper_sig(kind, page));
+            sig.push('|');
+        }
         if let Some(ref act) = page.touchscreen_action {
             let app = act.active_appearance();
             if let Some(ref bg) = app.bg_color {
@@ -2293,14 +2435,16 @@ impl HardwareManager {
     ) -> Option<Arc<ImageBuffer<Rgb<u8>, Vec<u8>>>> {
         let (tw, th) = kind.touchscreen_size()?;
         let is_strip = page.has_touch_strip_action();
-        let has_strip_bg = page.touchscreen_action.as_ref().map_or(false, |act| {
-            let app = act.active_appearance();
-            app.bg_color.as_deref().and_then(parse_hex_rgb_u8).is_some()
-                || app
-                    .icon_path
-                    .as_deref()
-                    .map_or(false, |p| !p.is_empty() && Path::new(p).exists())
-        });
+        let has_page_wp = page.uses_page_wallpaper_on_touch_strip(kind);
+        let has_strip_bg = has_page_wp
+            || page.touchscreen_action.as_ref().map_or(false, |act| {
+                let app = act.active_appearance();
+                app.bg_color.as_deref().and_then(parse_hex_rgb_u8).is_some()
+                    || app
+                        .icon_path
+                        .as_deref()
+                        .map_or(false, |p| !p.is_empty() && Path::new(p).exists())
+            });
         let has_dial_bg = !is_strip
             && page.dial_actions.values().any(|act| {
                 act.active_appearance()
@@ -2315,7 +2459,7 @@ impl HardwareManager {
         let surface = ImageSurface::create(Format::Rgb24, tw as i32, th as i32).ok()?;
         {
             let cr = Context::new(&surface).ok()?;
-            Self::paint_touchscreen_strip_background(&cr, page, tw, th);
+            Self::paint_touchscreen_strip_background(&cr, kind, page, tw, th);
             if !is_strip {
                 let dial_count = kind.dial_count().max(1);
                 let slot_w = (tw as f64) / (dial_count as f64);
@@ -2362,13 +2506,29 @@ impl HardwareManager {
                 key_bgs.insert(k, rgb);
             }
         }
+        let page_wp_sig = Self::compute_page_wallpaper_sig(kind, page);
         let touch_sig = Self::compute_touch_backdrop_sig(kind, page);
-        let need_rebuild_touch = {
+        let (need_rebuild_page_wp, need_rebuild_touch) = {
             let mut map = self.live_backdrops.lock().unwrap();
             let entry = map.entry(dev_path.to_path_buf()).or_default();
             entry.key_bgs = key_bgs;
-            entry.touch_sig != touch_sig
+            (entry.page_wp_sig != page_wp_sig, entry.touch_sig != touch_sig)
         };
+        if need_rebuild_page_wp {
+            let rebuilt_wp = page.effective_wallpaper_path().and_then(|wp_path| {
+                Self::load_static_page_wallpaper_cached(
+                    wp_path,
+                    kind,
+                    page.effective_wallpaper_mode(kind),
+                    page.effective_wallpaper_dim(),
+                )
+            });
+            let mut map = self.live_backdrops.lock().unwrap();
+            let entry = map.entry(dev_path.to_path_buf()).or_default();
+            entry.page_wp_sig = page_wp_sig;
+            entry.page_wp_static = rebuilt_wp;
+            entry.encoded_key_frames.clear();
+        }
         if need_rebuild_touch {
             let rebuilt = Self::build_touch_strip_rgb(kind, page);
             let mut map = self.live_backdrops.lock().unwrap();
@@ -2531,7 +2691,7 @@ impl HardwareManager {
         // Layer 1 (Bottom): Pixel-aligned slice of the full Touch Strip backdrop (bg_color + wallpaper)
         let _ = cr.save();
         cr.translate(-(x_pos as f64), 0.0);
-        Self::paint_touchscreen_strip_background(&cr, page, tw, th);
+        Self::paint_touchscreen_strip_background(&cr, kind, page, tw, th);
         let _ = cr.restore();
 
         // Layer 2 (Top): Dial action content on top of the Touch Strip backdrop
@@ -2600,7 +2760,7 @@ impl HardwareManager {
 
         if let Some(page) = profile.current_page() {
             // Layer 1 (Bottom): Touch Strip background color & wallpaper image
-            Self::paint_touchscreen_strip_background(&cr, page, width, height);
+            Self::paint_touchscreen_strip_background(&cr, kind, page, width, height);
 
             if page.has_touch_strip_action() {
                 // Layer 2 (Exclusive Panoramic Touch Strip Action):
@@ -2881,8 +3041,46 @@ impl HardwareManager {
         };
 
         let total_keys = kind.total_keys();
+        let page_wp_anim_id = format!("page_wp_{}", dev_path.display());
+        let mut animated_page_wp_active = false;
+        let mut animated_page_wp_covers_touch = false;
+
         if let Some(page) = profile.current_page() {
             let native_host = self.get_native_host();
+            let wp_path_opt = page
+                .effective_wallpaper_path()
+                .filter(|p| Path::new(p).exists());
+            let is_page_wp_animated = wp_path_opt
+                .filter(|p| GifAnimation::may_be_animated(p))
+                .is_some_and(GifAnimation::is_animated_media);
+
+            if !is_page_wp_animated {
+                let mut anim_lock = self.active_animations.lock().unwrap();
+                if let Some((_, stop_flag)) = anim_lock.remove(&page_wp_anim_id) {
+                    stop_flag.store(true, Ordering::SeqCst);
+                }
+                drop(anim_lock);
+                let mut lb = self.live_backdrops.lock().unwrap();
+                if let Some(cache) = lb.get_mut(dev_path) {
+                    cache.page_wp_anim.covers_touch = false;
+                    cache.page_wp_anim.key_overlays_bgra.clear();
+                    cache.page_wp_anim.key_live_frames.clear();
+                    cache.page_wp_anim.occluded_keys.clear();
+                }
+            }
+
+            let static_page_wp = if !is_page_wp_animated {
+                self.live_backdrops
+                    .lock()
+                    .unwrap()
+                    .get(dev_path)
+                    .and_then(|c| c.page_wp_static.clone())
+            } else {
+                None
+            };
+
+            let mut occluded_for_anim: HashSet<usize> = HashSet::new();
+            let mut key_overlays_for_anim: HashMap<usize, Arc<Vec<u8>>> = HashMap::new();
             let mut cached_black_key: Option<Arc<crate::core::branding::BrandingFrames>> = None;
 
             for key in 0..total_keys {
@@ -2897,9 +3095,48 @@ impl HardwareManager {
                 let is_active = action.is_some();
 
                 let key_anim_id = format!("key_{}_{}", dev_path.display(), key);
+                let page_tile = static_page_wp.as_ref().and_then(|wp| wp.keys.get(key));
 
-                // Fast-path empty/unassigned keys straight to cached pre-encoded black bytes
-                // (avoids Cairo surface creation + BGRA->RGB + JPEG encoding on every empty slot!)
+                let has_explicit_key_bg = appearance
+                    .and_then(|a| a.bg_color.as_deref())
+                    .and_then(parse_hex_rgb_u8)
+                    .is_some();
+
+                let gif_path_opt = appearance
+                    .and_then(|a| a.icon_path.as_deref())
+                    .filter(|p| GifAnimation::may_be_animated(p) && Path::new(p).exists());
+
+                // When an animated Page Wallpaper is active, keys without an explicit solid `bg_color`
+                // and without their own animated key GIF are driven in lockstep by `page_wp_<dev>`.
+                if is_page_wp_animated {
+                    let key_has_own_gif = gif_path_opt.is_some_and(GifAnimation::is_animated_media);
+                    if !has_explicit_key_bg && !key_has_own_gif {
+                        {
+                            let mut anim_lock = self.active_animations.lock().unwrap();
+                            if let Some((_, stop_flag)) = anim_lock.remove(&key_anim_id) {
+                                stop_flag.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        if is_active {
+                            if let Some(overlay) = Self::render_key_transparent_overlay_bgra(
+                                device_key,
+                                kind,
+                                key,
+                                action,
+                                appearance,
+                                icon_name,
+                                native_host.as_ref(),
+                            ) {
+                                key_overlays_for_anim.insert(key, Arc::new(overlay));
+                            }
+                        }
+                        continue;
+                    }
+                    occluded_for_anim.insert(key);
+                }
+
+                // Fast-path empty/unassigned keys: pure black when no static page wallpaper is active,
+                // or directly encode the sliced wallpaper tile when a static page wallpaper is set.
                 if !is_active {
                     {
                         let mut anim_lock = self.active_animations.lock().unwrap();
@@ -2907,29 +3144,43 @@ impl HardwareManager {
                             stop_flag.store(true, Ordering::SeqCst);
                         }
                     }
-                    let brand = cached_black_key
-                        .get_or_insert_with(|| branding_frames_for(kind));
-                    if !brand.black_key.is_empty() {
-                        if let Err(e) = Self::write_key_image_direct(
-                            dev_arc.as_ref(),
-                            kind,
-                            key,
-                            &brand.black_key,
-                        ) {
+                    if let Some(tile) = page_tile {
+                        let (rot_ccw, flip_x, flip_y) = kind.key_image_transform();
+                        let transformed =
+                            apply_hardware_transform(tile.clone(), rot_ccw, flip_x, flip_y);
+                        let encoded =
+                            encode_hardware_image(&transformed, kind.key_image_format(), 88);
+                        if let Err(e) =
+                            Self::write_key_image_direct(dev_arc.as_ref(), kind, key, &encoded)
+                        {
                             tracing::error!(
-                                "Failed to write black key {} image to {}: {}",
+                                "Failed to write wallpaper key {} image to {}: {}",
                                 key,
                                 dev_path.display(),
                                 e
                             );
                         }
+                    } else {
+                        let brand = cached_black_key
+                            .get_or_insert_with(|| branding_frames_for(kind));
+                        if !brand.black_key.is_empty() {
+                            if let Err(e) = Self::write_key_image_direct(
+                                dev_arc.as_ref(),
+                                kind,
+                                key,
+                                &brand.black_key,
+                            ) {
+                                tracing::error!(
+                                    "Failed to write black key {} image to {}: {}",
+                                    key,
+                                    dev_path.display(),
+                                    e
+                                );
+                            }
+                        }
                     }
                     continue;
                 }
-
-                let gif_path_opt = appearance
-                    .and_then(|a| a.icon_path.as_deref())
-                    .filter(|p| GifAnimation::may_be_animated(p) && Path::new(p).exists());
 
                 if let Some(path) = gif_path_opt {
                     // Check if already running under brief lock first (zero disk read if unchanged)
@@ -3002,6 +3253,7 @@ impl HardwareManager {
                     icon_name,
                     true,
                     native_host.as_ref(),
+                    page_tile,
                 ) else {
                     let mut anim_lock = self.active_animations.lock().unwrap();
                     if let Some((_, stop_flag)) = anim_lock.remove(&key_anim_id) {
@@ -3106,13 +3358,60 @@ impl HardwareManager {
                     );
                 }
             }
+
+            if is_page_wp_animated {
+                if let Some(wp_path) = wp_path_opt {
+                    let covers_touch = page.uses_page_wallpaper_on_touch_strip(kind);
+                    animated_page_wp_active = true;
+                    animated_page_wp_covers_touch = covers_touch;
+
+                    if covers_touch {
+                        self.refresh_touch_anim_overlays(dev_path, device_key, kind, profile);
+                        let touch_anim_id = format!("touch_{}", dev_path.display());
+                        let mut anim_lock = self.active_animations.lock().unwrap();
+                        if let Some((_, old_stop)) = anim_lock.remove(&touch_anim_id) {
+                            old_stop.store(true, Ordering::SeqCst);
+                        }
+                    }
+
+                    // Update lockstep overlay state in LiveBackdropCache
+                    {
+                        let mut lb = self.live_backdrops.lock().unwrap();
+                        let cache = lb.entry(dev_path.to_path_buf()).or_default();
+                        cache.page_wp_anim.covers_touch = covers_touch;
+                        cache.page_wp_anim.key_overlays_bgra = key_overlays_for_anim;
+                        cache.page_wp_anim.occluded_keys = occluded_for_anim;
+                        cache.page_wp_anim.key_live_frames.retain(|k, live| {
+                            !cache.page_wp_anim.occluded_keys.contains(k)
+                                && page
+                                    .keys
+                                    .get(k)
+                                    .is_some_and(|a| live.action_uuid.is_empty() || a.uuid == live.action_uuid)
+                        });
+                        cache.page_wp_anim.rev = cache.page_wp_anim.rev.wrapping_add(1);
+                    }
+
+                    self.ensure_page_wallpaper_anim_worker(
+                        dev_path,
+                        &dev_arc,
+                        kind,
+                        wp_path,
+                        page.effective_wallpaper_mode(kind),
+                        page.effective_wallpaper_dim(),
+                        covers_touch,
+                    );
+                }
+            }
         }
 
         // Stream Deck + (800x100) and Stream Deck + XL (1200x100) Touchscreen strip
+        // (Skipped when the unified animated Page Wallpaper worker is driving the strip in lockstep.)
         if is_cancelled() {
             return;
         }
-        self.sync_touchscreen_strip(dev_path, &dev_arc, device_key, kind, profile);
+        if !(animated_page_wp_active && animated_page_wp_covers_touch) {
+            self.sync_touchscreen_strip(dev_path, &dev_arc, device_key, kind, profile);
+        }
 
         // Stream Deck Neo 248x58 Info Bar LCD
         if is_cancelled() {
@@ -3236,6 +3535,7 @@ impl HardwareManager {
     /// Straight-alpha composites a live `SetFrame` RGBA buffer onto a key's custom background color
     /// (or pure `#000000` black when unset), matching `render_key_base_layer`'s subtle 2px edge
     /// highlight for custom-colored keys so static and live frames stay visually seamless.
+    #[cfg(test)]
     fn composite_rgba_over_key_bg(
         rgba: &[u8],
         src_w: u32,
@@ -3243,6 +3543,20 @@ impl HardwareManager {
         dst_w: u32,
         dst_h: u32,
         custom_bg: Option<[u8; 3]>,
+    ) -> Option<ImageBuffer<Rgb<u8>, Vec<u8>>> {
+        Self::composite_rgba_over_key_backdrop(rgba, src_w, src_h, dst_w, dst_h, custom_bg, None)
+    }
+
+    /// Straight-alpha composites a live `SetFrame` RGBA buffer over explicit `custom_bg` (takes
+    /// priority), else over the key's sliced `page_tile` wallpaper, else pure `#000000` black.
+    fn composite_rgba_over_key_backdrop(
+        rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        custom_bg: Option<[u8; 3]>,
+        page_tile: Option<&ImageBuffer<Rgb<u8>, Vec<u8>>>,
     ) -> Option<ImageBuffer<Rgb<u8>, Vec<u8>>> {
         let pixels = Self::resize_rgba_if_needed(rgba, src_w, src_h, dst_w, dst_h)?;
         let bg = custom_bg.unwrap_or([0, 0, 0]);
@@ -3258,20 +3572,28 @@ impl HardwareManager {
             for x in 0..dst_w {
                 let px = chunks.next()?;
                 let a = px[3];
+                if a == 255 {
+                    out.push(px[0]);
+                    out.push(px[1]);
+                    out.push(px[2]);
+                    continue;
+                }
                 let base = if let Some(b_col) = border_bg {
                     if y_border || x < 2 || x + 2 >= dst_w {
                         b_col
                     } else {
                         bg
                     }
+                } else if let Some(tile) = page_tile {
+                    if x < tile.width() && y < tile.height() {
+                        tile.get_pixel(x, y).0
+                    } else {
+                        bg
+                    }
                 } else {
                     bg
                 };
-                if a == 255 {
-                    out.push(px[0]);
-                    out.push(px[1]);
-                    out.push(px[2]);
-                } else if a == 0 {
+                if a == 0 {
                     out.push(base[0]);
                     out.push(base[1]);
                     out.push(base[2]);
@@ -3514,13 +3836,347 @@ impl HardwareManager {
         }
     }
 
-    fn is_touch_anim_active(&self, dev_path: &Path) -> bool {
-        let touch_anim_id = format!("touch_{}", dev_path.display());
+    fn is_page_wp_anim_active(&self, dev_path: &Path) -> bool {
+        let anim_id = format!("page_wp_{}", dev_path.display());
         let anim_lock = self.active_animations.lock().unwrap();
         anim_lock
-            .get(&touch_anim_id)
+            .get(&anim_id)
             .map(|(_, stop_flag)| !stop_flag.load(Ordering::SeqCst))
             .unwrap_or(false)
+    }
+
+    fn is_touch_anim_active(&self, dev_path: &Path) -> bool {
+        let touch_anim_id = format!("touch_{}", dev_path.display());
+        let page_wp_id = format!("page_wp_{}", dev_path.display());
+        let (touch_running, page_wp_running) = {
+            let anim_lock = self.active_animations.lock().unwrap();
+            let t = anim_lock
+                .get(&touch_anim_id)
+                .map(|(_, stop_flag)| !stop_flag.load(Ordering::SeqCst))
+                .unwrap_or(false);
+            let p = anim_lock
+                .get(&page_wp_id)
+                .map(|(_, stop_flag)| !stop_flag.load(Ordering::SeqCst))
+                .unwrap_or(false);
+            (t, p)
+        };
+        if touch_running {
+            return true;
+        }
+        if page_wp_running {
+            let lock = self.live_backdrops.lock().unwrap();
+            return lock
+                .get(dev_path)
+                .map(|c| c.page_wp_anim.covers_touch)
+                .unwrap_or(false);
+        }
+        false
+    }
+
+    /// Renders a single key's transparent ARgb32 overlay (native Cairo artwork OR icon + static labels)
+    /// so animated Page Wallpapers can composite every key cleanly in lockstep.
+    #[allow(clippy::too_many_arguments)]
+    fn render_key_transparent_overlay_bgra(
+        device_key: &str,
+        kind: DeviceKind,
+        key_idx: usize,
+        action: Option<&crate::models::KeyAction>,
+        appearance: Option<&KeyAppearance>,
+        icon_name: Option<&str>,
+        native_host: Option<&crate::native_sdk::NativePluginHost>,
+    ) -> Option<Vec<u8>> {
+        let (w, h) = kind.key_image_size()?;
+        let min_dim = w.min(h);
+        let surface = ImageSurface::create(Format::ARgb32, w as i32, h as i32).ok()?;
+        let mut drew_anything = false;
+        {
+            let cr = Context::new(&surface).ok()?;
+            let custom_icon_override = appearance
+                .and_then(|a| a.icon_path.as_deref())
+                .filter(|p| !p.is_empty() && Path::new(p).exists())
+                .is_some();
+
+            let painted_native = if !custom_icon_override {
+                if let Some(host) = native_host {
+                    host.render_slot_visual(device_key, &format!("key_{key_idx}"), &cr, w as f64, h as f64)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if painted_native {
+                drew_anything = true;
+            } else {
+                let mut icon_path = appearance.and_then(|a| a.icon_path.as_deref());
+                if let Some(p) = icon_path {
+                    if (p.ends_with("action_launch.png") || p.ends_with("default_app.png"))
+                        && icon_name.is_some()
+                    {
+                        icon_path = None;
+                    }
+                }
+                let scale_pct =
+                    appearance.map(|a| a.icon_scale).unwrap_or(100).clamp(20, 100) as f64 / 100.0;
+                let icon_max = ((min_dim as f64 * scale_pct) as i32).max(12);
+                if let Some(pixbuf) = load_icon(icon_path, icon_name, icon_max) {
+                    let icon_w = pixbuf.width() as f64;
+                    let icon_h = pixbuf.height() as f64;
+                    let icon_x = ((w as f64 - icon_w) / 2.0).max(0.0);
+                    let icon_y = ((h as f64 - icon_h) / 2.0).max(0.0);
+                    cr.set_source_pixbuf(&pixbuf, icon_x, icon_y);
+                    let _ = cr.paint();
+                    drew_anything = true;
+                }
+            }
+
+            if let Some(app) = appearance {
+                let allow_custom_title = action
+                    .map(|a| {
+                        native_host
+                            .as_ref()
+                            .map(|h| {
+                                h.is_title_editable(
+                                    &a.plugin_id,
+                                    &a.action_id,
+                                    crate::native_sdk::SlotSurface::Key,
+                                )
+                            })
+                            .unwrap_or(true)
+                    })
+                    .unwrap_or(true);
+                let has_labels = (allow_custom_title || app.has_plugin_labels())
+                    && [
+                        TextVerticalAlign::Top,
+                        TextVerticalAlign::Center,
+                        TextVerticalAlign::Bottom,
+                    ]
+                    .into_iter()
+                    .any(|pos| app.resolved_slot(pos).is_drawn());
+                if has_labels {
+                    let _ = draw_key_appearance_labels_filtered(
+                        &cr,
+                        w as f64,
+                        h as f64,
+                        app,
+                        0.0,
+                        allow_custom_title,
+                    );
+                    drew_anything = true;
+                }
+            }
+        }
+        if !drew_anything {
+            return None;
+        }
+        Self::extract_cairo_argb32_tight(surface, w, h)
+    }
+
+    /// Spawns (or retains if unchanged) ONE synchronized lockstep animation worker per device
+    /// that animates all non-occluded keys (and the Touch Strip on SD+/SD+ XL when `covers_touch`
+    /// is true) with per-frame JPEG caching and zero tearing across the hardware surface.
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_page_wallpaper_anim_worker(
+        &self,
+        dev_path: &Path,
+        dev_arc: &Arc<dyn DeckDevice>,
+        kind: DeviceKind,
+        wp_path: &str,
+        mode: PageWallpaperMode,
+        dim: u8,
+        covers_touch: bool,
+    ) {
+        let page_wp_anim_id = format!("page_wp_{}", dev_path.display());
+        let file_sig = Self::page_wallpaper_cache_key(wp_path, kind, mode, dim)
+            .unwrap_or_else(|| format!("{wp_path}:{kind:?}:{mode:?}:dim={dim}"));
+        let anim_key = format!("{file_sig}|touch={covers_touch}");
+
+        let already_running = {
+            let anim_lock = self.active_animations.lock().unwrap();
+            anim_lock
+                .get(&page_wp_anim_id)
+                .map(|(k, stop)| k == &anim_key && !stop.load(Ordering::SeqCst))
+                .unwrap_or(false)
+        };
+        if already_running {
+            return;
+        }
+
+        let Some(anim) = load_animated_page_wallpaper(wp_path, kind, mode, dim) else {
+            return;
+        };
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut anim_lock = self.active_animations.lock().unwrap();
+            if let Some((_, old_stop)) = anim_lock.remove(&page_wp_anim_id) {
+                old_stop.store(true, Ordering::SeqCst);
+            }
+            anim_lock.insert(page_wp_anim_id, (anim_key, stop_flag.clone()));
+        }
+
+        let dev_arc_anim = dev_arc.clone();
+        let dev_path_anim = dev_path.to_path_buf();
+        let live_backdrops_anim = self.live_backdrops.clone();
+        let suspended_anim = self.suspended.clone();
+        let branding_anim = self.branding_locked.clone();
+        let total_keys = kind.total_keys();
+        let (rot_ccw, flip_x, flip_y) = kind.key_image_transform();
+        let key_fmt = kind.key_image_format();
+        let touch_size = kind.touchscreen_size();
+        let dial_count = kind.dial_count();
+        let touch_rot = kind.touchscreen_rotation_ccw();
+
+        thread::spawn(move || {
+            let frame_count = anim.frames.len();
+            if frame_count == 0 {
+                return;
+            }
+            let mut frame_idx = 0usize;
+            let mut err_count: u32 = 0;
+            let mut cached_key_rev: u64 = u64::MAX;
+            let mut cached_touch_rev: u64 = u64::MAX;
+            let mut cached_keys: Vec<HashMap<usize, Arc<Vec<u8>>>> =
+                (0..frame_count).map(|_| HashMap::new()).collect();
+            let mut cached_strips: Vec<Option<Arc<Vec<u8>>>> = vec![None; frame_count];
+
+            while !stop_flag.load(Ordering::SeqCst) {
+                let delay_ms = anim.frames[frame_idx].delay_ms;
+                if suspended_anim.load(Ordering::SeqCst) || branding_anim.load(Ordering::SeqCst) {
+                    sleep_interruptible(&stop_flag, Duration::from_millis(50));
+                    continue;
+                }
+
+                // Snapshot current overlay revisions under brief lock
+                let (key_state_opt, touch_state_opt) = {
+                    let lock = live_backdrops_anim.lock().unwrap();
+                    if let Some(cache) = lock.get(&dev_path_anim) {
+                        let k_rev = cache.page_wp_anim.rev;
+                        let k_snap = if k_rev != cached_key_rev {
+                            Some((k_rev, cache.page_wp_anim.clone()))
+                        } else if cached_keys[frame_idx].is_empty() {
+                            Some((k_rev, cache.page_wp_anim.clone()))
+                        } else {
+                            None
+                        };
+                        let t_snap = if covers_touch {
+                            let t_rev = cache.touch_anim.rev;
+                            if t_rev != cached_touch_rev || cached_strips[frame_idx].is_none() {
+                                Some((
+                                    t_rev,
+                                    cache.touch_anim.clone(),
+                                    cache.last_touch_strip_frame.clone(),
+                                ))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        (k_snap, t_snap)
+                    } else {
+                        (None, None)
+                    }
+                };
+
+                if let Some((k_rev, k_overlay)) = key_state_opt {
+                    if k_rev != cached_key_rev {
+                        for m in &mut cached_keys {
+                            m.clear();
+                        }
+                        cached_key_rev = k_rev;
+                    }
+                    let frame_keys = &anim.frames[frame_idx].keys;
+                    for key in 0..total_keys.min(frame_keys.len()) {
+                        if k_overlay.occluded_keys.contains(&key) {
+                            continue;
+                        }
+                        let mut rgb = frame_keys[key].clone();
+                        let (kw, kh) = rgb.dimensions();
+                        if let Some(live) = k_overlay.key_live_frames.get(&key) {
+                            Self::blend_straight_rgba_over_rgb_xy(&mut rgb, &live.rgba, kw, kh, 0, 0);
+                            if let Some(ref lbl) = live.label_overlay {
+                                Self::blend_premul_bgra_over_rgb(&mut rgb, lbl);
+                            }
+                        } else if let Some(static_ov) = k_overlay.key_overlays_bgra.get(&key) {
+                            Self::blend_premul_bgra_over_rgb(&mut rgb, static_ov);
+                        }
+                        let transformed = apply_hardware_transform(rgb, rot_ccw, flip_x, flip_y);
+                        let enc = Arc::new(encode_hardware_image(&transformed, key_fmt, 82));
+                        cached_keys[frame_idx].insert(key, enc);
+                    }
+                }
+
+                // Write all cached non-occluded keys for this frame in lockstep
+                for key in 0..total_keys {
+                    if stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Some(enc) = cached_keys[frame_idx].get(&key) {
+                        match Self::write_key_image_direct(dev_arc_anim.as_ref(), kind, key, enc) {
+                            Ok(()) => err_count = 0,
+                            Err(e) if !stop_flag.load(Ordering::SeqCst) => {
+                                err_count += 1;
+                                if err_count == 1 || err_count % 50 == 0 {
+                                    tracing::warn!(
+                                        "Page wallpaper GIF key {} write failed (error #{}): {}",
+                                        key,
+                                        err_count,
+                                        e
+                                    );
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+
+                // Write touch strip slice in lockstep on Stream Deck + / + XL
+                if covers_touch && !stop_flag.load(Ordering::SeqCst) {
+                    if let (Some((tw, th)), Some(ref strip_base)) =
+                        (touch_size, anim.frames[frame_idx].touch_strip.as_ref())
+                    {
+                        if let Some((t_rev, t_overlay, last_strip)) = touch_state_opt {
+                            if t_rev != cached_touch_rev {
+                                for s in &mut cached_strips {
+                                    *s = None;
+                                }
+                                cached_touch_rev = t_rev;
+                            }
+                            let composited = Self::composite_touch_anim_frame(
+                                strip_base,
+                                dial_count,
+                                &t_overlay,
+                                last_strip.as_ref(),
+                            );
+                            let transformed =
+                                apply_hardware_transform(composited, touch_rot, false, false);
+                            let enc = Arc::new(encode_hardware_image(
+                                &transformed,
+                                KeyImageFormat::Jpeg,
+                                88,
+                            ));
+                            cached_strips[frame_idx] = Some(enc);
+                        }
+                        if let Some(ref strip_jpeg) = cached_strips[frame_idx] {
+                            let _ = Self::write_touchscreen_image_direct(
+                                dev_arc_anim.as_ref(),
+                                kind,
+                                0,
+                                0,
+                                tw as u16,
+                                th as u16,
+                                strip_jpeg,
+                            );
+                        }
+                    }
+                }
+
+                frame_idx = (frame_idx + 1) % frame_count;
+                sleep_interruptible(&stop_flag, Duration::from_millis(delay_ms as u64));
+            }
+        });
     }
 
     fn render_touchscreen_native_strip_overlay_bgra(
@@ -4175,8 +4831,30 @@ impl HardwareManager {
         appearance: Option<&KeyAppearance>,
     ) -> Option<Arc<Vec<u8>>> {
         let label_sig = appearance.and_then(|app| Self::appearance_label_sig(kw, kh, app));
-        let frame_hash =
-            Self::hash_live_key_frame(kind, rgba, width, height, custom_bg, label_sig.as_deref());
+        let (page_wp_tile, wp_sig_part) = if custom_bg.is_none() {
+            let lock = self.live_backdrops.lock().unwrap();
+            lock.get(dev_path)
+                .map(|c| (c.page_wp_static.clone(), c.page_wp_sig.clone()))
+                .unwrap_or((None, String::new()))
+        } else {
+            (None, String::new())
+        };
+        let combined_sig = if wp_sig_part.is_empty() {
+            label_sig
+        } else {
+            Some(format!(
+                "{}|wp:{wp_sig_part}:k{key}",
+                label_sig.as_deref().unwrap_or("")
+            ))
+        };
+        let frame_hash = Self::hash_live_key_frame(
+            kind,
+            rgba,
+            width,
+            height,
+            custom_bg,
+            combined_sig.as_deref(),
+        );
         {
             let lock = self.live_backdrops.lock().unwrap();
             if let Some(cached) = lock
@@ -4186,7 +4864,10 @@ impl HardwareManager {
                 return Some(cached.clone());
             }
         }
-        let mut rgb = Self::composite_rgba_over_key_bg(rgba, width, height, kw, kh, custom_bg)?;
+        let tile_ref = page_wp_tile.as_ref().and_then(|wp| wp.keys.get(key));
+        let mut rgb = Self::composite_rgba_over_key_backdrop(
+            rgba, width, height, kw, kh, custom_bg, tile_ref,
+        )?;
         if let Some(app) = appearance {
             if let Some(overlay) = self.get_or_render_key_label_overlay(dev_path, key, kw, kh, app)
             {
@@ -4259,6 +4940,37 @@ impl HardwareManager {
                             .get(dev_path)
                             .and_then(|c| c.key_bgs.get(&key).copied())
                     });
+                // If an animated Page Wallpaper owns this key (no explicit bg_color override),
+                // feed the live SetFrame into `page_wp_anim.key_live_frames` so it composites cleanly
+                // over every animated wallpaper frame in lockstep.
+                if custom_bg.is_none() && self.is_page_wp_anim_active(dev_path) {
+                    let is_occluded = self
+                        .live_backdrops
+                        .lock()
+                        .unwrap()
+                        .get(dev_path)
+                        .map(|c| c.page_wp_anim.occluded_keys.contains(&key))
+                        .unwrap_or(false);
+                    if !is_occluded {
+                        let key_label_overlay = appearance.and_then(|app| {
+                            self.get_or_render_key_label_overlay(dev_path, key, kw, kh, app)
+                        });
+                        if let Some(resized_rgba) = Self::resize_rgba_if_needed(rgba, width, height, kw, kh) {
+                            let mut lock = self.live_backdrops.lock().unwrap();
+                            let entry = lock.entry(dev_path.to_path_buf()).or_default();
+                            entry.page_wp_anim.key_live_frames.insert(
+                                key,
+                                CachedLiveKeyFrame {
+                                    action_uuid: action_uuid.unwrap_or("").to_string(),
+                                    rgba: Arc::new(resized_rgba.into_owned()),
+                                    label_overlay: key_label_overlay,
+                                },
+                            );
+                            entry.page_wp_anim.rev = entry.page_wp_anim.rev.wrapping_add(1);
+                        }
+                        return;
+                    }
+                }
                 let Some(encoded) = self.get_or_encode_live_key_frame(
                     dev_path,
                     kind,
@@ -4522,6 +5234,62 @@ impl HardwareManager {
                 let is_active = action.is_some();
                 let native_host = self.get_native_host();
 
+                let has_explicit_key_bg = appearance
+                    .and_then(|a| a.bg_color.as_deref())
+                    .and_then(parse_hex_rgb_u8)
+                    .is_some();
+                let key_has_own_gif = appearance
+                    .and_then(|a| a.icon_path.as_deref())
+                    .filter(|p| GifAnimation::may_be_animated(p) && Path::new(p).exists())
+                    .is_some_and(GifAnimation::is_animated_media);
+
+                if self.is_page_wp_anim_active(dev_path) {
+                    if !has_explicit_key_bg && !key_has_own_gif {
+                        let new_overlay = if is_active {
+                            Self::render_key_transparent_overlay_bgra(
+                                device_key,
+                                kind,
+                                key,
+                                action,
+                                appearance,
+                                icon_name,
+                                native_host.as_ref(),
+                            )
+                            .map(Arc::new)
+                        } else {
+                            None
+                        };
+                        let mut lb = self.live_backdrops.lock().unwrap();
+                        let cache = lb.entry(dev_path.to_path_buf()).or_default();
+                        cache.page_wp_anim.occluded_keys.remove(&key);
+                        if let Some(ov) = new_overlay {
+                            cache.page_wp_anim.key_overlays_bgra.insert(key, ov);
+                        } else {
+                            cache.page_wp_anim.key_overlays_bgra.remove(&key);
+                        }
+                        if !is_active {
+                            cache.page_wp_anim.key_live_frames.remove(&key);
+                        }
+                        cache.page_wp_anim.rev = cache.page_wp_anim.rev.wrapping_add(1);
+                        return;
+                    } else {
+                        let mut lb = self.live_backdrops.lock().unwrap();
+                        let cache = lb.entry(dev_path.to_path_buf()).or_default();
+                        cache.page_wp_anim.occluded_keys.insert(key);
+                        cache.page_wp_anim.key_overlays_bgra.remove(&key);
+                        cache.page_wp_anim.key_live_frames.remove(&key);
+                        cache.page_wp_anim.rev = cache.page_wp_anim.rev.wrapping_add(1);
+                    }
+                }
+
+                let static_page_wp = self
+                    .live_backdrops
+                    .lock()
+                    .unwrap()
+                    .get(dev_path)
+                    .and_then(|c| c.page_wp_static.clone());
+                let page_tile = static_page_wp.as_ref().and_then(|wp| wp.keys.get(key));
+
                 let Some((kw, kh, kstride, base_data)) = Self::render_key_base_layer(
                     device_key,
                     kind,
@@ -4530,6 +5298,7 @@ impl HardwareManager {
                     icon_name,
                     is_active,
                     native_host.as_ref(),
+                    page_tile,
                 ) else {
                     return;
                 };
@@ -4676,7 +5445,15 @@ impl HardwareManager {
                 }
             }
         } else if slot == "touchscreen" {
-            self.sync_touchscreen_strip(dev_path, &dev_arc, device_key, kind, profile);
+            let page_wp_owns_touch = self.is_page_wp_anim_active(dev_path)
+                && profile
+                    .current_page()
+                    .is_some_and(|p| p.uses_page_wallpaper_on_touch_strip(kind));
+            if page_wp_owns_touch {
+                self.refresh_touch_anim_overlays(dev_path, device_key, kind, profile);
+            } else {
+                self.sync_touchscreen_strip(dev_path, &dev_arc, device_key, kind, profile);
+            }
         }
     }
 
@@ -5736,5 +6513,42 @@ mod tests {
             assert!(st.is_strip_mode);
             assert_eq!(st.strip_action_uuid.as_deref(), Some(strip_uuid.as_str()));
         }
+    }
+
+    #[test]
+    fn key_bg_color_overrides_page_wallpaper_while_transparent_live_frame_reveals_wallpaper() {
+        let tile = ImageBuffer::from_pixel(6, 6, Rgb([10, 120, 200]));
+        // 6x6 RGBA: top-left transparent, center opaque white
+        let mut rgba = vec![0u8; 6 * 6 * 4];
+        let mid = (3 * 6 + 3) * 4;
+        rgba[mid..mid + 4].copy_from_slice(&[255, 255, 255, 255]);
+
+        // Without custom bg_color -> transparent pixel shows page wallpaper tile
+        let over_wp = HardwareManager::composite_rgba_over_key_backdrop(
+            &rgba,
+            6,
+            6,
+            6,
+            6,
+            None,
+            Some(&tile),
+        )
+        .expect("composite over wallpaper");
+        assert_eq!(over_wp.get_pixel(2, 2).0, [10, 120, 200]);
+        assert_eq!(over_wp.get_pixel(3, 3).0, [255, 255, 255]);
+
+        // With explicit custom bg_color -> button color overrides wallpaper completely
+        let over_bg = HardwareManager::composite_rgba_over_key_backdrop(
+            &rgba,
+            6,
+            6,
+            6,
+            6,
+            Some([80, 20, 40]),
+            Some(&tile),
+        )
+        .expect("composite over custom bg");
+        assert_eq!(over_bg.get_pixel(2, 2).0, [80, 20, 40]);
+        assert_eq!(over_bg.get_pixel(3, 3).0, [255, 255, 255]);
     }
 }

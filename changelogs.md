@@ -1,5 +1,12 @@
 # Changelogs
 
+## 0.2.3
+- Added **Page Wallpaper Support** (static `PNG`, `JPEG`, `WebP`, `BMP` and animated `GIF`, `WebP`, `APNG`) inside **Configure Page** (for both top-level pages and folder pages):
+  - **Device-Aware Coverage Modes**: On **Stream Deck +** and **Stream Deck + XL**, choose between **`Buttons + Touch Strip`** (`800×520` / `1200×650`, spanning both the button grid and Touch Strip as one continuous bezel-compensated image) or **`Buttons Only`** (`800×388` / `1200×525`, leaving the Touch Strip independent). On all other visual Stream Deck models (Mini, Original, MK.2, XL, Neo, Studio), wallpapers cleanly span the button grid; Stream Deck Pedal hides the wallpaper section automatically.
+  - **Smart Layering & Precedence**: Per-key custom background colors (`bg_color`) cleanly override the page wallpaper on that key, explicit Touch Strip wallpapers/colors override the Touch Strip slice when configured, and icons, labels, native Cairo widgets, and alpha-transparent live plugin `SetFrame` graphics (including dial cards and TouchPulse) composite smoothly on top.
+  - **Background Dim Slider (`0%–80%`) & Live Preview**: Adjust wallpaper dimming for crisp button label legibility with an instant aspect-matched preview and dynamic 1× / 2× recommended pixel dimensions per device and coverage mode.
+  - **Lockstep Synchronized Animation**: Animated GIF/WebP/APNG page wallpapers advance every button (and the Touch Strip when enabled) in lockstep via a single hardware worker with per-frame JPEG caching, occluded-key skipping, adaptive frame-rate guardrails for XL / + XL decks, and tray-paused Studio Canvas preview playback.
+
 ## 0.2.2
 - Added full **Numpad Key** support (`KEY_KP0`–`KEY_KP9`, `KEY_KPPLUS`, `KEY_KPMINUS`, `KEY_KPASTERISK`, `KEY_KPSLASH`, `KEY_KPDOT`, `KEY_KPENTER`, `KEY_KPEQUAL`, `KEY_KPCOMMA`, and `KEY_NUMLOCK`) across Linux `/dev/uinput`, `ydotool`, and X11 `xdotool` (`KP_*` keysyms):
   - Supports flexible aliases including `Numpad0`–`Numpad9`, `Num0`–`Num9`, `KP_0`–`KP_9`, `Numpad+` / `NumpadAdd`, `Numpad-` / `NumpadSubtract`, `Numpad*`, `Numpad/`, `Numpad.`, `NumpadEnter`, and `NumLock`, with smart chord splitting so shortcuts like `Ctrl+Numpad+` parse cleanly.
