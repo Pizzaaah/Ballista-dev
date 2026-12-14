@@ -1,5 +1,10 @@
 # Changelogs
 
+## 0.2.6
+- Improved **Ballista Store** image caching and screenshot gallery layout:
+  - Hashed cached plugin icons and Spotlight thumbnails by URL and plugin version (`icon_<hash>.<ext>`, `thumb_<hash>.<ext>`) with automatic stale-file pruning and live Detail page refresh so updated Store icons appear immediately instead of sticking on legacy cached files.
+  - Replaced the single-row horizontal screenshots container on Plugin Detail pages with a 3-column wrapping `gtk::Grid` so plugins with 4–6 screenshots wrap cleanly onto a second row without stretching the fixed `940 × 840` Store modal.
+
 ## 0.2.5
 - Fixed dropping panoramic **Touch Strip Actions** (such as **TouchPulse**) onto the Stream Deck + / + XL Touch Strip:
   - Stopped seeding the plugin's fallback store `assets/icon.png` into `touchscreen_action.appearance.icon_path`, so newly dropped Touch Strip actions start cleanly transparent instead of stretching the plugin's icon across the strip as a wallpaper.

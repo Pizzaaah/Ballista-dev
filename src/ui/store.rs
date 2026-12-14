@@ -515,23 +515,20 @@ fn parse_marketplace_catalog_json(
 
         let per_plugin_cache = market_plugin_cache_dir(&id);
 
-        // Cache and resolve thumbnail (prefer per-plugin dir, fall back to legacy flat cache)
+        // Cache and resolve thumbnail using URL + version hashed filenames so updates auto-bust cache
         let thumb_url = p.get("thumbnail").and_then(|v| v.as_str());
         let thumbnail = if let Some(t_url) = thumb_url {
             if t_url.starts_with("http") {
-                let thumb_file = per_plugin_cache.join("thumb.png");
                 let legacy_thumb = img_cache_dir.join(format!("{id}_thumb.png"));
-                if !thumb_file.exists() && legacy_thumb.exists() {
-                    let _ = std::fs::copy(&legacy_thumb, &thumb_file);
-                }
-                if download_missing_images && !thumb_file.exists() {
-                    let _ = download_file_atomic(t_url, &thumb_file, 5);
-                }
-                if thumb_file.exists() {
-                    Some(thumb_file.to_string_lossy().to_string())
-                } else {
-                    None
-                }
+                resolve_cached_market_asset(
+                    &per_plugin_cache,
+                    &legacy_thumb,
+                    "thumb",
+                    t_url,
+                    &version,
+                    download_missing_images,
+                )
+                .map(|p| p.to_string_lossy().to_string())
             } else {
                 Some(t_url.to_string())
             }
@@ -539,18 +536,18 @@ fn parse_marketplace_catalog_json(
             None
         };
 
-        // Cache and resolve icon
+        // Cache and resolve icon using URL + version hashed filenames so updated icons refresh automatically
         let icon_url = p.get("icon").and_then(|v| v.as_str()).unwrap_or("system-run-symbolic");
         let (icon, is_file_icon) = if icon_url.starts_with("http") {
-            let icon_file = per_plugin_cache.join("icon.png");
             let legacy_icon = img_cache_dir.join(format!("{id}_icon.png"));
-            if !icon_file.exists() && legacy_icon.exists() {
-                let _ = std::fs::copy(&legacy_icon, &icon_file);
-            }
-            if download_missing_images && !icon_file.exists() {
-                let _ = download_file_atomic(icon_url, &icon_file, 5);
-            }
-            if icon_file.exists() {
+            if let Some(icon_file) = resolve_cached_market_asset(
+                &per_plugin_cache,
+                &legacy_icon,
+                "icon",
+                icon_url,
+                &version,
+                download_missing_images,
+            ) {
                 (icon_file.to_string_lossy().to_string(), true)
             } else {
                 ("system-run-symbolic".to_string(), false)
@@ -1208,10 +1205,12 @@ pub fn create_store_window(
     shots_hdr.append(&shots_hint);
     detail_shots_section.append(&shots_hdr);
 
-    let shots_box = Box::new(Orientation::Horizontal, 14);
-    shots_box.set_hexpand(true);
-    shots_box.set_vexpand(false);
-    detail_shots_section.append(&shots_box);
+    let shots_grid = Grid::new();
+    shots_grid.set_column_spacing(12);
+    shots_grid.set_row_spacing(12);
+    shots_grid.set_hexpand(true);
+    shots_grid.set_vexpand(false);
+    detail_shots_section.append(&shots_grid);
 
     detail_scroll_content.append(&detail_shots_section);
 
@@ -2085,7 +2084,7 @@ pub fn create_store_window(
         let rating_row = detail_rating_row.clone();
         let shots_section = detail_shots_section.clone();
         let shots_count = shots_count_pill.clone();
-        let shots_container = shots_box.clone();
+        let shots_container = shots_grid.clone();
         let shots_gen = detail_shots_gen.clone();
         let cur_plugin_set = current_detail_plugin.clone();
         let expanded_reset = detail_actions_expanded.clone();
@@ -2262,12 +2261,14 @@ pub fn create_store_window(
             if shot_sources.is_empty() {
                 shots_section.set_visible(false);
             } else {
+                let shot_count = shot_sources.len();
                 shots_section.set_visible(true);
-                shots_count.set_text(&shot_sources.len().to_string());
-                shots_container.set_homogeneous(shot_sources.len() >= 2 && shot_sources.len() <= 3);
+                shots_count.set_text(&shot_count.to_string());
+                let (_, _, homogeneous_cols) = screenshot_grid_layout(shot_count, 0);
+                shots_container.set_column_homogeneous(homogeneous_cols);
 
                 let resolved_paths: Rc<RefCell<Vec<Option<PathBuf>>>> =
-                    Rc::new(RefCell::new(vec![None; shot_sources.len()]));
+                    Rc::new(RefCell::new(vec![None; shot_count]));
                 let captions_list: Rc<Vec<String>> =
                     Rc::new(shot_sources.iter().map(|(_, cap, _)| cap.clone()).collect());
 
@@ -2275,7 +2276,7 @@ pub fn create_store_window(
                     let tile = gtk::Overlay::new();
                     tile.add_css_class("store-screenshot-tile");
                     tile.set_overflow(gtk::Overflow::Hidden);
-                    tile.set_size_request(282, 158);
+                    tile.set_size_request(276, 155);
                     tile.set_hexpand(true);
                     tile.set_vexpand(false);
                     tile.set_cursor_from_name(Some("pointer"));
@@ -2287,7 +2288,7 @@ pub fn create_store_window(
                     } else {
                         gtk::ContentFit::Cover
                     });
-                    pic.set_size_request(282, 158);
+                    pic.set_size_request(276, 155);
                     pic.set_hexpand(true);
                     pic.set_vexpand(true);
                     tile.set_child(Some(&pic));
@@ -2390,7 +2391,8 @@ pub fn create_store_window(
                         }
                     }
 
-                    shots_container.append(&tile);
+                    let (col, row, _) = screenshot_grid_layout(shot_count, idx);
+                    shots_container.attach(&tile, col, row, 1, 1);
                 }
             }
 
@@ -2886,6 +2888,8 @@ pub fn create_store_window(
         let render_inst_async = render_installed_list.clone();
         let open_cat_async = open_category_page.clone();
         let cur_cat_async = current_category_name.clone();
+        let cur_detail_async = current_detail_plugin.clone();
+        let open_detail_async = open_plugin_detail.clone();
         let stack_async = stack.clone();
         glib::spawn_future_local(async move {
             if let Ok(Some(fresh)) = rx.recv().await {
@@ -2902,6 +2906,24 @@ pub fn create_store_window(
                     Some("category") => {
                         if let Some(c) = *cur_cat_async.borrow() {
                             open_cat_async(c);
+                        }
+                    }
+                    Some("detail") => {
+                        let refresh_target = cur_detail_async.borrow().as_ref().and_then(|cur| {
+                            cat_async.borrow().iter().find(|p| p.id == cur.id).and_then(|fresh_p| {
+                                let changed = fresh_p.icon != cur.icon
+                                    || fresh_p.thumbnail != cur.thumbnail
+                                    || fresh_p.version != cur.version
+                                    || fresh_p.screenshots != cur.screenshots;
+                                if changed {
+                                    Some(fresh_p.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                        });
+                        if let Some(updated) = refresh_target {
+                            open_detail_async(updated);
                         }
                     }
                     _ => {}
@@ -3123,21 +3145,101 @@ pub fn create_store_window(
     window
 }
 
+const STORE_SCREENSHOT_MAX_COLS: usize = 3;
+
+/// Computes `(column, row, column_homogeneous)` for the detail screenshots `gtk::Grid`.
+/// Caps columns at `STORE_SCREENSHOT_MAX_COLS` (3) so 4-6 screenshots wrap cleanly onto a
+/// second row without stretching the fixed 940px Store modal horizontally.
+fn screenshot_grid_layout(total: usize, idx: usize) -> (i32, i32, bool) {
+    let cols = total.clamp(1, STORE_SCREENSHOT_MAX_COLS);
+    ((idx % cols) as i32, (idx / cols) as i32, total >= 2)
+}
+
+fn cache_ext_for_url(url: &str) -> &'static str {
+    let clean = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    if clean.ends_with(".gif") {
+        "gif"
+    } else if clean.ends_with(".webp") {
+        "webp"
+    } else if clean.ends_with(".svg") {
+        "svg"
+    } else if clean.ends_with(".jpg") || clean.ends_with(".jpeg") {
+        "jpg"
+    } else {
+        "png"
+    }
+}
+
+/// Generates a deterministic cache filename hashed by both `url` and `version` so Store
+/// icons and Spotlight thumbnails automatically refresh whenever either the URL or plugin
+/// version changes.
+fn market_asset_cache_filename(prefix: &str, url: &str, version: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut h);
+    0u8.hash(&mut h);
+    version.hash(&mut h);
+    let hash = h.finish() as u32;
+    let ext = cache_ext_for_url(url);
+    format!("{prefix}_{hash:08x}.{ext}")
+}
+
+fn prune_stale_cached_assets(dir: &Path, prefix: &str, keep_name: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let prefix_underscore = format!("{prefix}_");
+    let legacy_prefix = format!("{prefix}.");
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str == keep_name {
+            continue;
+        }
+        if name_str.starts_with(&prefix_underscore) || name_str.starts_with(&legacy_prefix) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn resolve_cached_market_asset(
+    per_plugin_cache: &Path,
+    legacy_file: &Path,
+    prefix: &str,
+    url: &str,
+    version: &str,
+    download_missing: bool,
+) -> Option<PathBuf> {
+    let hashed_name = market_asset_cache_filename(prefix, url, version);
+    let hashed_path = per_plugin_cache.join(&hashed_name);
+    if download_missing && !hashed_path.exists() {
+        let _ = download_file_atomic(url, &hashed_path, 5);
+    }
+    if hashed_path.exists() {
+        if download_missing {
+            prune_stale_cached_assets(per_plugin_cache, prefix, &hashed_name);
+        }
+        return Some(hashed_path);
+    }
+    // Non-blocking first-paint or offline fallback to any previously cached static asset
+    let fallback_static = per_plugin_cache.join(format!("{prefix}.png"));
+    if fallback_static.exists() {
+        return Some(fallback_static);
+    }
+    if legacy_file.exists() {
+        return Some(legacy_file.to_path_buf());
+    }
+    None
+}
+
 fn screenshot_cache_filename(idx: usize, url: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     url.hash(&mut h);
     let url_hash = h.finish() as u32;
-    let clean = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
-    let ext = if clean.ends_with(".gif") {
-        "gif"
-    } else if clean.ends_with(".webp") {
-        "webp"
-    } else if clean.ends_with(".jpg") || clean.ends_with(".jpeg") {
-        "jpg"
-    } else {
-        "png"
-    };
+    let ext = cache_ext_for_url(url);
     format!("shot_{idx}_{url_hash:08x}.{ext}")
 }
 
@@ -4082,6 +4184,41 @@ mod tests {
         assert!(b.ends_with(".png"), "expected .png ext, got {b}");
         assert!(c.ends_with(".gif"), "expected .gif ext with query, got {c}");
         assert_ne!(a, c, "different URLs must produce distinct cache filenames");
+    }
+
+    #[test]
+    fn market_asset_cache_filename_busts_on_url_or_version_change() {
+        let v1 = market_asset_cache_filename(
+            "icon",
+            "https://raw.githubusercontent.com/org/repo/main/assets/icon.png",
+            "2.0.0",
+        );
+        let v2_same_url = market_asset_cache_filename(
+            "icon",
+            "https://raw.githubusercontent.com/org/repo/main/assets/icon.png",
+            "2.0.2",
+        );
+        let v2_new_url = market_asset_cache_filename(
+            "icon",
+            "https://raw.githubusercontent.com/org/repo/v2.0.2/assets/icon.png",
+            "2.0.2",
+        );
+        assert!(v1.starts_with("icon_") && v1.ends_with(".png"));
+        assert_ne!(v1, v2_same_url, "version bump must bust cached icon");
+        assert_ne!(v2_same_url, v2_new_url, "URL change must bust cached icon");
+    }
+
+    #[test]
+    fn screenshot_grid_layout_caps_at_three_columns_and_wraps_cleanly() {
+        assert_eq!(screenshot_grid_layout(1, 0), (0, 0, false));
+        assert_eq!(screenshot_grid_layout(2, 0), (0, 0, true));
+        assert_eq!(screenshot_grid_layout(2, 1), (1, 0, true));
+        assert_eq!(screenshot_grid_layout(3, 2), (2, 0, true));
+        // 4-6 screenshots wrap cleanly onto row 1 so the 940px Store modal never stretches
+        assert_eq!(screenshot_grid_layout(4, 3), (0, 1, true));
+        assert_eq!(screenshot_grid_layout(5, 3), (0, 1, true));
+        assert_eq!(screenshot_grid_layout(5, 4), (1, 1, true));
+        assert_eq!(screenshot_grid_layout(6, 5), (2, 1, true));
     }
 
     #[test]
