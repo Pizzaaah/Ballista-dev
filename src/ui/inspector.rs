@@ -367,6 +367,11 @@ pub fn selected_action_to_multi_step(
             "ballista.media" => Some(MultiActionStep::Media {
                 action: "play_pause".into(),
             }),
+            "ballista.soundboard" => Some(MultiActionStep::PlaySound {
+                file_path: String::new(),
+                volume: 100,
+                output_device: String::new(),
+            }),
             "ballista.deck_control" => Some(MultiActionStep::SwitchPage {
                 target: "next".into(),
             }),
@@ -2344,6 +2349,10 @@ impl PropertyInspector {
                         if let Some(btn) = widget.downcast_ref::<Button>() {
                             if !row.button_label.is_empty() {
                                 btn.set_label(&row.button_label);
+                            } else if !row.button_icon.is_empty()
+                                && prev.button_icon != row.button_icon
+                            {
+                                btn.set_icon_name(&row.button_icon);
                             }
                             if row.suggested {
                                 btn.add_css_class("suggested-action");
@@ -3583,6 +3592,109 @@ impl PropertyInspector {
                     });
                     content_box.append(&dd);
                 }
+                MultiActionStep::PlaySound {
+                    file_path,
+                    volume,
+                    ..
+                } => {
+                    let btn_label = std::path::Path::new(file_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "Choose Audio...".to_string());
+                    let pick_btn = Button::with_label(&btn_label);
+                    pick_btn.set_size_request(100, -1);
+                    pick_btn.set_hexpand(true);
+                    pick_btn.set_tooltip_text(Some(if file_path.is_empty() {
+                        "Choose WAV, FLAC, MP3, or M4A audio file"
+                    } else {
+                        file_path.as_str()
+                    }));
+                    {
+                        let live_c = live_steps.clone();
+                        let cb = self.on_multi_steps_changed.clone();
+                        let s_str = slot.to_string();
+                        let k_str = state_key.clone();
+                        let anchor = self.container.clone();
+                        pick_btn.connect_clicked(move |_| {
+                            let audio_filter = gtk::FileFilter::new();
+                            audio_filter.set_name(Some("Audio Files (WAV, FLAC, MP3, M4A)"));
+                            for pat in [
+                                "*.wav", "*.WAV", "*.flac", "*.FLAC", "*.mp3", "*.MP3", "*.m4a",
+                                "*.M4A",
+                            ] {
+                                audio_filter.add_pattern(pat);
+                            }
+                            let all_filter = gtk::FileFilter::new();
+                            all_filter.set_name(Some("All Files"));
+                            all_filter.add_pattern("*");
+                            let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
+                            filters.append(&audio_filter);
+                            filters.append(&all_filter);
+                            let dialog = gtk::FileDialog::builder()
+                                .title("Choose Audio File")
+                                .filters(&filters)
+                                .default_filter(&audio_filter)
+                                .modal(true)
+                                .build();
+                            let win = anchor
+                                .root()
+                                .and_then(|r| r.downcast::<gtk::Window>().ok());
+                            let live_inner = live_c.clone();
+                            let cb_inner = cb.clone();
+                            let s_inner = s_str.clone();
+                            let k_inner = k_str.clone();
+                            dialog.open(win.as_ref(), gtk::gio::Cancellable::NONE, move |res| {
+                                if let Ok(file) = res {
+                                    if let Some(path) = file.path() {
+                                        let p_str = path.to_string_lossy().to_string();
+                                        let next = {
+                                            let mut st = live_inner.borrow_mut();
+                                            if let Some(MultiActionStep::PlaySound {
+                                                file_path,
+                                                ..
+                                            }) = st.get_mut(idx)
+                                            {
+                                                *file_path = p_str;
+                                            }
+                                            st.clone()
+                                        };
+                                        if let Some(ref f) = *cb_inner.borrow() {
+                                            f(s_inner.clone(), k_inner.clone(), next, true);
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    }
+                    let vol_spin = SpinButton::with_range(0.0, 100.0, 5.0);
+                    vol_spin.set_value(*volume as f64);
+                    vol_spin.set_size_request(76, -1);
+                    vol_spin.set_tooltip_text(Some("Sound volume (%)"));
+                    {
+                        let live_c = live_steps.clone();
+                        let cb = self.on_multi_steps_changed.clone();
+                        let s_str = slot.to_string();
+                        let k_str = state_key.clone();
+                        vol_spin.connect_value_changed(move |sp| {
+                            let next = {
+                                let mut st = live_c.borrow_mut();
+                                if let Some(MultiActionStep::PlaySound { volume, .. }) =
+                                    st.get_mut(idx)
+                                {
+                                    *volume = (sp.value().round() as i32).clamp(0, 100) as u8;
+                                }
+                                st.clone()
+                            };
+                            if let Some(ref f) = *cb.borrow() {
+                                f(s_str.clone(), k_str.clone(), next, false);
+                            }
+                        });
+                    }
+                    content_box.append(&pick_btn);
+                    content_box.append(&vol_spin);
+                }
                 MultiActionStep::SwitchPage { target } => {
                     let mode_btn = Button::with_label("Page");
                     mode_btn.add_css_class("flat");
@@ -4264,6 +4376,8 @@ pub fn get_action_description(action_id: &str, action_name: &str, plugin_name: &
         "Toggles Discord audio and desktop notifications".into()
     } else if lower_id.contains("serverstatus") || lower_name.contains("server status") {
         "Displays real-time status of connected Discord server".into()
+    } else if lower_id == "ballista.soundboard" {
+        "Plays local audio clips (WAV, FLAC, MP3, M4A) with fade, volume, and output routing".into()
     } else if lower_id.contains("soundboard") || lower_name.contains("soundboard") {
         "Plays selected sound from your Discord soundboard".into()
     } else if lower_id.contains("textchannel") || lower_name.contains("text channel") {

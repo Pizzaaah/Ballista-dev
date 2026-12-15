@@ -32,7 +32,6 @@ impl DialStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyMode {
     MuteToggle,
-    VolumeSlider,
     SetVolume,
     SwitchDevice,
 }
@@ -40,9 +39,10 @@ pub enum KeyMode {
 impl KeyMode {
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "slider" | "volume_slider" | "volume" => Self::VolumeSlider,
             "set_volume" | "preset" => Self::SetVolume,
             "switch_device" | "switch" => Self::SwitchDevice,
+            // Legacy `"slider"` / `"volume_slider"` profiles transparently normalize to
+            // auto-stitch-eligible `MuteToggle` so existing 1x2 slider pairs stitch seamlessly.
             _ => Self::MuteToggle,
         }
     }
@@ -50,7 +50,6 @@ impl KeyMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::MuteToggle => "mute",
-            Self::VolumeSlider => "volume_slider",
             Self::SetVolume => "set_volume",
             Self::SwitchDevice => "switch_device",
         }
@@ -59,17 +58,15 @@ impl KeyMode {
     pub fn index(self) -> usize {
         match self {
             Self::MuteToggle => 0,
-            Self::VolumeSlider => 1,
-            Self::SetVolume => 2,
-            Self::SwitchDevice => 3,
+            Self::SetVolume => 1,
+            Self::SwitchDevice => 2,
         }
     }
 
     pub fn from_index(i: usize) -> Self {
         match i {
-            1 => Self::VolumeSlider,
-            2 => Self::SetVolume,
-            3 => Self::SwitchDevice,
+            1 => Self::SetVolume,
+            2 => Self::SwitchDevice,
             _ => Self::MuteToggle,
         }
     }
@@ -101,7 +98,6 @@ pub struct DialVisualParams<'a> {
 
 pub struct VerticalSliderVisualParams<'a> {
     pub is_top: bool,
-    pub unpaired: bool,
     pub title: &'a str,
     pub volume_pct: i32,
     pub max_pct: i32,
@@ -1203,18 +1199,16 @@ fn render_dial_slider(cr: &cairo::Context, w: f64, h: f64, p: &DialVisualParams<
     let _ = cr.stroke();
 }
 
-/// Renders either one half of an auto-stitched `1×2` vertical volume slider or a compact `1×1`
-/// unpaired slider preview matching the sleek minimalist fader aesthetic.
+/// Renders either the Top (`+`) or Bottom (`-`) half of an auto-stitched `1×2` vertical volume
+/// slider onto a strictly transparent canvas so custom Stream Deck page wallpapers shine cleanly
+/// underneath both around the fader and through the hollow circular thumb ring.
 pub fn render_key_vertical_slider(
     cr: &cairo::Context,
     w: f64,
     h: f64,
     p: &VerticalSliderVisualParams<'_>,
 ) {
-    // Pure #000000 key backdrop
-    cr.set_source_rgb(0.0, 0.0, 0.0);
-    let _ = cr.paint();
-
+    // Strictly transparent backdrop — only apply a subtle translucent crimson tint when muted
     if p.muted {
         cr.set_source_rgba(239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 0.16);
         let _ = cr.paint();
@@ -1233,49 +1227,27 @@ pub fn render_key_vertical_slider(
     let vol_frac = (p.volume_pct.clamp(0, p.max_pct) as f64) / max_f;
     let unity_frac = (100.0 / max_f).min(1.0);
 
-    // Virtual vertical span: 2 keys + physical bezel gap (~13% of key height) for 1x2 pairs
-    let bezel_gap = if p.unpaired { 0.0 } else { h * 0.13 };
-    let vh = if p.unpaired { h } else { 2.0 * h + bezel_gap };
-    let y_shift = if p.unpaired || p.is_top {
-        0.0
-    } else {
-        h + bezel_gap
-    };
+    // Virtual vertical span: 2 keys + physical bezel gap (~13% of key height)
+    let bezel_gap = h * 0.13;
+    let vh = 2.0 * h + bezel_gap;
+    let y_shift = if p.is_top { 0.0 } else { h + bezel_gap };
 
     let cx = w * 0.5;
-    let track_w = if p.unpaired {
-        if p.show_label { w * 0.105 } else { w * 0.12 }
-    } else {
-        w * 0.155
-    };
+    let track_w = w * 0.155;
     let track_r = track_w * 0.5;
-    let thumb_r = if p.unpaired {
-        if p.show_label { w * 0.085 } else { w * 0.105 }
-    } else if p.show_label {
-        w * 0.122
-    } else {
-        w * 0.132
-    };
-    let stroke_w = if p.unpaired {
-        (w * 0.034).max(1.8)
-    } else {
-        (w * 0.042).max(2.1)
-    };
+    let thumb_r = if p.show_label { w * 0.122 } else { w * 0.132 };
+    let stroke_w = (w * 0.042).max(2.1);
     let thumb_outer = thumb_r + stroke_w * 0.5;
 
     // Reserve guaranteed clearance above/below the circular thumb at 100% and 0%
     // so the knob ring never overlaps custom top labels or bottom volume readouts.
     let pad_top = if p.show_label {
         h * 0.24 + thumb_outer
-    } else if p.unpaired {
-        h * 0.07 + thumb_outer
     } else {
         h * 0.06 + thumb_outer
     };
     let pad_bot = if p.show_label {
         h * 0.25 + thumb_outer
-    } else if p.unpaired {
-        h * 0.20 + thumb_outer
     } else {
         h * 0.06 + thumb_outer
     };
@@ -1284,16 +1256,15 @@ pub fn render_key_vertical_slider(
     let track_len = bot_y - top_y;
     let thumb_y = bot_y - track_len * vol_frac;
 
+    // Isolate the slider track + hollow thumb cutout in an offscreen Cairo group so
+    // `Operator::Clear` erases ONLY the track behind the hollow thumb — preserving any
+    // pre-painted page wallpaper tile on physical Stream Deck hardware (`hardware.rs`)
+    // as well as full alpha transparency on the Studio GTK4 canvas (`canvas.rs`).
+    cr.push_group();
     let _ = cr.save();
     cr.translate(0.0, -y_shift);
 
-    // 1. Hollow pill outline for full track (sleek Elgato fader silhouette)
-    rounded_rect_path(cr, cx - track_w * 0.5, top_y, track_w, track_len, track_r);
-    cr.set_source_rgba(active_rgb.0, active_rgb.1, active_rgb.2, if p.muted { 0.85 } else { 0.92 });
-    cr.set_line_width((w * 0.032).max(1.8));
-    let _ = cr.stroke();
-
-    // 2. Filled active lower portion (clipped cleanly to the pill track)
+    // 1. Filled active lower portion (clipped cleanly to the pill track)
     let fill_h = (bot_y - thumb_y).max(0.0);
     if fill_h > 0.5 {
         let _ = cr.save();
@@ -1306,7 +1277,7 @@ pub fn render_key_vertical_slider(
             let _ = cr.fill();
         } else if p.live_meter {
             // Subtle track fill up to thumb
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.22);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.24);
             cr.rectangle(cx - track_w * 0.5, thumb_y, track_w, fill_h);
             let _ = cr.fill();
 
@@ -1348,6 +1319,12 @@ pub fn render_key_vertical_slider(
         let _ = cr.restore();
     }
 
+    // 2. Hollow pill outline for full track (sleek minimalist fader silhouette)
+    rounded_rect_path(cr, cx - track_w * 0.5, top_y, track_w, track_len, track_r);
+    cr.set_source_rgba(active_rgb.0, active_rgb.1, active_rgb.2, if p.muted { 0.85 } else { 0.92 });
+    cr.set_line_width((w * 0.032).max(1.8));
+    let _ = cr.stroke();
+
     // Unity 100% horizontal tick when Max Volume = 150%
     if p.max_pct > 100 {
         let uy = bot_y - track_len * unity_frac;
@@ -1359,12 +1336,15 @@ pub fn render_key_vertical_slider(
         let _ = cr.stroke();
     }
 
-    // 3. Circular hollow-ring fader thumb (matches reference screenshot!)
-    // Clear inner disc to pure black so track behind thumb breaks cleanly
-    cr.new_path();
-    cr.arc(cx, thumb_y, thumb_r + stroke_w * 0.5, 0.0, 2.0 * PI);
-    cr.set_source_rgb(0.0, 0.0, 0.0);
-    let _ = cr.fill();
+    // 3. Circular hollow-ring fader thumb with true transparent interior cutout
+    {
+        let _ = cr.save();
+        cr.set_operator(cairo::Operator::Clear);
+        cr.new_path();
+        cr.arc(cx, thumb_y, thumb_r + stroke_w * 0.5, 0.0, 2.0 * PI);
+        let _ = cr.fill();
+        let _ = cr.restore();
+    }
 
     cr.new_path();
     cr.arc(cx, thumb_y, thumb_r, 0.0, 2.0 * PI);
@@ -1380,58 +1360,71 @@ pub fn render_key_vertical_slider(
     let _ = cr.stroke();
 
     let _ = cr.restore();
+    let _ = cr.pop_group_to_source();
+    let _ = cr.paint();
 
-    // 4. Optional micro-labels (off by default for pure minimalist look)
+    // 4. Optional micro-labels with crisp drop shadow for legibility over custom wallpapers
     if p.show_label {
-        if p.unpaired || p.is_top {
+        if p.is_top {
+            let fs = (w * 0.125).clamp(9.0, 15.0);
+            draw_fitted_text(
+                cr,
+                p.title,
+                w * 0.06,
+                h * 0.04 + 1.0,
+                fs,
+                w * 0.88,
+                true,
+                pango::Alignment::Center,
+                (0.0, 0.0, 0.0, 0.72),
+            );
             draw_fitted_text(
                 cr,
                 p.title,
                 w * 0.06,
                 h * 0.04,
-                (w * 0.125).clamp(9.0, 15.0),
+                fs,
                 w * 0.88,
                 true,
                 pango::Alignment::Center,
-                (0.88, 0.90, 0.95, 0.95),
+                (0.92, 0.94, 0.98, 0.98),
             );
-        }
-        if p.unpaired || !p.is_top {
+        } else {
             let txt = format_volume_text(p.volume_pct, p.muted, p.use_db);
             let col = if p.muted {
                 (239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 1.0)
             } else {
-                (0.92, 0.94, 0.98, 0.95)
+                (0.94, 0.96, 1.0, 0.98)
             };
+            let fs = (w * 0.135).clamp(9.0, 16.0);
+            draw_fitted_text(
+                cr,
+                &txt,
+                w * 0.06,
+                h * 0.80 + 1.0,
+                fs,
+                w * 0.88,
+                true,
+                pango::Alignment::Center,
+                (0.0, 0.0, 0.0, 0.75),
+            );
             draw_fitted_text(
                 cr,
                 &txt,
                 w * 0.06,
                 h * 0.80,
-                (w * 0.135).clamp(9.0, 16.0),
+                fs,
                 w * 0.88,
                 true,
                 pango::Alignment::Center,
                 col,
             );
         }
-    } else if p.unpaired {
-        // Subtle "1x2" hint when unpaired and labels are off
-        draw_fitted_text(
-            cr,
-            "1×2",
-            w * 0.1,
-            h * 0.81,
-            (w * 0.12).clamp(8.5, 13.0),
-            w * 0.8,
-            true,
-            pango::Alignment::Center,
-            (0.55, 0.58, 0.66, 0.9),
-        );
     }
 }
 
-/// Renders standalone `1×1` LCD keys (`Mute Toggle`, `Set Volume`, `Switch Default Device`).
+/// Renders standalone `1×1` LCD keys (`Mute Toggle`, `Set Volume`, `Switch Default Device`)
+/// onto a strictly transparent canvas so custom Stream Deck page wallpapers shine cleanly through.
 pub fn render_key_standalone(
     cr: &cairo::Context,
     w: f64,
@@ -1446,10 +1439,7 @@ pub fn render_key_standalone(
         custom_rgb
     };
 
-    // Pure #000000 backdrop + subtle state wash
-    cr.set_source_rgb(0.0, 0.0, 0.0);
-    let _ = cr.paint();
-
+    // Strictly transparent backdrop when unmuted; translucent crimson alert frame when muted
     if p.muted && p.key_mode == KeyMode::MuteToggle {
         rounded_rect_path(cr, 2.0 * s, 2.0 * s, w - 4.0 * s, h - 4.0 * s, 14.0 * s);
         cr.set_source_rgba(239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 0.22);
@@ -1457,13 +1447,20 @@ pub fn render_key_standalone(
         cr.set_source_rgba(239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 0.85);
         cr.set_line_width(2.0 * s);
         let _ = cr.stroke();
-    } else {
-        rounded_rect_path(cr, 2.0 * s, 2.0 * s, w - 4.0 * s, h - 4.0 * s, 14.0 * s);
-        cr.set_source_rgba(accent.0, accent.1, accent.2, 0.10);
-        let _ = cr.fill();
     }
 
-    // Top device title
+    // Top device title with soft drop shadow for legibility over any deck wallpaper
+    draw_fitted_text(
+        cr,
+        p.title,
+        7.0 * s,
+        9.0 * s,
+        12.5 * s,
+        w - 14.0 * s,
+        true,
+        pango::Alignment::Center,
+        (0.0, 0.0, 0.0, 0.75),
+    );
     draw_fitted_text(
         cr,
         p.title,
@@ -1473,7 +1470,7 @@ pub fn render_key_standalone(
         w - 14.0 * s,
         true,
         pango::Alignment::Center,
-        (0.92, 0.94, 0.98, 0.95),
+        (0.95, 0.96, 1.0, 0.98),
     );
 
     // Center curved DX mini-arc + icon
@@ -1485,8 +1482,15 @@ pub fn render_key_standalone(
     let a_sweep = 250.0f64;
 
     cr.set_line_cap(cairo::LineCap::Round);
+    // Subtle dark backing halo under track for crisp separation over busy wallpapers
+    cr.set_line_width(arc_w + 2.0 * s);
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.42);
+    cr.new_path();
+    cr.arc(cx, cy, arc_r, a_start, (145.0 + a_sweep).to_radians());
+    let _ = cr.stroke();
+
     cr.set_line_width(arc_w);
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.20);
     cr.new_path();
     cr.arc(cx, cy, arc_r, a_start, (145.0 + a_sweep).to_radians());
     let _ = cr.stroke();
@@ -1536,7 +1540,7 @@ pub fn render_key_standalone(
         icon_rgb,
     );
 
-    // Bottom status readout
+    // Bottom status readout with soft drop shadow
     let bottom_txt = match p.key_mode {
         KeyMode::MuteToggle => format_volume_text(p.volume_pct, p.muted, p.use_db),
         KeyMode::SetVolume => format!("SET {}%", p.preset_pct.clamp(0, p.max_pct)),
@@ -1547,19 +1551,30 @@ pub fn render_key_standalone(
                 "SWITCH".to_string()
             }
         }
-        KeyMode::VolumeSlider => format_volume_text(p.volume_pct, p.muted, p.use_db),
     };
     let bottom_col = if p.muted && p.key_mode == KeyMode::MuteToggle {
         (239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 1.0)
     } else {
-        (0.94, 0.96, 1.0, 1.0)
+        (0.95, 0.97, 1.0, 1.0)
     };
+    let bottom_fs = if p.use_db && !p.muted { 12.0 * s } else { 14.0 * s };
+    draw_fitted_text(
+        cr,
+        &bottom_txt,
+        6.0 * s,
+        h - 22.0 * s,
+        bottom_fs,
+        w - 12.0 * s,
+        true,
+        pango::Alignment::Center,
+        (0.0, 0.0, 0.0, 0.78),
+    );
     draw_fitted_text(
         cr,
         &bottom_txt,
         6.0 * s,
         h - 23.0 * s,
-        if p.use_db && !p.muted { 12.0 * s } else { 14.0 * s },
+        bottom_fs,
         w - 12.0 * s,
         true,
         pango::Alignment::Center,

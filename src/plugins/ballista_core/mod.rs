@@ -7,6 +7,7 @@ pub mod launcher;
 pub mod media;
 pub mod multi_action;
 pub mod run_command;
+pub mod soundboard;
 pub mod system_metrics;
 pub mod timer_dial;
 pub mod volume;
@@ -103,6 +104,16 @@ impl BallistaPlugin for BallistaCorePlugin {
                 show_in_sidebar: true,
             },
             ActionDescriptor {
+                id: "ballista.soundboard".into(),
+                name: "Soundboard".into(),
+                description: "Play audio clips (WAV, FLAC, MP3, M4A) with Play/Stop, Overlap, Restart, Loop, and Stop All modes, 1–5s Fade In/Out, per-clip Volume, and PipeWire Output routing.".into(),
+                icon_name: "ballista-soundboard-symbolic".into(),
+                caps: TargetCaps::KEYS_AND_DIALS,
+                default_title: "Soundboard".into(),
+                title_editable: TargetCaps::KEYS_ONLY,
+                show_in_sidebar: true,
+            },
+            ActionDescriptor {
                 id: "ballista.folder".into(),
                 name: "Folder".into(),
                 description: "Group actions into nested folders with an automatic Back key.".into(),
@@ -184,6 +195,7 @@ impl BallistaPlugin for BallistaCorePlugin {
             "ballista.calendar" => Some(Box::new(calendar::CalendarAction::new())),
             "ballista.media" => Some(Box::new(media::MediaAction::new())),
             "ballista.volume" => Some(Box::new(volume::VolumeControlAction::new())),
+            "ballista.soundboard" => Some(Box::new(soundboard::SoundboardAction::new())),
             "ballista.folder" => Some(Box::new(folder::FolderAction::new())),
             "ballista.folder_back" => Some(Box::new(folder::FolderBackAction::new())),
             "ballista.multi_action" => Some(Box::new(multi_action::MultiActionRunner::new())),
@@ -204,11 +216,11 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
-    fn ballista_core_registers_all_12_visible_actions_with_strict_surface_caps() {
+    fn ballista_core_registers_all_13_visible_actions_with_strict_surface_caps() {
         let plugin = BallistaCorePlugin::new();
         let descs = plugin.actions();
         let visible: Vec<&ActionDescriptor> = descs.iter().filter(|d| d.show_in_sidebar).collect();
-        assert_eq!(visible.len(), 12);
+        assert_eq!(visible.len(), 13);
 
         let cap_of = |id: &str| {
             descs
@@ -221,6 +233,7 @@ mod tests {
         // Dual-Surface Showcase Actions (Keys + Dials)
         assert_eq!(cap_of("ballista.media"), TargetCaps::KEYS_AND_DIALS);
         assert_eq!(cap_of("ballista.volume"), TargetCaps::KEYS_AND_DIALS);
+        assert_eq!(cap_of("ballista.soundboard"), TargetCaps::KEYS_AND_DIALS);
         assert_eq!(cap_of("ballista.system_metrics"), TargetCaps::KEYS_AND_DIALS);
         assert_eq!(cap_of("ballista.clock"), TargetCaps::KEYS_AND_DIALS);
         assert_eq!(cap_of("ballista.calendar"), TargetCaps::KEYS_AND_DIALS);
@@ -584,6 +597,7 @@ mod tests {
             "ballista.folder_back",
             "ballista.hotkey",
             "ballista.deck_control",
+            "ballista.soundboard",
         ] {
             assert!(
                 host.is_title_editable(BALLISTA_CORE_PLUGIN_ID, id, SlotSurface::Key),

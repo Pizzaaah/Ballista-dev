@@ -103,6 +103,86 @@ pub struct AudioGraphSnapshot {
     pub version: u64,
 }
 
+impl AudioGraphSnapshot {
+    /// Returns `true` when PipeWire's current system default for `kind` is a WaveController
+    /// virtual node (so core Volume Control must not target `@DEFAULT_AUDIO_SINK@`/`SOURCE@`).
+    pub fn default_is_wavecontroller(&self, kind: TargetKind) -> bool {
+        match kind {
+            TargetKind::Sink => {
+                self.default_sink
+                    .as_deref()
+                    .is_some_and(|n| is_wavecontroller_virtual_node(n, ""))
+                    || self.sinks.iter().any(|s| {
+                        s.is_default
+                            && is_wavecontroller_virtual_node(&s.node_name, &s.display_name)
+                    })
+            }
+            TargetKind::Source => {
+                self.default_source
+                    .as_deref()
+                    .is_some_and(|n| is_wavecontroller_virtual_node(n, ""))
+                    || self.sources.iter().any(|s| {
+                        s.is_default
+                            && is_wavecontroller_virtual_node(&s.node_name, &s.display_name)
+                    })
+            }
+            TargetKind::App => false,
+        }
+    }
+
+    /// Returns a copy of this snapshot with all WaveController-managed virtual PipeWire nodes
+    /// removed from `sinks`, `sources`, and `apps`, while preserving `default_sink`/`default_source`
+    /// metadata so callers can tell when WaveController owns the OS default.
+    pub fn without_wavecontroller(&self) -> Self {
+        Self {
+            sinks: self
+                .sinks
+                .iter()
+                .filter(|s| !is_wavecontroller_virtual_node(&s.node_name, &s.display_name))
+                .cloned()
+                .collect(),
+            sources: self
+                .sources
+                .iter()
+                .filter(|s| !is_wavecontroller_virtual_node(&s.node_name, &s.display_name))
+                .cloned()
+                .collect(),
+            apps: self
+                .apps
+                .iter()
+                .filter(|a| !is_wavecontroller_virtual_node(&a.binary, &a.name))
+                .cloned()
+                .collect(),
+            default_sink: self.default_sink.clone(),
+            default_source: self.default_source.clone(),
+            version: self.version,
+        }
+    }
+}
+
+/// Returns `true` for virtual PipeWire nodes created and managed by WaveController
+/// (output mixes, virtual source mixes, group-channel sinks, submix/FX loopbacks, meters).
+/// Physical Elgato hardware nodes (e.g. `alsa_output.usb-Elgato_Systems_Elgato_Wave_XLR...`)
+/// intentionally return `false`.
+pub fn is_wavecontroller_virtual_node(node_name: &str, display_name: &str) -> bool {
+    let n = node_name.trim().to_ascii_lowercase();
+    let d = display_name.trim().to_ascii_lowercase();
+    n.starts_with("wavecontroller_")
+        || n.starts_with("output.wavecontroller_")
+        || n.starts_with("input.wavecontroller_")
+        || n == "wavecontroller"
+        || n.starts_with("wave_meter_")
+        || n == "wave_mic_monitor"
+        || n.starts_with("output.wave_mic_monitor")
+        || n.starts_with("input.wave_mic_monitor")
+        || n == "wave_sink_monitor"
+        || n.starts_with("output.wave_sink_monitor")
+        || n.starts_with("input.wave_sink_monitor")
+        || d.starts_with("wavecontroller ")
+        || d.starts_with("wavecontroller_")
+        || d == "wavecontroller"
+}
+
 /// Ensures spawned PipeWire helper subprocesses receive `SIGTERM` if Ballista exits unexpectedly.
 pub(crate) fn apply_pdeathsig(cmd: &mut Command) {
     #[cfg(target_os = "linux")]
@@ -126,7 +206,11 @@ pub(crate) fn linear_to_pct(linear: f64) -> i32 {
 }
 
 /// Formats volume percentage or decibels cleanly for DX/Slider cards and LCD keys.
+/// Negative `vol_pct` represents an unavailable / unassigned target and formats as `"--"`.
 pub fn format_volume_text(vol_pct: i32, muted: bool, use_db: bool) -> String {
+    if vol_pct < 0 {
+        return "--".to_string();
+    }
     if muted {
         return "MUTE".to_string();
     }
@@ -188,9 +272,18 @@ fn is_internal_plumbing_node(node_name: &str, app_name: &str) -> bool {
     lower.starts_with("ballista_vu_")
         || lower.starts_with("vcp_monitor_")
         || lower.starts_with("wave_meter_")
+        || lower == "wave_mic_monitor"
+        || lower.starts_with("output.wave_mic_monitor")
+        || lower.starts_with("input.wave_mic_monitor")
+        || lower == "wave_sink_monitor"
+        || lower.starts_with("output.wave_sink_monitor")
+        || lower.starts_with("input.wave_sink_monitor")
         || lower.starts_with("output.wavecontroller_submix_")
         || lower.starts_with("input.wavecontroller_submix_")
         || lower.starts_with("wavecontroller_submix_")
+        || lower.starts_with("output.wavecontroller_fx_")
+        || lower.starts_with("input.wavecontroller_fx_")
+        || lower.starts_with("wavecontroller_fx_")
         || lower.ends_with(".monitor")
         || app_lower.starts_with("ballista_vu_")
         || app_lower == "pavucontrol"
@@ -587,7 +680,28 @@ impl PwGraphParser {
     }
 }
 
-/// Resolves a target device or application stream against an `AudioGraphSnapshot`.
+fn is_default_token(kind: TargetKind, target_id: &str) -> bool {
+    match kind {
+        TargetKind::Sink => {
+            target_id.is_empty()
+                || target_id == DEFAULT_SINK_TOKEN
+                || target_id == "@DEFAULT_SINK@"
+        }
+        TargetKind::Source => {
+            target_id.is_empty()
+                || target_id == DEFAULT_SOURCE_TOKEN
+                || target_id == "@DEFAULT_SOURCE@"
+        }
+        TargetKind::App => false,
+    }
+}
+
+/// Resolves a target device or application stream against an `AudioGraphSnapshot` for
+/// core Volume Control, strictly excluding WaveController virtual PipeWire nodes (Option A):
+/// - Any explicit `WaveController_*` target resolves as unavailable (`Select Device`).
+/// - When PipeWire's OS default sink/source is a WaveController virtual node, `@DEFAULT_AUDIO_*@`
+///   also resolves as unavailable (`Select Device`) rather than guessing another output or
+///   mutating WaveController's virtual mixer out-of-band.
 pub fn resolve_target_in_snapshot(
     snap: &AudioGraphSnapshot,
     kind: TargetKind,
@@ -595,18 +709,36 @@ pub fn resolve_target_in_snapshot(
 ) -> AudioTargetStatus {
     match kind {
         TargetKind::Sink => {
-            let want_default = target_id.is_empty()
-                || target_id == DEFAULT_SINK_TOKEN
-                || target_id == "@DEFAULT_SINK@";
+            let want_default = is_default_token(TargetKind::Sink, target_id);
+            if (want_default && snap.default_is_wavecontroller(TargetKind::Sink))
+                || (!want_default && is_wavecontroller_virtual_node(target_id, ""))
+            {
+                return AudioTargetStatus {
+                    volume_pct: -1,
+                    muted: false,
+                    display_name: "Select Device".to_string(),
+                    node_name: String::new(),
+                    icon_name: None,
+                    is_default: want_default,
+                    available: false,
+                    node_ids: Vec::new(),
+                };
+            }
             let found = if want_default {
                 snap.sinks
                     .iter()
+                    .filter(|s| !is_wavecontroller_virtual_node(&s.node_name, &s.display_name))
                     .find(|s| s.is_default)
-                    .or_else(|| snap.sinks.first())
+                    .or_else(|| {
+                        snap.sinks
+                            .iter()
+                            .find(|s| !is_wavecontroller_virtual_node(&s.node_name, &s.display_name))
+                    })
             } else {
-                snap.sinks
-                    .iter()
-                    .find(|s| s.node_name == target_id || s.id.to_string() == target_id)
+                snap.sinks.iter().find(|s| {
+                    !is_wavecontroller_virtual_node(&s.node_name, &s.display_name)
+                        && (s.node_name == target_id || s.id.to_string() == target_id)
+                })
             };
             if let Some(d) = found {
                 AudioTargetStatus {
@@ -634,18 +766,36 @@ pub fn resolve_target_in_snapshot(
             }
         }
         TargetKind::Source => {
-            let want_default = target_id.is_empty()
-                || target_id == DEFAULT_SOURCE_TOKEN
-                || target_id == "@DEFAULT_SOURCE@";
+            let want_default = is_default_token(TargetKind::Source, target_id);
+            if (want_default && snap.default_is_wavecontroller(TargetKind::Source))
+                || (!want_default && is_wavecontroller_virtual_node(target_id, ""))
+            {
+                return AudioTargetStatus {
+                    volume_pct: -1,
+                    muted: false,
+                    display_name: "Select Device".to_string(),
+                    node_name: String::new(),
+                    icon_name: None,
+                    is_default: want_default,
+                    available: false,
+                    node_ids: Vec::new(),
+                };
+            }
             let found = if want_default {
                 snap.sources
                     .iter()
+                    .filter(|s| !is_wavecontroller_virtual_node(&s.node_name, &s.display_name))
                     .find(|s| s.is_default)
-                    .or_else(|| snap.sources.first())
+                    .or_else(|| {
+                        snap.sources
+                            .iter()
+                            .find(|s| !is_wavecontroller_virtual_node(&s.node_name, &s.display_name))
+                    })
             } else {
-                snap.sources
-                    .iter()
-                    .find(|s| s.node_name == target_id || s.id.to_string() == target_id)
+                snap.sources.iter().find(|s| {
+                    !is_wavecontroller_virtual_node(&s.node_name, &s.display_name)
+                        && (s.node_name == target_id || s.id.to_string() == target_id)
+                })
             };
             if let Some(d) = found {
                 AudioTargetStatus {
@@ -674,7 +824,7 @@ pub fn resolve_target_in_snapshot(
         }
         TargetKind::App => {
             let needle = target_id.trim().to_ascii_lowercase();
-            if needle.is_empty() {
+            if needle.is_empty() || is_wavecontroller_virtual_node(&needle, "") {
                 return AudioTargetStatus {
                     display_name: "App Audio".to_string(),
                     is_default: false,
@@ -685,6 +835,7 @@ pub fn resolve_target_in_snapshot(
             let matching: Vec<&AppStreamEntry> = snap
                 .apps
                 .iter()
+                .filter(|a| !is_wavecontroller_virtual_node(&a.binary, &a.name))
                 .filter(|a| {
                     let nl = a.name.to_ascii_lowercase();
                     let bl = a.binary.to_ascii_lowercase();
@@ -727,12 +878,14 @@ enum PendingCmd {
         node_ids: Vec<u32>,
         vol_pct: i32,
         max_pct: i32,
+        allow_default_fallback: bool,
     },
     SetMute {
         kind: TargetKind,
         target_id: String,
         node_ids: Vec<u32>,
         mute: Option<bool>, // None = toggle
+        allow_default_fallback: bool,
     },
     SetDefault {
         kind: TargetKind,
@@ -925,6 +1078,25 @@ impl PipeWireAudioService {
         self.state.lock().unwrap().snapshot.clone()
     }
 
+    /// Snapshot filtered for core `Volume Control` (excludes all WaveController virtual nodes,
+    /// while `snapshot()` preserves them for `Soundboard` output routing).
+    pub fn snapshot_for_volume_control(&self) -> AudioGraphSnapshot {
+        self.snapshot().without_wavecontroller()
+    }
+
+    /// Returns `true` when `target_id` is excluded from core `Volume Control` because it is
+    /// either an explicit WaveController virtual node or `@DEFAULT_AUDIO_*@` while WaveController
+    /// holds the PipeWire system default.
+    pub fn is_target_excluded(&self, kind: TargetKind, target_id: &str) -> bool {
+        if is_wavecontroller_virtual_node(target_id, "") {
+            return true;
+        }
+        if is_default_token(kind, target_id) {
+            return self.snapshot().default_is_wavecontroller(kind);
+        }
+        false
+    }
+
     pub fn version(&self) -> u64 {
         self.state.lock().unwrap().version
     }
@@ -949,7 +1121,15 @@ impl PipeWireAudioService {
     }
 
     pub fn set_volume(&self, kind: TargetKind, target_id: &str, vol_pct: i32, max_pct: i32) {
-        let status = self.resolve_target(kind, target_id);
+        let snap = self.snapshot();
+        let want_default = is_default_token(kind, target_id);
+        if is_wavecontroller_virtual_node(target_id, "")
+            || (want_default && snap.default_is_wavecontroller(kind))
+        {
+            return;
+        }
+        let status = resolve_target_in_snapshot(&snap, kind, target_id);
+        let allow_default_fallback = want_default && !snap.default_is_wavecontroller(kind);
         let clamped = vol_pct.clamp(0, max_pct.clamp(100, 150));
         let now = Instant::now();
 
@@ -1003,13 +1183,22 @@ impl PipeWireAudioService {
                 node_ids: status.node_ids,
                 vol_pct: clamped,
                 max_pct: max_pct.clamp(100, 150),
+                allow_default_fallback,
             },
         );
         self.cmd_cv.notify_one();
     }
 
     pub fn toggle_mute(&self, kind: TargetKind, target_id: &str) {
-        let status = self.resolve_target(kind, target_id);
+        let snap = self.snapshot();
+        let want_default = is_default_token(kind, target_id);
+        if is_wavecontroller_virtual_node(target_id, "")
+            || (want_default && snap.default_is_wavecontroller(kind))
+        {
+            return;
+        }
+        let status = resolve_target_in_snapshot(&snap, kind, target_id);
+        let allow_default_fallback = want_default && !snap.default_is_wavecontroller(kind);
         let new_mute = !status.muted;
         let now = Instant::now();
 
@@ -1058,18 +1247,25 @@ impl PipeWireAudioService {
             target_id: target_id.to_string(),
             node_ids: status.node_ids,
             mute: Some(new_mute),
+            allow_default_fallback,
         });
         self.cmd_cv.notify_one();
     }
 
     pub fn set_default_device(&self, kind: TargetKind, target_id: &str) {
-        if kind == TargetKind::App {
+        if kind == TargetKind::App || self.is_target_excluded(kind, target_id) {
             return;
         }
         let status = self.resolve_target(kind, target_id);
+        if !status.available
+            || status.node_name.is_empty()
+            || is_wavecontroller_virtual_node(&status.node_name, &status.display_name)
+        {
+            return;
+        }
         let node_id = status.node_ids.first().copied();
 
-        if !status.node_name.is_empty() {
+        {
             let mut g = self.state.lock().unwrap();
             match kind {
                 TargetKind::Sink => {
@@ -1411,7 +1607,11 @@ fn execute_pending_cmd(cmd: PendingCmd) {
             node_ids,
             vol_pct,
             max_pct,
+            allow_default_fallback,
         } => {
+            if is_wavecontroller_virtual_node(&target_id, "") {
+                return;
+            }
             let vol_str = format!("{:.2}", vol_pct as f64 / 100.0);
             let limit_str = format!("{:.2}", max_pct as f64 / 100.0);
             let mut ok = false;
@@ -1423,7 +1623,7 @@ fn execute_pending_cmd(cmd: PendingCmd) {
                         ok = true;
                     }
                 }
-            } else if kind != TargetKind::App {
+            } else if kind != TargetKind::App && allow_default_fallback {
                 let wp_target = if kind == TargetKind::Source {
                     DEFAULT_SOURCE_TOKEN
                 } else {
@@ -1439,19 +1639,19 @@ fn execute_pending_cmd(cmd: PendingCmd) {
                 let pct_s = format!("{vol_pct}%");
                 match kind {
                     TargetKind::Sink => {
-                        let t = if target_id.is_empty() || target_id == DEFAULT_SINK_TOKEN {
-                            "@DEFAULT_SINK@"
-                        } else {
-                            &target_id
-                        };
+                        let is_def = is_default_token(TargetKind::Sink, &target_id);
+                        if is_def && !allow_default_fallback {
+                            return;
+                        }
+                        let t = if is_def { "@DEFAULT_SINK@" } else { &target_id };
                         let _ = run_quiet("pactl", &["set-sink-volume", t, &pct_s]);
                     }
                     TargetKind::Source => {
-                        let t = if target_id.is_empty() || target_id == DEFAULT_SOURCE_TOKEN {
-                            "@DEFAULT_SOURCE@"
-                        } else {
-                            &target_id
-                        };
+                        let is_def = is_default_token(TargetKind::Source, &target_id);
+                        if is_def && !allow_default_fallback {
+                            return;
+                        }
+                        let t = if is_def { "@DEFAULT_SOURCE@" } else { &target_id };
                         let _ = run_quiet("pactl", &["set-source-volume", t, &pct_s]);
                     }
                     TargetKind::App => {
@@ -1468,7 +1668,11 @@ fn execute_pending_cmd(cmd: PendingCmd) {
             target_id,
             node_ids,
             mute,
+            allow_default_fallback,
         } => {
+            if is_wavecontroller_virtual_node(&target_id, "") {
+                return;
+            }
             let wp_val = match mute {
                 Some(true) => "1",
                 Some(false) => "0",
@@ -1482,7 +1686,7 @@ fn execute_pending_cmd(cmd: PendingCmd) {
                         ok = true;
                     }
                 }
-            } else if kind != TargetKind::App {
+            } else if kind != TargetKind::App && allow_default_fallback {
                 let wp_target = if kind == TargetKind::Source {
                     DEFAULT_SOURCE_TOKEN
                 } else {
@@ -1499,19 +1703,19 @@ fn execute_pending_cmd(cmd: PendingCmd) {
                 };
                 match kind {
                     TargetKind::Sink => {
-                        let t = if target_id.is_empty() || target_id == DEFAULT_SINK_TOKEN {
-                            "@DEFAULT_SINK@"
-                        } else {
-                            &target_id
-                        };
+                        let is_def = is_default_token(TargetKind::Sink, &target_id);
+                        if is_def && !allow_default_fallback {
+                            return;
+                        }
+                        let t = if is_def { "@DEFAULT_SINK@" } else { &target_id };
                         let _ = run_quiet("pactl", &["set-sink-mute", t, pa_val]);
                     }
                     TargetKind::Source => {
-                        let t = if target_id.is_empty() || target_id == DEFAULT_SOURCE_TOKEN {
-                            "@DEFAULT_SOURCE@"
-                        } else {
-                            &target_id
-                        };
+                        let is_def = is_default_token(TargetKind::Source, &target_id);
+                        if is_def && !allow_default_fallback {
+                            return;
+                        }
+                        let t = if is_def { "@DEFAULT_SOURCE@" } else { &target_id };
                         let _ = run_quiet("pactl", &["set-source-mute", t, pa_val]);
                     }
                     TargetKind::App => {
@@ -1528,6 +1732,9 @@ fn execute_pending_cmd(cmd: PendingCmd) {
             target_id,
             node_id,
         } => {
+            if is_wavecontroller_virtual_node(&target_id, "") {
+                return;
+            }
             let mut ok = false;
             if let Some(id) = node_id {
                 let id_s = id.to_string();

@@ -1,6 +1,6 @@
 [package]
 name = "ballista"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2024"
 description = "A fast, modern Elgato Stream Deck companion for Linux"
 authors = ["Oscar Parada"]
@@ -24,6 +24,7 @@ gdk-pixbuf = "0.22"
 cairo-rs = "0.22"
 pango = "0.22"
 pangocairo = "0.22"
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "wav", "flac", "isomp4", "aac", "alac", "pcm", "adpcm", "opt-simd"] }
 
 [profile.release]
 lto = "thin"

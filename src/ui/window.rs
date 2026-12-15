@@ -1180,6 +1180,7 @@ impl MainWindow {
                 let mut need_refresh_rows = false;
                 let mut need_sync_page = false;
                 let mut select_slot_after: Option<String> = None;
+                let mut extra_redraw_slots: Vec<String> = Vec::new();
 
                 // Apply updated native settings back into KeyAction persistence model (persist only if changed)
                 if let Some(settings_map) = updated_settings {
@@ -1223,6 +1224,56 @@ impl MainWindow {
                         }
                         HostCommand::SelectSlot(sel_slot) => {
                             select_slot_after = Some(sel_slot);
+                        }
+                        HostCommand::MirrorSlotSettings {
+                            target_slot,
+                            updates,
+                        } => {
+                            let partner_target = if let Some(k) = target_slot
+                                .strip_prefix("key_")
+                                .and_then(|s| s.parse::<usize>().ok())
+                            {
+                                Some(InspectorTarget::Key(k))
+                            } else if let Some(d) = target_slot
+                                .strip_prefix("dial_")
+                                .and_then(|s| s.parse::<usize>().ok())
+                            {
+                                Some(InspectorTarget::Dial(d))
+                            } else if target_slot == "touchscreen" {
+                                Some(InspectorTarget::Touchscreen)
+                            } else {
+                                None
+                            };
+                            if let Some(pt) = partner_target {
+                                mutate_dev_profile(&mut |prof| {
+                                    if let Some(page) = prof.current_page_mut() {
+                                        if let Some(action) = match pt {
+                                            InspectorTarget::Key(k) => page.keys.get_mut(&k),
+                                            InspectorTarget::Dial(d) => page.dial_actions.get_mut(&d),
+                                            InspectorTarget::Touchscreen => {
+                                                page.touchscreen_action.as_mut()
+                                            }
+                                        } {
+                                            for (k, v) in &updates {
+                                                let val_str = match v {
+                                                    serde_json::Value::String(s) => s.clone(),
+                                                    serde_json::Value::Number(n) => n.to_string(),
+                                                    serde_json::Value::Bool(b) => b.to_string(),
+                                                    serde_json::Value::Null => String::new(),
+                                                    other => other.to_string(),
+                                                };
+                                                action.raw_settings.insert(k.clone(), v.clone());
+                                                action.parameters.insert(k.clone(), val_str);
+                                            }
+                                        }
+                                    }
+                                });
+                                let _ = nh_nat.update_slot_settings(&device_key, &target_slot, updates);
+                                need_persist = true;
+                                if !extra_redraw_slots.contains(&target_slot) {
+                                    extra_redraw_slots.push(target_slot);
+                                }
+                            }
                         }
                         HostCommand::RefreshConfigRows => {
                             need_refresh_rows = true;
@@ -1938,6 +1989,101 @@ impl MainWindow {
                                 }
                             });
                         }
+                        HostCommand::OpenAudioPicker { setting_key } => {
+                            let audio_filter = gtk::FileFilter::new();
+                            audio_filter.set_name(Some("Audio Files (WAV, FLAC, MP3, M4A)"));
+                            for pat in [
+                                "*.wav", "*.WAV", "*.flac", "*.FLAC", "*.mp3", "*.MP3", "*.m4a",
+                                "*.M4A",
+                            ] {
+                                audio_filter.add_pattern(pat);
+                            }
+                            for mime in [
+                                "audio/wav",
+                                "audio/x-wav",
+                                "audio/vnd.wave",
+                                "audio/flac",
+                                "audio/x-flac",
+                                "audio/mpeg",
+                                "audio/mp3",
+                                "audio/mp4",
+                                "audio/x-m4a",
+                                "audio/aac",
+                            ] {
+                                audio_filter.add_mime_type(mime);
+                            }
+                            let all_filter = gtk::FileFilter::new();
+                            all_filter.set_name(Some("All Files"));
+                            all_filter.add_pattern("*");
+                            let filters = gio::ListStore::new::<gtk::FileFilter>();
+                            filters.append(&audio_filter);
+                            filters.append(&all_filter);
+                            let dialog = gtk::FileDialog::builder()
+                                .title("Choose Audio File")
+                                .filters(&filters)
+                                .default_filter(&audio_filter)
+                                .modal(true)
+                                .build();
+                            let prof_f = prof_nat.clone();
+                            let nh_f = nh_nat.clone();
+                            let can_f = canvas_nat.clone();
+                            let insp_f = insp_nat.clone();
+                            let hw_f = hw_nat.clone();
+                            let devs_f = devs_nat.clone();
+                            let act_f = act_nat.clone();
+                            let persist_f = persist_nat.clone();
+                            let dkey_f = device_key.clone();
+                            let slot_f = slot.clone();
+                            let tgt_f = target;
+                            dialog.open(Some(&win_nat), gio::Cancellable::NONE, move |res| {
+                                if let Ok(file) = res {
+                                    if let Some(path) = file.path() {
+                                        let p_str = path.to_string_lossy().to_string();
+                                        let stem = path
+                                            .file_stem()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("")
+                                            .trim()
+                                            .to_string();
+                                        let mut updates = HashMap::new();
+                                        updates.insert(setting_key.clone(), serde_json::json!(p_str));
+                                        {
+                                            let mut prof = prof_f.borrow_mut();
+                                            if let Some(page) = prof.current_page_mut() {
+                                                let action = get_target_mut(page, tgt_f);
+                                                action.parameters.insert(setting_key.clone(), p_str.clone());
+                                                action.raw_settings.insert(setting_key.clone(), serde_json::json!(p_str));
+                                                if matches!(tgt_f, InspectorTarget::Key(_)) && !stem.is_empty() {
+                                                    let apply_auto = |app: &mut KeyAppearance| {
+                                                        app.promote_legacy_title_to_slots();
+                                                        app.materialize_all_slot_styles();
+                                                        if !app.is_slot_custom_override(TextVerticalAlign::Bottom) {
+                                                            let was_empty = app.raw_slot_text(TextVerticalAlign::Bottom).is_none();
+                                                            app.bottom_label = Some(stem.clone());
+                                                            if was_empty {
+                                                                app.ensure_slot_style_mut(TextVerticalAlign::Bottom).visible = true;
+                                                            }
+                                                            app.sync_legacy_summary();
+                                                        }
+                                                    };
+                                                    apply_auto(&mut action.appearance);
+                                                    for st in action.states.iter_mut() {
+                                                        apply_auto(st);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let _ = nh_f.update_slot_settings(&dkey_f, &slot_f, updates);
+                                        persist_f();
+                                        let prof = prof_f.borrow();
+                                        can_f.render_profile_page(&prof);
+                                        insp_f.set_key_action(get_target_ref(&prof, tgt_f));
+                                        drop(prof);
+                                        Self::sync_hardware(&devs_f, *act_f.borrow(), &hw_f, &prof_f.borrow());
+                                    }
+                                }
+                            });
+                        }
                         HostCommand::ExecuteMultiAction { steps } => {
                             let tx_bg = multi_tx.clone();
                             let dkey_bg = device_key.clone();
@@ -1965,6 +2111,14 @@ impl MainWindow {
                                         }
                                         MultiActionStep::Media { action } => {
                                             crate::plugins::ballista_core::media::trigger_mpris_action(&action);
+                                        }
+                                        MultiActionStep::PlaySound {
+                                            file_path,
+                                            volume,
+                                            output_device,
+                                        } => {
+                                            crate::plugins::ballista_core::soundboard::engine::SoundboardEngine::global()
+                                                .play_one_shot(&file_path, volume, &output_device);
                                         }
                                         ui_step @ (MultiActionStep::SwitchPage { .. }
                                         | MultiActionStep::Brightness { .. }
@@ -2106,6 +2260,34 @@ impl MainWindow {
                                     dev.kind,
                                     &dev_prof,
                                     &slot,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if !extra_redraw_slots.is_empty() {
+                    if is_gui_deck {
+                        if gui_window_open {
+                            for es in &extra_redraw_slots {
+                                canvas_nat.redraw_native_slot(es);
+                                insp_nat.redraw_native_preview(es);
+                            }
+                        } else {
+                            stale_nat.set(true);
+                        }
+                    }
+                    if !is_deck_sleeping && !sys_sleep_nat.get() {
+                        if let (Some(dev), Some(dev_prof)) =
+                            (target_dev.as_ref(), read_dev_profile())
+                        {
+                            for es in &extra_redraw_slots {
+                                hw_nat.borrow().sync_single_slot(
+                                    &dev.dev_path,
+                                    &device_key,
+                                    dev.kind,
+                                    &dev_prof,
+                                    es,
                                 );
                             }
                         }

@@ -1328,6 +1328,10 @@ fn install_user_artifacts(
                 "hicolor/scalable/apps/media-grid-3x3-symbolic.svg".to_string(),
                 "media-grid-3x3-symbolic.svg".to_string(),
             ),
+            (
+                "hicolor/scalable/apps/ballista-soundboard-symbolic.svg".to_string(),
+                "ballista-soundboard-symbolic.svg".to_string(),
+            ),
         ] {
             let from = src_icons.join(&rel);
             if from.is_file() {

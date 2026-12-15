@@ -156,6 +156,10 @@ pub enum BrightnessOp {
     Delta(i16),
 }
 
+fn default_sound_volume() -> u8 {
+    100
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MultiActionStep {
@@ -166,6 +170,13 @@ pub enum MultiActionStep {
     LaunchApp { desktop_id: String, app_name: String },
     OpenUrl { url: String },
     Media { action: String },
+    PlaySound {
+        file_path: String,
+        #[serde(default = "default_sound_volume")]
+        volume: u8,
+        #[serde(default)]
+        output_device: String,
+    },
     SwitchPage { target: String },
     Brightness { percent: u8 },
     TriggerKey { key_index: usize },
@@ -263,6 +274,14 @@ impl MultiActionStep {
                 format!("Open URL: {}", if url.is_empty() { "(empty)" } else { url.as_str() })
             }
             Self::Media { action } => format!("Media: {}", action),
+            Self::PlaySound { file_path, .. } => {
+                let name = std::path::Path::new(file_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("(choose audio)");
+                format!("Soundboard: {}", name)
+            }
             Self::SwitchPage { target } => format!("Switch Page: {}", target),
             Self::Brightness { percent } => format!("Brightness: {}%", percent),
             Self::TriggerKey { key_index } => format!("Trigger Key {}", key_index + 1),
@@ -350,9 +369,21 @@ pub enum HostCommand {
     OpenIconPicker {
         setting_key: String,
     },
+    /// Opens an audio file dialog (WAV, FLAC, MP3, M4A) and stores the chosen path in `setting_key`,
+    /// auto-titling the key from the file stem when the user has not set a custom title.
+    OpenAudioPicker {
+        setting_key: String,
+    },
     /// Programmatically moves GUI selection & Inspector focus to another slot on the same deck
     /// (e.g. `"key_0"` when jumping from an auto-stitched Media grid member to its top-left master key).
     SelectSlot(String),
+    /// Atomically mirrors setting updates onto a sibling slot on the same deck (e.g. Top Master
+    /// syncing PipeWire target & slider style to its Bottom `1×2` Volume Slider partner),
+    /// persisting to the profile and redrawing that sibling slot immediately.
+    MirrorSlotSettings {
+        target_slot: String,
+        updates: HashMap<String, Value>,
+    },
     RefreshConfigRows,
     DirtyVisual,
     PersistSettings,

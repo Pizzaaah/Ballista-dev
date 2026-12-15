@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <defs>
+    <style id="current-color-scheme" type="text/css">
+      .ColorScheme-Text { color: #ffffff; }
+    </style>
+  </defs>
+  <g class="ColorScheme-Text" fill="currentColor">
+    <!-- Rounded Soundboard Pad Frame -->
+    <path fill-rule="evenodd" d="M 4.9,3.5 H 19.1 A 3.4,3.4 0 0 1 22.5,6.9 V 17.1 A 3.4,3.4 0 0 1 19.1,20.5 H 4.9 A 3.4,3.4 0 0 1 1.5,17.1 V 6.9 A 3.4,3.4 0 0 1 4.9,3.5 Z M 4.9,5.5 A 1.4,1.4 0 0 0 3.5,6.9 V 17.1 A 1.4,1.4 0 0 0 4.9,18.5 H 19.1 A 1.4,1.4 0 0 0 20.5,17.1 V 6.9 A 1.4,1.4 0 0 0 19.1,5.5 Z"/>
+    <!-- Twin Top Status / Meter Indicators -->
+    <rect x="5.2" y="7.0" width="5.8" height="2.0" rx="1.0" opacity="0.65"/>
+    <rect x="15.8" y="7.0" width="3.0" height="2.0" rx="1.0" opacity="0.65"/>
+    <!-- Centered Play Triangle -->
+    <path d="M 9.6,10.35 C 9.6,9.95 10.05,9.72 10.40,9.93 L 15.65,13.18 C 15.98,13.38 15.98,13.86 15.65,14.06 L 10.40,17.31 C 10.05,17.52 9.6,17.29 9.6,16.89 Z"/>
+  </g>
+</svg>

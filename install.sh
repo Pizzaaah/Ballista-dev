@@ -120,6 +120,7 @@ if [[ "$UNINSTALL" == true ]]; then
     $SUDO_CMD rm -f "$ICONS_DIR/scalable/apps/store-badge-symbolic.svg"
     $SUDO_CMD rm -f "$ICONS_DIR/scalable/apps/media-grid-2x2-symbolic.svg"
     $SUDO_CMD rm -f "$ICONS_DIR/scalable/apps/media-grid-3x3-symbolic.svg"
+    $SUDO_CMD rm -f "$ICONS_DIR/scalable/apps/ballista-soundboard-symbolic.svg"
 
     if [[ "$PURGE" == true ]]; then
         warn "Purging Ballista plugins, settings, and cache..."
@@ -302,6 +303,9 @@ $SUDO_CMD install -Dm644 \
 $SUDO_CMD install -Dm644 \
     "$SCRIPT_DIR/resources/icons/hicolor/scalable/apps/media-grid-3x3-symbolic.svg" \
     "$ICONS_DIR/scalable/apps/media-grid-3x3-symbolic.svg"
+$SUDO_CMD install -Dm644 \
+    "$SCRIPT_DIR/resources/icons/hicolor/scalable/apps/ballista-soundboard-symbolic.svg" \
+    "$ICONS_DIR/scalable/apps/ballista-soundboard-symbolic.svg"
 
 # Substitute Exec= path if ~/.local/bin might not be in graphical session PATH
 DESKTOP_TMP="$(mktemp)"

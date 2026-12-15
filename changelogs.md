@@ -1,5 +1,14 @@
 # Changelogs
 
+## 0.2.7
+- Added native Rust **Core `Soundboard`** (`ballista.soundboard`) inside **Ballista Core** (`KEYS_AND_DIALS`) with 1:1 Elgato Stream Deck Soundboard parity:
+  - **Audio Formats & Playback Engine**: Supports **MP3**, **WAV**, **FLAC**, and **M4A** (AAC / ALAC) via pure-Rust `symphonia` decoding (with `ffmpeg` fallback), 64 MB decoded clip caching + streaming for long tracks, polyphonic soft-clipped overlap, click-free slew ramps, and zero idle audio subprocesses.
+  - **Full Action Modes, Fades, Volume & PipeWire Output Routing**: Includes **Play / Stop**, **Play / Overlap**, **Play / Restart**, **Loop / Stop**, and **Stop All Audio**; **Fade In**, **Fade Out**, and **Fade In & Out** (`1–5s`); `0–100%` clip volume; inline audio picker & preview (`▶`/`⏹`); PipeWire `Audio/Sink` routing (including WaveController virtual sinks); cross-page persistent playback; Multi-Action `PlaySound` step support; and custom monochrome **`ballista-soundboard-symbolic`** sidebar icon with live equalizer key artwork.
+- Refined **Core `Volume Control`** (`ballista.volume`):
+  - **Automatic `1×2` Vertical Stitching**: Vertically adjacent Volume Control keys targeting the same device automatically stitch into a `1×2` vertical slider without selecting a separate mode, with live-drop target/style inheritance, Top Master → Bottom mirroring (`MirrorSlotSettings`), intentional Bottom-target unpairing, and seamless legacy `"volume_slider"` migration.
+  - **Strictly Transparent `1×1` & `1×2` Key Visuals**: Removed opaque black backdrops on both standalone keys and stitched `1×2` sliders, isolating the hollow slider thumb cutout inside a Cairo group so custom page wallpapers shine cleanly underneath on both Studio Canvas and physical hardware.
+  - **Strict WaveController Virtual-Node Exclusion**: Excluded WaveController-managed virtual PipeWire sinks/sources (`WaveController_*`, `WaveController_Channel_*`, internal FX/monitor loopbacks) from core Volume Control device lists and command dispatch while keeping them available for Soundboard routing and preserving physical Elgato hardware (`Wave XLR`, etc.) and non-WaveController defaults untouched.
+
 ## 0.2.6
 - Improved **Ballista Store** image caching and screenshot gallery layout:
   - Hashed cached plugin icons and Spotlight thumbnails by URL and plugin version (`icon_<hash>.<ext>`, `thumb_<hash>.<ext>`) with automatic stale-file pruning and live Detail page refresh so updated Store icons appear immediately instead of sticking on legacy cached files.
