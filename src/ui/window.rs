@@ -265,6 +265,9 @@ impl MainWindow {
 
         // Phase 2 — Non-blocking Python StreamController bridge & plugin discovery
         let plugin_manager = Rc::new(RefCell::new(PluginManager::new()));
+        native_host.sync_external_editable_labels(
+            plugin_manager.borrow().external_editable_labels_snapshot(),
+        );
 
         let initial_dev = connected_devices.borrow().first().cloned();
         let initial_kind = initial_dev
@@ -3142,7 +3145,12 @@ impl MainWindow {
                     }
                 } else {
                     let action_stem = sel.action_id.split("::").last().unwrap_or(&sel.action_id);
-                    let mut states = pm_assign.borrow().resolve_action_states(&sel.plugin_id, action_stem);
+                    let (show_labels, mut states) = {
+                        let pm = pm_assign.borrow();
+                        let (sl, _) = pm.get_action_label_policy(&sel.plugin_id, &sel.action_id);
+                        let st = pm.resolve_action_states(&sel.plugin_id, action_stem);
+                        (sl, st)
+                    };
                     if !matches!(target, InspectorTarget::Key(_)) && states.len() > 1 {
                         states.truncate(1);
                     }
@@ -3158,8 +3166,15 @@ impl MainWindow {
                         action.appearance = states[0].clone();
                         action.states = states;
                         action.current_state = 0;
-                    } else {
+                    } else if show_labels {
                         action.appearance.title = sel.action_name.clone();
+                    } else {
+                        action.appearance.title.clear();
+                        action.appearance.show_title = false;
+                        if let Some(st) = action.states.first_mut() {
+                            st.title.clear();
+                            st.show_title = false;
+                        }
                     }
                     if !sel.icon_name.is_empty() {
                         action.parameters.insert("icon_name".into(), sel.icon_name.clone());
@@ -3272,6 +3287,7 @@ impl MainWindow {
             let hdr_ref = header.clone();
             Rc::new(move || {
                 let pm = pm_ref.borrow();
+                nh_ref.sync_external_editable_labels(pm.external_editable_labels_snapshot());
                 let insp_click = insp_ref.clone();
                 let assign_click = assign_ref.clone();
                 sb_ref.populate_from_plugins(&pm, &nh_ref, move |sel| {
@@ -3570,6 +3586,7 @@ impl MainWindow {
                 let mut need_sidebar_refresh = false;
                 let mut gui_visual_dirty = false;
                 let mut gui_preview_dirty = false;
+                let mut gui_inspector_full_refresh = false;
                 let mut need_persist_gui = false;
                 let mut need_persist_bg = false;
                 let mut dirty_hw_slots: HashMap<
@@ -3735,6 +3752,101 @@ impl MainWindow {
                                 let mut pm = pm_bridge.borrow_mut();
                                 pm.apply_bridge_plugin_metadata(&plugin_id, &plugin_name, has_settings, &actions);
                             }
+                            let label_policy_changed = nh_bridge.set_external_plugin_editable_labels(
+                                &plugin_id,
+                                actions
+                                    .iter()
+                                    .map(|a| (a.action_id.clone(), a.resolved_editable_labels()))
+                                    .collect(),
+                            );
+                            let has_non_editable_action = actions
+                                .iter()
+                                .any(|a| !a.resolved_editable_labels());
+                            if label_policy_changed || has_non_editable_action {
+                                let active_gui_key = active_device_key_for(
+                                    &devs_bridge,
+                                    &act_bridge,
+                                    prof_bridge.borrow().device_kind,
+                                );
+                                let gui_prof_snap = prof_bridge.borrow().clone();
+                                if let Some(page) = gui_prof_snap.current_page() {
+                                    let mut affected_slots = Vec::new();
+                                    for (k, act) in &page.keys {
+                                        if act.plugin_id == plugin_id {
+                                            affected_slots.push(format!("key_{k}"));
+                                        }
+                                    }
+                                    for (d, act) in &page.dial_actions {
+                                        if act.plugin_id == plugin_id {
+                                            affected_slots.push(format!("dial_{d}"));
+                                        }
+                                    }
+                                    if !affected_slots.is_empty() {
+                                        gui_visual_dirty = true;
+                                        gui_preview_dirty = true;
+                                        if label_policy_changed {
+                                            gui_inspector_full_refresh = true;
+                                        }
+                                        if let Some(dev) = devs_bridge
+                                            .borrow()
+                                            .iter()
+                                            .find(|d| d.stable_key() == active_gui_key)
+                                            .cloned()
+                                        {
+                                            let entry = dirty_hw_slots
+                                                .entry(active_gui_key.clone())
+                                                .or_insert_with(|| {
+                                                    (dev, gui_prof_snap.clone(), std::collections::HashSet::new())
+                                                });
+                                            entry.1 = gui_prof_snap;
+                                            for s in affected_slots {
+                                                entry.2.insert(s);
+                                            }
+                                        }
+                                    }
+                                }
+                                let devs = devs_bridge.borrow();
+                                let active_map = act_by_dev_bridge.borrow();
+                                let all_profs = profs_bridge.borrow();
+                                for dev in devs.iter() {
+                                    let dkey = dev.stable_key();
+                                    if dkey == active_gui_key {
+                                        continue;
+                                    }
+                                    if let Some(p_idx) = find_profile_idx_for_device(
+                                        &all_profs,
+                                        &active_map,
+                                        &dkey,
+                                        dev.kind,
+                                    ) {
+                                        let bg_prof = &all_profs[p_idx];
+                                        if let Some(page) = bg_prof.current_page() {
+                                            let mut bg_slots = Vec::new();
+                                            for (k, act) in &page.keys {
+                                                if act.plugin_id == plugin_id {
+                                                    bg_slots.push(format!("key_{k}"));
+                                                }
+                                            }
+                                            for (d, act) in &page.dial_actions {
+                                                if act.plugin_id == plugin_id {
+                                                    bg_slots.push(format!("dial_{d}"));
+                                                }
+                                            }
+                                            if !bg_slots.is_empty() {
+                                                let entry = dirty_hw_slots
+                                                    .entry(dkey)
+                                                    .or_insert_with(|| {
+                                                        (dev.clone(), bg_prof.clone(), std::collections::HashSet::new())
+                                                    });
+                                                entry.1 = bg_prof.clone();
+                                                for s in bg_slots {
+                                                    entry.2.insert(s);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             // Auto-upgrade any existing saved keys for this plugin that declared multi-state metadata
                             let mut upgraded_active_gui = false;
                             let upgrade_profile_states = |prof: &mut Profile| -> bool {
@@ -3757,7 +3869,7 @@ impl MainWindow {
                                                 while act.states.len() < desired_len {
                                                     let mut st_app = crate::models::KeyAppearance::default();
                                                     st_app.title = String::new();
-                                                    st_app.show_title = true;
+                                                    st_app.show_title = meta.show_labels;
                                                     act.states.push(st_app);
                                                 }
                                                 changed = true;
@@ -4062,13 +4174,23 @@ impl MainWindow {
                                         return false;
                                     }
                                     if is_active_state && requested_tr.is_some() {
+                                        let eff_surface = match parse_slot_target(&eff_base) {
+                                            InspectorTarget::Key(_) => crate::native_sdk::SlotSurface::Key,
+                                            InspectorTarget::Dial(_) => crate::native_sdk::SlotSurface::Dial,
+                                            InspectorTarget::Touchscreen => crate::native_sdk::SlotSurface::Touchscreen,
+                                        };
+                                        let allow_custom_title = nh_bridge.is_title_editable(
+                                            &action.plugin_id,
+                                            &action.action_id,
+                                            eff_surface,
+                                        );
                                         media_transition_snapshot = Some((
                                             action.states[target_st].icon_path.clone(),
                                             action.states[target_st].icon_scale,
                                             action.states[target_st].bg_color.clone(),
                                             target_scale,
                                             action.uuid.clone(),
-                                            action.states[target_st].clone(),
+                                            action.states[target_st].for_live_frame_overlay(allow_custom_title),
                                         ));
                                     }
                                     action.states[target_st].icon_path = new_icon.clone();
@@ -4240,16 +4362,28 @@ impl MainWindow {
                                 "center" => TextVerticalAlign::Center,
                                 _ => TextVerticalAlign::Bottom,
                             };
+                            let (_, lbl_base_slot) = split_bridge_slot(&slot);
+                            let lbl_surface = match parse_slot_target(lbl_base_slot) {
+                                InspectorTarget::Key(_) => crate::native_sdk::SlotSurface::Key,
+                                InspectorTarget::Dial(_) => crate::native_sdk::SlotSurface::Dial,
+                                InspectorTarget::Touchscreen => crate::native_sdk::SlotSurface::Touchscreen,
+                            };
                             let label_val = if text.is_empty() { None } else { Some(text.clone()) };
                             apply_bridge_slot_update(
                                 &slot,
                                 &mut |action| {
+                                    let title_editable = nh_bridge.is_title_editable(
+                                        &action.plugin_id,
+                                        &action.action_id,
+                                        lbl_surface,
+                                    );
                                     let apply_label = |app: &mut KeyAppearance| -> bool {
-                                        if app.is_slot_custom_override(align_pos) {
+                                        if title_editable && app.is_slot_custom_override(align_pos) {
                                             return false;
                                         }
                                         let before = app.resolved_slot(align_pos);
                                         let old_title = app.title.clone();
+                                        let prev_show = app.show_title;
 
                                         app.promote_legacy_title_to_slots();
                                         app.materialize_all_slot_styles();
@@ -4259,7 +4393,15 @@ impl MainWindow {
                                             TextVerticalAlign::Center => app.center_label = label_val.clone(),
                                             TextVerticalAlign::Bottom => app.bottom_label = label_val.clone(),
                                         }
+                                        let has_any_labels = app.has_plugin_labels();
                                         let st = app.ensure_slot_style_mut(align_pos);
+                                        if !title_editable {
+                                            if label_val.is_some() {
+                                                st.visible = true;
+                                            } else if !has_any_labels {
+                                                st.visible = false;
+                                            }
+                                        }
                                         if let Some(ref c) = parsed_color {
                                             st.text_color = c.clone();
                                         }
@@ -4274,7 +4416,9 @@ impl MainWindow {
                                             }
                                         }
                                         app.sync_legacy_summary();
-                                        app.resolved_slot(align_pos) != before || app.title != old_title
+                                        app.resolved_slot(align_pos) != before
+                                            || app.title != old_title
+                                            || app.show_title != prev_show
                                     };
                                     let mut changed = apply_label(&mut action.appearance);
                                     let cur_st = action.current_state;
@@ -4700,7 +4844,12 @@ impl MainWindow {
                     if gui_window_open {
                         let prof = prof_bridge.borrow();
                         canvas_bridge.render_profile_page(&prof);
-                        if gui_preview_dirty {
+                        if gui_inspector_full_refresh {
+                            let cur_target = *insp_bridge.current_target.borrow();
+                            if let Some(act) = get_target_ref(&prof, cur_target) {
+                                insp_bridge.set_key_action(Some(act));
+                            }
+                        } else if gui_preview_dirty {
                             let cur_target = *insp_bridge.current_target.borrow();
                             if let Some(act) = get_target_ref(&prof, cur_target) {
                                 insp_bridge.update_preview_only(act);
@@ -4819,6 +4968,11 @@ impl MainWindow {
                         // Cross-page & custom-icon guard: only paint if slot still hosts an active
                         // plugin action AND (for Key/Dial) does NOT have a user-chosen custom icon.
                         // On Touchscreen, `icon_path` is the backdrop wallpaper (never blocks live SetFrame).
+                        let target_surface = match target {
+                            InspectorTarget::Key(_) => crate::native_sdk::SlotSurface::Key,
+                            InspectorTarget::Dial(_) => crate::native_sdk::SlotSurface::Dial,
+                            InspectorTarget::Touchscreen => crate::native_sdk::SlotSurface::Touchscreen,
+                        };
                         let slot_meta = if is_gui {
                             let prof = prof_bridge.borrow();
                             // Option A: suppress masked dial frames while a Touch Strip action owns the strip
@@ -4834,7 +4988,17 @@ impl MainWindow {
                                             && (target == InspectorTarget::Touchscreen
                                                 || !a.active_appearance().custom_icon_override)
                                     })
-                                    .map(|a| (a.uuid.clone(), a.active_appearance().clone()))
+                                    .map(|a| {
+                                        let allow = nh_bridge.is_title_editable(
+                                            &a.plugin_id,
+                                            &a.action_id,
+                                            target_surface,
+                                        );
+                                        (
+                                            a.uuid.clone(),
+                                            a.active_appearance().for_live_frame_overlay(allow),
+                                        )
+                                    })
                             }
                         } else {
                             let target_kind = target_dev
@@ -4865,7 +5029,17 @@ impl MainWindow {
                                     && (target == InspectorTarget::Touchscreen
                                         || !a.active_appearance().custom_icon_override)
                             })
-                            .map(|a| (a.uuid.clone(), a.active_appearance().clone()))
+                            .map(|a| {
+                                let allow = nh_bridge.is_title_editable(
+                                    &a.plugin_id,
+                                    &a.action_id,
+                                    target_surface,
+                                );
+                                (
+                                    a.uuid.clone(),
+                                    a.active_appearance().for_live_frame_overlay(allow),
+                                )
+                            })
                         };
                         let Some((action_uuid, slot_appearance)) = slot_meta else {
                             continue;

@@ -124,6 +124,24 @@ pub struct BridgeActionMeta {
     pub supports_touch_strip: bool,
     #[serde(default)]
     pub states: Vec<BridgeActionStateMeta>,
+    /// Whether Ballista shows labels by default for this action (default `true`).
+    /// Setting `false` suppresses default titles on drop and (when `editable_labels` is omitted)
+    /// hides Inspector Appearance Label & Font controls just like built-in self-rendered widgets.
+    #[serde(default = "default_true")]
+    pub show_labels: bool,
+    /// Optional override for whether Inspector Appearance Label & Font controls are exposed.
+    /// When omitted (`None`), inherits `show_labels`:
+    /// - `show_labels: false` alone -> no default label & Inspector controls hidden.
+    /// - `show_labels: false, editable_labels: true` -> no default label on drop, user can still add/edit.
+    /// - `show_labels: true, editable_labels: false` -> plugin-driven read-only labels via `set_label`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editable_labels: Option<bool>,
+}
+
+impl BridgeActionMeta {
+    pub fn resolved_editable_labels(&self) -> bool {
+        self.editable_labels.unwrap_or(self.show_labels)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1544,6 +1562,45 @@ mod tests {
             serde_json::from_str(r##"{"title":"","font_family":"Cantarell","font_size":11,"text_color":"#ffffff","bg_color":null,"vertical_align":"Bottom","icon_path":null}"##)
                 .expect("legacy appearance without custom_icon_override");
         assert!(!app.custom_icon_override);
+    }
+
+    #[test]
+    fn action_meta_label_policy_combinations_deserialize_cleanly() {
+        // 1. Default (both omitted): show_labels=true, editable_labels inherits true
+        let default_meta: BridgeActionMeta = serde_json::from_str(
+            r#"{"action_id":"com_dev_HA::Light","action_name":"Light"}"#,
+        )
+        .unwrap();
+        assert!(default_meta.show_labels);
+        assert_eq!(default_meta.editable_labels, None);
+        assert!(default_meta.resolved_editable_labels());
+
+        // 2. Option 1 (self-rendered): show_labels=false alone -> editable_labels inherits false
+        let hidden_meta: BridgeActionMeta = serde_json::from_str(
+            r#"{"action_id":"com_dev_HA::Sensor","action_name":"Sensor","show_labels":false}"#,
+        )
+        .unwrap();
+        assert!(!hidden_meta.show_labels);
+        assert_eq!(hidden_meta.editable_labels, None);
+        assert!(!hidden_meta.resolved_editable_labels());
+
+        // 3. Option 3 (clean default, user-editable): show_labels=false, editable_labels=true
+        let editable_meta: BridgeActionMeta = serde_json::from_str(
+            r#"{"action_id":"com_dev_HA::LightIcon","action_name":"Light","show_labels":false,"editable_labels":true}"#,
+        )
+        .unwrap();
+        assert!(!editable_meta.show_labels);
+        assert_eq!(editable_meta.editable_labels, Some(true));
+        assert!(editable_meta.resolved_editable_labels());
+
+        // 4. Read-only plugin label: show_labels=true, editable_labels=false
+        let readonly_meta: BridgeActionMeta = serde_json::from_str(
+            r#"{"action_id":"com_dev_HA::Badge","action_name":"Badge","show_labels":true,"editable_labels":false}"#,
+        )
+        .unwrap();
+        assert!(readonly_meta.show_labels);
+        assert_eq!(readonly_meta.editable_labels, Some(false));
+        assert!(!readonly_meta.resolved_editable_labels());
     }
 
     #[test]

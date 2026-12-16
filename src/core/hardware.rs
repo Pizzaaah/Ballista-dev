@@ -2552,7 +2552,21 @@ impl HardwareManager {
     ) {
         if let Some(action) = page.dial_actions.get(&i) {
             let app = action.active_appearance();
-            let summary_title = app.combined_display_summary();
+            let allow_custom_title = native_host
+                .map(|h| {
+                    h.is_title_editable(
+                        &action.plugin_id,
+                        &action.action_id,
+                        crate::native_sdk::SlotSurface::Dial,
+                    )
+                })
+                .unwrap_or(true);
+            let allow_any_labels = allow_custom_title || app.has_plugin_labels();
+            let summary_title = if allow_any_labels {
+                app.combined_display_summary()
+            } else {
+                String::new()
+            };
             let title = summary_title.as_str();
 
             let has_custom_path = app
@@ -2661,7 +2675,9 @@ impl HardwareManager {
                 }
             }
 
-            draw_dial_appearance_labels(cr, slot_x, slot_w, app, has_card_icon);
+            if allow_any_labels {
+                draw_dial_appearance_labels(cr, slot_x, slot_w, app, has_card_icon);
+            }
         }
     }
 
@@ -4327,10 +4343,22 @@ impl HardwareManager {
                     ) {
                         dial_static_bgra.insert(i, bgra);
                     }
-                    dial_label_overlays.insert(
-                        i,
-                        self.get_or_render_dial_label_overlay(dev_path, i, slot_w, th, app),
-                    );
+                    let allow_custom_title = native_host
+                        .as_ref()
+                        .map(|h| {
+                            h.is_title_editable(
+                                &act.plugin_id,
+                                &act.action_id,
+                                crate::native_sdk::SlotSurface::Dial,
+                            )
+                        })
+                        .unwrap_or(true);
+                    let dial_lbl = if allow_custom_title || app.has_plugin_labels() {
+                        self.get_or_render_dial_label_overlay(dev_path, i, slot_w, th, app)
+                    } else {
+                        None
+                    };
+                    dial_label_overlays.insert(i, dial_lbl);
                 }
             }
         }
@@ -4418,7 +4446,21 @@ impl HardwareManager {
                     th,
                     native_host.as_ref(),
                 );
-                let lbl = self.get_or_render_dial_label_overlay(dev_path, dial_idx, slot_w, th, app);
+                let allow_custom_title = native_host
+                    .as_ref()
+                    .map(|h| {
+                        h.is_title_editable(
+                            &act.plugin_id,
+                            &act.action_id,
+                            crate::native_sdk::SlotSurface::Dial,
+                        )
+                    })
+                    .unwrap_or(true);
+                let lbl = if allow_custom_title || app.has_plugin_labels() {
+                    self.get_or_render_dial_label_overlay(dev_path, dial_idx, slot_w, th, app)
+                } else {
+                    None
+                };
                 (Some(act.uuid.clone()), app.custom_icon_override, bg, bgra, lbl)
             } else {
                 (None, false, None, None, None)

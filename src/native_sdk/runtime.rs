@@ -57,6 +57,9 @@ struct NativeHostInner {
     decks: HashMap<String, DeviceRuntime>,
     /// Live snapshot of all connected Stream Decks and the created pages of each deck's active profile.
     available_decks: Vec<DeckDeviceInfo>,
+    /// Per-plugin external action `editable_labels` policy synced from `manifest.json`
+    /// and `BridgeEvent::PluginInitialized` (`plugin_id -> [(action_id, editable_labels)]`).
+    external_editable_labels: HashMap<String, Vec<(String, bool)>>,
 }
 
 impl NativePluginHost {
@@ -66,6 +69,7 @@ impl NativePluginHost {
                 plugins: Vec::new(),
                 decks: HashMap::new(),
                 available_decks: Vec::new(),
+                external_editable_labels: HashMap::new(),
             })),
         }
     }
@@ -107,11 +111,58 @@ impl NativePluginHost {
     }
 
     /// Returns whether this action supports editable Appearance titles on `surface`.
-    /// External (StreamController / native market) plugins default to `true`.
+    /// Built-in plugins declare per-surface caps via `ActionDescriptor::title_editable`;
+    /// external plugins default to `true` on Keys/Dials unless overridden by
+    /// `show_labels` / `editable_labels` in `manifest.json` or `plugin_initialized`.
     pub fn is_title_editable(&self, plugin_id: &str, action_id: &str, surface: SlotSurface) -> bool {
-        self.find_descriptor(plugin_id, action_id)
-            .map(|d| d.title_editable.supports(surface))
-            .unwrap_or(true)
+        let guard = self.inner.lock().unwrap();
+        if let Some(desc) = guard
+            .plugins
+            .iter()
+            .find(|p| p.id() == plugin_id)
+            .and_then(|p| p.actions().into_iter().find(|a| a.id == action_id))
+        {
+            return desc.title_editable.supports(surface);
+        }
+        if surface == SlotSurface::Touchscreen {
+            return false;
+        }
+        if let Some(actions) = guard.external_editable_labels.get(plugin_id) {
+            if let Some((_, editable)) = actions.iter().find(|(id, _)| id == action_id) {
+                return *editable;
+            }
+            let stem = action_id.rsplit("::").next().unwrap_or(action_id);
+            if let Some((_, editable)) = actions
+                .iter()
+                .find(|(id, _)| id.rsplit("::").next() == Some(stem))
+            {
+                return *editable;
+            }
+        }
+        true
+    }
+
+    /// Replaces the full external plugin `editable_labels` policy map (e.g. on startup or plugin rescan).
+    pub fn sync_external_editable_labels(&self, policies: HashMap<String, Vec<(String, bool)>>) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.external_editable_labels = policies;
+    }
+
+    /// Updates `editable_labels` policies for a single external plugin (e.g. on `plugin_initialized`).
+    /// Returns `true` if the stored policies for `plugin_id` changed.
+    pub fn set_external_plugin_editable_labels(
+        &self,
+        plugin_id: &str,
+        actions: Vec<(String, bool)>,
+    ) -> bool {
+        let mut guard = self.inner.lock().unwrap();
+        if guard.external_editable_labels.get(plugin_id) == Some(&actions) {
+            return false;
+        }
+        guard
+            .external_editable_labels
+            .insert(plugin_id.to_string(), actions);
+        true
     }
 
     /// Updates the live multi-device catalog (connected decks & each deck's created pages).
@@ -926,5 +977,43 @@ impl NativePluginHost {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_editable_labels_policy_resolves_by_exact_id_and_stem() {
+        let host = NativePluginHost::new();
+        // Unknown external plugins default to editable on Key & Dial, never on Touchscreen
+        assert!(host.is_title_editable("com_dev_HA", "com_dev_HA::Sensor", SlotSurface::Key));
+        assert!(host.is_title_editable("com_dev_HA", "com_dev_HA::Sensor", SlotSurface::Dial));
+        assert!(!host.is_title_editable("com_dev_HA", "com_dev_HA::Sensor", SlotSurface::Touchscreen));
+
+        let changed = host.set_external_plugin_editable_labels(
+            "com_dev_HA",
+            vec![
+                ("com_dev_HA::Sensor".into(), false),
+                ("com_dev_HA::Light".into(), true),
+            ],
+        );
+        assert!(changed);
+        // Repeating identical policies reports unchanged
+        assert!(!host.set_external_plugin_editable_labels(
+            "com_dev_HA",
+            vec![
+                ("com_dev_HA::Sensor".into(), false),
+                ("com_dev_HA::Light".into(), true),
+            ],
+        ));
+
+        // Exact ID & bare stem both resolve cleanly
+        assert!(!host.is_title_editable("com_dev_HA", "com_dev_HA::Sensor", SlotSurface::Key));
+        assert!(!host.is_title_editable("com_dev_HA", "Sensor", SlotSurface::Dial));
+        assert!(host.is_title_editable("com_dev_HA", "com_dev_HA::Light", SlotSurface::Key));
+        assert!(host.is_title_editable("com_dev_HA", "Light", SlotSurface::Dial));
+        assert!(!host.is_title_editable("com_dev_HA", "Light", SlotSurface::Touchscreen));
     }
 }

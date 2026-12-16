@@ -379,6 +379,22 @@ impl KeyAppearance {
         }
         parts.join("\n")
     }
+
+    /// Returns a copy suitable for live-frame label compositing: when `allow_custom_title`
+    /// is `false` and no explicit plugin labels are present, strips legacy/default titles so
+    /// stale titles never paint over self-rendered `set_frame` or transition visuals.
+    pub fn for_live_frame_overlay(&self, allow_custom_title: bool) -> Self {
+        if allow_custom_title || self.has_plugin_labels() {
+            return self.clone();
+        }
+        let mut copy = self.clone();
+        copy.title.clear();
+        copy.show_title = false;
+        copy.top_style = None;
+        copy.center_style = None;
+        copy.bottom_style = None;
+        copy
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -561,5 +577,31 @@ mod tests {
         assert!(app.resolved_slot(TextVerticalAlign::Top).is_drawn());
         assert!(!app.resolved_slot(TextVerticalAlign::Center).visible);
         assert!(!app.resolved_slot(TextVerticalAlign::Bottom).is_drawn());
+    }
+
+    #[test]
+    fn for_live_frame_overlay_strips_legacy_title_when_not_editable_but_keeps_plugin_labels() {
+        let mut legacy = KeyAppearance::default();
+        legacy.title = "Stale Action Name".into();
+        legacy.show_title = true;
+
+        // When editable, legacy title stays intact
+        let kept = legacy.for_live_frame_overlay(true);
+        assert!(kept.has_any_visible_label());
+        assert_eq!(kept.title, "Stale Action Name");
+
+        // When non-editable and no plugin labels exist, legacy title is stripped
+        let stripped = legacy.for_live_frame_overlay(false);
+        assert!(!stripped.has_any_visible_label());
+        assert!(!stripped.show_title);
+        assert!(stripped.title.is_empty());
+
+        // When explicit plugin labels exist, they remain intact even if non-editable
+        let mut with_plugin_lbl = KeyAppearance::default();
+        with_plugin_lbl.bottom_label = Some("72°F".into());
+        with_plugin_lbl.show_title = true;
+        let preserved = with_plugin_lbl.for_live_frame_overlay(false);
+        assert!(preserved.has_any_visible_label());
+        assert_eq!(preserved.resolved_slot(TextVerticalAlign::Bottom).text, "72°F");
     }
 }

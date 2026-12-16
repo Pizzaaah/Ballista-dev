@@ -59,6 +59,10 @@ impl ActionConfigRow {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginActionInfo {
     pub id: String,
@@ -69,6 +73,10 @@ pub struct PluginActionInfo {
     pub caps: Option<crate::native_sdk::TargetCaps>,
     #[serde(default)]
     pub states: Vec<super::plugin_bridge::BridgeActionStateMeta>,
+    #[serde(default = "default_true")]
+    pub show_labels: bool,
+    #[serde(default = "default_true")]
+    pub editable_labels: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,6 +271,8 @@ impl PluginManager {
                         config_rows: Vec::new(),
                         caps,
                         states: am.states.clone(),
+                        show_labels: am.show_labels,
+                        editable_labels: am.resolved_editable_labels(),
                     });
                 }
                 plugin.actions = updated_actions;
@@ -550,6 +560,14 @@ impl PluginManager {
                                                             .collect()
                                                     })
                                                     .unwrap_or_default();
+                                                let show_labels = a
+                                                    .get("show_labels")
+                                                    .and_then(|v| v.as_bool())
+                                                    .unwrap_or(true);
+                                                let editable_labels = a
+                                                    .get("editable_labels")
+                                                    .and_then(|v| v.as_bool())
+                                                    .unwrap_or(show_labels);
                                                 actions.push(PluginActionInfo {
                                                     id: a_id.to_string(),
                                                     name: a_name,
@@ -557,6 +575,8 @@ impl PluginManager {
                                                     config_rows: Vec::new(),
                                                     caps,
                                                     states: states_meta,
+                                                    show_labels,
+                                                    editable_labels,
                                                 });
                                             }
                                         }
@@ -603,6 +623,8 @@ impl PluginManager {
                                                         config_rows,
                                                         caps: None,
                                                         states: Vec::new(),
+                                                        show_labels: true,
+                                                        editable_labels: true,
                                                     });
                                                 }
                                             }
@@ -619,6 +641,8 @@ impl PluginManager {
                                                     config_rows: Vec::new(),
                                                     caps: None,
                                                     states: Vec::new(),
+                                                    show_labels: true,
+                                                    editable_labels: true,
                                                 });
                                             } else {
                                                 let icon_str = icon_ctx.find_action_icon("action");
@@ -629,6 +653,8 @@ impl PluginManager {
                                                     config_rows: Vec::new(),
                                                     caps: None,
                                                     states: Vec::new(),
+                                                    show_labels: true,
+                                                    editable_labels: true,
                                                 });
                                             }
                                         }
@@ -1143,6 +1169,18 @@ impl PluginManager {
     }
 
     pub fn resolve_action_states(&self, plugin_id: &str, action_stem: &str) -> Vec<KeyAppearance> {
+        let mut states = self.resolve_action_states_raw(plugin_id, action_stem);
+        let (show_labels, _) = self.get_action_label_policy(plugin_id, action_stem);
+        if !show_labels {
+            for st in &mut states {
+                st.title.clear();
+                st.show_title = false;
+            }
+        }
+        states
+    }
+
+    fn resolve_action_states_raw(&self, plugin_id: &str, action_stem: &str) -> Vec<KeyAppearance> {
         let display_title = format_action_name(action_stem);
         
         let plugin = match self.plugins.get(plugin_id) {
@@ -1329,6 +1367,40 @@ impl PluginManager {
             }
         }
         Vec::new()
+    }
+
+    /// Returns `(show_labels, editable_labels)` for an external plugin action,
+    /// defaulting to `(true, true)` when not explicitly declared.
+    pub fn get_action_label_policy(&self, plugin_id: &str, action_id: &str) -> (bool, bool) {
+        let stem = action_id.rsplit("::").next().unwrap_or(action_id);
+        if let Some(plugin) = self.plugins.get(plugin_id) {
+            if let Some(act) = plugin.actions.iter().find(|a| a.id == action_id) {
+                return (act.show_labels, act.editable_labels);
+            }
+            if let Some(act) = plugin
+                .actions
+                .iter()
+                .find(|a| a.id.rsplit("::").next() == Some(stem))
+            {
+                return (act.show_labels, act.editable_labels);
+            }
+        }
+        (true, true)
+    }
+
+    /// Snapshot of all external plugin action `editable_labels` policies for `NativePluginHost`.
+    pub fn external_editable_labels_snapshot(&self) -> HashMap<String, Vec<(String, bool)>> {
+        self.plugins
+            .iter()
+            .map(|(pid, plugin)| {
+                let entries = plugin
+                    .actions
+                    .iter()
+                    .map(|a| (a.id.clone(), a.editable_labels))
+                    .collect();
+                (pid.clone(), entries)
+            })
+            .collect()
     }
 }
 
@@ -1775,6 +1847,88 @@ mod tests {
         assert!(!p_del_dir.exists(), "plugin installation dir should be removed");
         assert!(!p_del_data.exists(), "plugin_data MUST be destroyed when delete_config=true");
         assert!(!p_del_settings.exists(), "settings/plugins MUST be destroyed when delete_config=true");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn external_action_label_policy_suppresses_default_titles_and_exports_editability() {
+        let root = make_temp_root("label_policy");
+        let plugin_dir = root.join("com_dev_HomeAssistant");
+        fs::create_dir_all(&plugin_dir).expect("mkdir plugin");
+
+        let mut pm = PluginManager {
+            plugins_dir: root.clone(),
+            plugins: HashMap::new(),
+            installed_apps: Vec::new(),
+            bridge: super::super::plugin_bridge::PluginBridge::new(),
+            live_config_rows: Arc::new(Mutex::new(HashMap::new())),
+            cached_uuid_config_rows: Arc::new(Mutex::new(HashMap::new())),
+            live_plugin_settings_rows: Arc::new(Mutex::new(HashMap::new())),
+            plugin_has_settings: Arc::new(Mutex::new(HashMap::new())),
+            plugin_init_errors: Arc::new(Mutex::new(HashMap::new())),
+        };
+        pm.plugins.insert(
+            "com_dev_HomeAssistant".into(),
+            DiscoveredPlugin {
+                id: "com_dev_HomeAssistant".into(),
+                name: "Home Assistant".into(),
+                author: "dev".into(),
+                version: "1.0.0".into(),
+                description: String::new(),
+                path: plugin_dir,
+                actions: Vec::new(),
+                is_native: true,
+            },
+        );
+
+        let metas: Vec<super::super::plugin_bridge::BridgeActionMeta> = serde_json::from_str(
+            r#"[
+                {"action_id":"com_dev_HomeAssistant::LightAction","action_name":"Light"},
+                {"action_id":"com_dev_HomeAssistant::SensorCard","action_name":"Sensor","show_labels":false},
+                {"action_id":"com_dev_HomeAssistant::CleanToggle","action_name":"Toggle","show_labels":false,"editable_labels":true,"states":[{"label":"Off"},{"label":"On"}]},
+                {"action_id":"com_dev_HomeAssistant::StatusBadge","action_name":"Status","show_labels":true,"editable_labels":false}
+            ]"#,
+        )
+        .unwrap();
+
+        pm.apply_bridge_plugin_metadata("com_dev_HomeAssistant", "Home Assistant", false, &metas);
+
+        assert_eq!(pm.get_action_label_policy("com_dev_HomeAssistant", "LightAction"), (true, true));
+        assert_eq!(pm.get_action_label_policy("com_dev_HomeAssistant", "com_dev_HomeAssistant::SensorCard"), (false, false));
+        assert_eq!(pm.get_action_label_policy("com_dev_HomeAssistant", "CleanToggle"), (false, true));
+        assert_eq!(pm.get_action_label_policy("com_dev_HomeAssistant", "StatusBadge"), (true, false));
+
+        // show_labels=true keeps default display title & show_title=true when no icon asset exists
+        let light_states = pm.resolve_action_states("com_dev_HomeAssistant", "LightAction");
+        assert_eq!(light_states.len(), 1);
+        assert_eq!(light_states[0].title, "Light");
+        assert!(light_states[0].show_title);
+
+        // show_labels=false suppresses default title & sets show_title=false on single-state & multi-state
+        let sensor_states = pm.resolve_action_states("com_dev_HomeAssistant", "SensorCard");
+        assert_eq!(sensor_states.len(), 1);
+        assert!(sensor_states[0].title.is_empty());
+        assert!(!sensor_states[0].show_title);
+
+        let toggle_states = pm.resolve_action_states("com_dev_HomeAssistant", "CleanToggle");
+        assert_eq!(toggle_states.len(), 2);
+        for st in &toggle_states {
+            assert!(st.title.is_empty());
+            assert!(!st.show_title);
+        }
+
+        let snap = pm.external_editable_labels_snapshot();
+        let entries = snap.get("com_dev_HomeAssistant").expect("plugin snapshot");
+        assert_eq!(
+            entries,
+            &vec![
+                ("com_dev_HomeAssistant::LightAction".to_string(), true),
+                ("com_dev_HomeAssistant::SensorCard".to_string(), false),
+                ("com_dev_HomeAssistant::CleanToggle".to_string(), true),
+                ("com_dev_HomeAssistant::StatusBadge".to_string(), false),
+            ]
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -1142,7 +1142,10 @@ class BridgeRunner:
             sup_touch = support.get(Input.Touchscreen, ActionInputSupport.UNTESTED) != ActionInputSupport.UNSUPPORTED
             # Only explicitly SUPPORTED StreamController Touchscreen actions declare full Touch Strip capability
             sup_touch_strip = support.get(Input.Touchscreen) == ActionInputSupport.SUPPORTED
-            actions_meta.append({
+            action_cls = getattr(holder, "action_core", None)
+            show_labels = getattr(holder, "show_labels", getattr(action_cls, "show_labels", True))
+            editable_labels = getattr(holder, "editable_labels", getattr(action_cls, "editable_labels", None))
+            meta_entry = {
                 "action_id": aid,
                 "action_name": str(getattr(holder, "action_name", aid)),
                 "icon_path": icon_path,
@@ -1151,7 +1154,11 @@ class BridgeRunner:
                 "supports_dial": bool(sup_dial),
                 "supports_touchscreen": bool(sup_touch),
                 "supports_touch_strip": bool(sup_touch_strip),
-            })
+                "show_labels": bool(show_labels),
+            }
+            if editable_labels is not None:
+                meta_entry["editable_labels"] = bool(editable_labels)
+            actions_meta.append(meta_entry)
 
         sel_icon_path, sel_icon_name = "", ""
         try:

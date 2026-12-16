@@ -1,5 +1,12 @@
 # Changelogs
 
+## 0.2.10
+- Added per-action label visibility and editability policies (`show_labels` and optional `editable_labels`) for Native Rust and StreamController plugins via `BridgeActionMeta` (`plugin_initialized`), `manifest.json`, and the Python bridge:
+  - **Self-Rendered Mode (`"show_labels": false`)**: Suppresses default titles on action drop and hides Inspector **Appearance → Label & Font** controls (matching built-in self-rendered actions like Clock, System Metrics, and Volume Control) while still honoring explicit plugin `set_label` calls if emitted.
+  - **Clean Default, User-Editable Mode (`"show_labels": false, "editable_labels": true`)**: Starts with no label on drop (`show_title = false`) while keeping Inspector Label & Font controls visible so users can optionally add or rename custom labels (e.g., renaming Home Assistant entities).
+  - **Read-Only Plugin Label Mode (`"show_labels": true, "editable_labels": false`)**: Renders plugin-pushed `set_label` readouts while hiding Inspector Label & Font inputs so users cannot accidentally override dynamic status text.
+  - **Full Surface Parity**: Enforced consistently across Inspector Appearance controls, Studio Canvas, static dial rendering (`paint_touchscreen_dial_slot`), and live `set_frame` / transition overlays, with live UI and hardware refresh when policies arrive via `plugin_initialized`.
+
 ## 0.2.9
 - Fixed **Core `Soundboard`** audio playback compatibility across older PipeWire versions (such as PipeWire `1.0.5` on Linux Mint 22 / Ubuntu 24.04 LTS and PipeWire `0.3.x`):
   - **Automatic `pw-play` Capability Detection**: Probes `pw-play --help` once to detect `--raw` (introduced in PipeWire `1.4`) and `-P` (`--properties`) support, passing `--raw` only on PipeWire `>= 1.4` and omitting it on older PipeWire builds where `-` natively streams raw PCM from stdin.
