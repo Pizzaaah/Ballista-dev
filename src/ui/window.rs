@@ -1589,8 +1589,8 @@ impl MainWindow {
                                 let mut changed = false;
                                 mutate_dev_profile(&mut |prof| {
                                     changed = match nav {
-                                        PageNav::Next => prof.next_page(),
-                                        PageNav::Prev => prof.prev_page(),
+                                        PageNav::Next { wrap } => prof.next_page_with_wrap(wrap),
+                                        PageNav::Prev { wrap } => prof.prev_page_with_wrap(wrap),
                                         PageNav::Index(i) => prof.set_page(i),
                                     };
                                 });
@@ -1614,8 +1614,8 @@ impl MainWindow {
                                     if eff_is_gui {
                                         let mut prof = prof_nat.borrow_mut();
                                         changed = match nav {
-                                            PageNav::Next => prof.next_page(),
-                                            PageNav::Prev => prof.prev_page(),
+                                            PageNav::Next { wrap } => prof.next_page_with_wrap(wrap),
+                                            PageNav::Prev { wrap } => prof.prev_page_with_wrap(wrap),
                                             PageNav::Index(i) => prof.set_page(i),
                                         };
                                         if changed {
@@ -1630,8 +1630,12 @@ impl MainWindow {
                                             dest_dev.kind,
                                         ) {
                                             changed = match nav {
-                                                PageNav::Next => prof_list[p_idx].next_page(),
-                                                PageNav::Prev => prof_list[p_idx].prev_page(),
+                                                PageNav::Next { wrap } => {
+                                                    prof_list[p_idx].next_page_with_wrap(wrap)
+                                                }
+                                                PageNav::Prev { wrap } => {
+                                                    prof_list[p_idx].prev_page_with_wrap(wrap)
+                                                }
                                                 PageNav::Index(i) => prof_list[p_idx].set_page(i),
                                             };
                                             if changed {
@@ -2376,8 +2380,8 @@ impl MainWindow {
                     match step {
                         MultiActionStep::SwitchPage { target } => {
                             let nav = match target.as_str() {
-                                "next" => PageNav::Next,
-                                "prev" => PageNav::Prev,
+                                "next" => PageNav::Next { wrap: false },
+                                "prev" => PageNav::Prev { wrap: false },
                                 num => PageNav::Index(num.parse::<usize>().unwrap_or(1).saturating_sub(1)),
                             };
                             disp_multi(
@@ -6586,6 +6590,7 @@ impl MainWindow {
                         in_folder,
                         dev_kind,
                         cur_name,
+                        cur_hide_name_label,
                         cur_wp_path,
                         cur_wp_mode,
                         cur_wp_dim,
@@ -6610,6 +6615,7 @@ impl MainWindow {
                             p.is_in_folder(),
                             p.device_kind,
                             p.active_page_custom_name(page_idx).unwrap_or_default(),
+                            p.active_page_hide_name_label(page_idx),
                             wp_path,
                             wp_mode,
                             wp_dim,
@@ -6637,6 +6643,7 @@ impl MainWindow {
                         page_idx,
                         in_folder,
                         &cur_name,
+                        cur_hide_name_label,
                         cur_wp_path,
                         cur_wp_mode,
                         cur_wp_dim,
@@ -6645,7 +6652,14 @@ impl MainWindow {
                             let clamped_name: String =
                                 res.name.trim().chars().take(32).collect();
                             let cleared_wp = res.wallpaper_path.is_none();
-                            let (name_changed, wp_changed, is_active_page, final_name) = {
+                            let hide_label = res.hide_name_label;
+                            let (
+                                name_changed,
+                                hide_changed,
+                                wp_changed,
+                                is_active_page,
+                                final_name,
+                            ) = {
                                 let mut p = prof_cfg.borrow_mut();
                                 let cur_folders: Vec<String> = p
                                     .folder_stack
@@ -6659,6 +6673,7 @@ impl MainWindow {
                                     return;
                                 }
                                 let nc = p.rename_page_at(page_idx, &clamped_name);
+                                let hc = p.set_page_hide_name_label_at(page_idx, hide_label);
                                 let wc = p.set_page_wallpaper_at(
                                     page_idx,
                                     res.wallpaper_path,
@@ -6666,9 +6681,9 @@ impl MainWindow {
                                     res.wallpaper_dim,
                                 );
                                 let active_pg = p.active_page_idx() == page_idx;
-                                (nc, wc, active_pg, p.active_page_display_name(page_idx))
+                                (nc, hc, wc, active_pg, p.active_page_display_name(page_idx))
                             };
-                            if !name_changed && !wp_changed {
+                            if !name_changed && !hide_changed && !wp_changed {
                                 return;
                             }
                             let dkey = {
@@ -6689,7 +6704,8 @@ impl MainWindow {
                                 canvas_cfg.render_profile_page(&p);
                                 canvas_cfg.refresh_page_metadata(&p);
                                 insp_cfg.sync_page_header(&p);
-                                if is_active_page && (wp_changed || p.device_kind.has_info_screen())
+                                if is_active_page
+                                    && (wp_changed || (name_changed && p.device_kind.has_info_screen()))
                                 {
                                     Self::sync_hardware(
                                         &devs_cfg,
@@ -6714,22 +6730,31 @@ impl MainWindow {
                                     &persist_cfg,
                                 );
                             }
-                            let msg = match (name_changed, wp_changed) {
-                                (true, true) => format!(
+                            let msg = match (name_changed, hide_changed, wp_changed) {
+                                (true, _, true) => format!(
                                     "Updated Page {} (\"{final_name}\") and wallpaper",
                                     page_idx + 1
                                 ),
-                                (true, false) => format!(
+                                (true, _, false) => format!(
                                     "Page {} renamed to \"{final_name}\"",
                                     page_idx + 1
                                 ),
-                                (false, true) if cleared_wp => {
+                                (false, true, true) => {
+                                    format!("Updated Page {} label & wallpaper", page_idx + 1)
+                                }
+                                (false, true, false) if hide_label => {
+                                    format!("Page {} label hidden", page_idx + 1)
+                                }
+                                (false, true, false) => {
+                                    format!("Page {} label shown", page_idx + 1)
+                                }
+                                (false, false, true) if cleared_wp => {
                                     format!("Page {} wallpaper cleared", page_idx + 1)
                                 }
-                                (false, true) => {
+                                (false, false, true) => {
                                     format!("Page {} wallpaper updated", page_idx + 1)
                                 }
-                                (false, false) => return,
+                                (false, false, false) => return,
                             };
                             toast_cfg(&msg);
                         },
@@ -6739,6 +6764,7 @@ impl MainWindow {
 
             let prof_pctx_q = profile.clone();
             let pclip_q = page_clipboard.clone();
+            let canvas_pctx_q = canvas.clone();
 
             let prof_pctx = profile.clone();
             let profs_pctx = profiles.clone();
@@ -6754,12 +6780,23 @@ impl MainWindow {
             let persist_pctx = persist_profiles.clone();
             let pclip_cmd = page_clipboard.clone();
             let toast_pctx = show_toast.clone();
+            let sync_dc_pctx = sync_deck_control_after_page_change.clone();
 
             canvas.set_page_context_callbacks(
                 move |page_idx| {
                     let prof = prof_pctx_q.borrow();
                     let total = prof.active_pages_len();
                     let valid = page_idx < total;
+
+                    let can_rearrange = valid && total > 1;
+                    let is_rearranging = can_rearrange && canvas_pctx_q.is_page_rearrange_mode();
+                    let rearrange_tooltip = if valid && total <= 1 {
+                        Some("Add at least 2 pages to rearrange".to_string())
+                    } else if is_rearranging {
+                        Some("Finish rearranging pages (Esc)".to_string())
+                    } else {
+                        Some("Drag page chips to reorder (or Shift+Drag anytime)".to_string())
+                    };
 
                     let can_duplicate = valid && total < 10;
                     let duplicate_tooltip = if valid && total >= 10 {
@@ -6792,6 +6829,9 @@ impl MainWindow {
                     };
 
                     PageContextMenuInfo {
+                        can_rearrange,
+                        is_rearranging,
+                        rearrange_tooltip,
                         can_duplicate,
                         duplicate_tooltip,
                         can_delete,
@@ -6804,6 +6844,10 @@ impl MainWindow {
                 },
                 move |page_idx, cmd| {
                     match cmd {
+                        PageContextCommand::ToggleRearrange => {
+                            let next = !canvas_pctx.is_page_rearrange_mode();
+                            canvas_pctx.set_page_rearrange_mode(next);
+                        }
                         PageContextCommand::Duplicate => {
                             let (src_name, new_idx) = {
                                 let mut p = prof_pctx.borrow_mut();
@@ -6857,7 +6901,7 @@ impl MainWindow {
                                 dkey
                             };
                             persist_pctx();
-                            sync_deck_control_after_page_change(
+                            sync_dc_pctx(
                                 &dkey,
                                 &prof_pctx,
                                 &profs_pctx,
@@ -6943,7 +6987,7 @@ impl MainWindow {
                                 dkey
                             };
                             persist_pctx();
-                            sync_deck_control_after_page_change(
+                            sync_dc_pctx(
                                 &dkey,
                                 &prof_pctx,
                                 &profs_pctx,
@@ -7022,7 +7066,7 @@ impl MainWindow {
                                 dkey
                             };
                             persist_pctx();
-                            sync_deck_control_after_page_change(
+                            sync_dc_pctx(
                                 &dkey,
                                 &prof_pctx,
                                 &profs_pctx,
@@ -7038,6 +7082,131 @@ impl MainWindow {
                     }
                 },
             );
+
+            // Wire Drag-and-Drop Page Rearrangement (Shift+Drag or Rearrange Pages Mode)
+            {
+                let prof_pmv = profile.clone();
+                let profs_pmv = profiles.clone();
+                let active_by_dev_pmv = active_by_device.clone();
+                let canvas_pmv = canvas.clone();
+                let insp_pmv = inspector.clone();
+                let nh_pmv = native_host.clone();
+                let hw_pmv = hardware_manager.clone();
+                let devs_pmv = connected_devices.clone();
+                let act_pmv = active_device_idx.clone();
+                let disp_pmv = dispatch_native.clone();
+                let persist_pmv = persist_profiles.clone();
+                let toast_pmv = show_toast.clone();
+                let sync_dc_pmv = sync_deck_control_after_page_change.clone();
+
+                canvas.set_page_moved_callback(move |from_idx, to_idx| {
+                    let (
+                        moved_name,
+                        was_in_folder,
+                        active_idx_changed,
+                        reordered_prof_id,
+                        page_count,
+                        dev_kind,
+                    ) = {
+                        let mut p = prof_pmv.borrow_mut();
+                        let name = p.active_page_display_name(from_idx);
+                        let in_folder = p.is_in_folder();
+                        let prev_active = p.active_page_idx();
+                        if !p.move_page(from_idx, to_idx) {
+                            return;
+                        }
+                        let next_active = p.active_page_idx();
+                        (
+                            name,
+                            in_folder,
+                            prev_active != next_active,
+                            p.id.clone(),
+                            p.pages.len(),
+                            p.device_kind,
+                        )
+                    };
+
+                    let dkey = active_device_key_for(&devs_pmv, &act_pmv, dev_kind);
+
+                    // Remap 1-based Go to Page & Multi-Action SwitchPage references for top-level page moves
+                    if !was_in_folder {
+                        let mut p_mut = prof_pmv.borrow_mut();
+                        crate::models::remap_page_references_in_profile(
+                            &mut p_mut,
+                            &reordered_prof_id,
+                            &dkey,
+                            from_idx,
+                            to_idx,
+                            page_count,
+                        );
+                        let mut list = profs_pmv.borrow_mut();
+                        for prof_item in list.iter_mut() {
+                            if prof_item.id == reordered_prof_id {
+                                *prof_item = p_mut.clone();
+                            } else {
+                                crate::models::remap_page_references_in_profile(
+                                    prof_item,
+                                    &reordered_prof_id,
+                                    &dkey,
+                                    from_idx,
+                                    to_idx,
+                                    page_count,
+                                );
+                            }
+                        }
+                        drop(list);
+                        drop(p_mut);
+                        nh_pmv.remap_live_page_references(&dkey, from_idx, to_idx, page_count);
+                    }
+
+                    {
+                        let p = prof_pmv.borrow();
+                        let p_names: Vec<String> = profs_pmv
+                            .borrow()
+                            .iter()
+                            .filter(|pr| pr.device_kind == p.device_kind)
+                            .map(|pr| pr.name.clone())
+                            .collect();
+                        let cur_b = WindowState::load_cached().brightness_for(&dkey);
+                        sync_available_decks_snapshot(
+                            &devs_pmv.borrow(),
+                            &profs_pmv.borrow(),
+                            &active_by_dev_pmv.borrow(),
+                            &dkey,
+                            &p,
+                            &nh_pmv,
+                        );
+                        nh_pmv.set_deck_state(
+                            &dkey,
+                            p_names,
+                            p.name.clone(),
+                            p.active_page_idx(),
+                            p.active_pages_len(),
+                            cur_b,
+                        );
+                        canvas_pmv.render_profile_page(&p);
+                        canvas_pmv.refresh_page_metadata(&p);
+                        insp_pmv.sync_page_header(&p);
+                        if active_idx_changed && p.device_kind.has_info_screen() {
+                            Self::sync_hardware(&devs_pmv, *act_pmv.borrow(), &hw_pmv, &p);
+                        }
+                    }
+
+                    persist_pmv();
+                    sync_dc_pmv(
+                        &dkey,
+                        &prof_pmv,
+                        &profs_pmv,
+                        &active_by_dev_pmv,
+                        &devs_pmv,
+                        &insp_pmv,
+                        &nh_pmv,
+                        &disp_pmv,
+                        &persist_pmv,
+                    );
+                    toast_pmv(&format!("Moved \"{moved_name}\" to Page {}", to_idx + 1));
+                });
+            }
         }
 
         // ===================== Connect Inspector Controls =====================
@@ -8301,6 +8470,49 @@ impl MainWindow {
             window.add_controller(key_ctrl);
         }
 
+        // Page Rearrange Keyboard Controls:
+        // - Hold Shift while hovering the page pill to wake up gentle jiggle + Shift+Drag; releasing Shift closes it.
+        // - Press Escape to exit persistent Rearrange Pages mode.
+        {
+            let rearrange_key_ctrl = gtk::EventControllerKey::new();
+            rearrange_key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
+
+            let win_rk = window.clone();
+            let canvas_rk = canvas.clone();
+            rearrange_key_ctrl.connect_key_pressed(move |_ctrl, keyval, _keycode, _state| {
+                if keyval == gtk::gdk::Key::Escape
+                    && !is_text_input_focused(&win_rk)
+                    && canvas_rk.is_page_rearrange_mode()
+                {
+                    canvas_rk.set_page_rearrange_mode(false);
+                    return glib::Propagation::Stop;
+                }
+                if matches!(keyval, gtk::gdk::Key::Shift_L | gtk::gdk::Key::Shift_R)
+                    && !is_text_input_focused(&win_rk)
+                {
+                    canvas_rk.set_page_shift_held(true);
+                }
+                glib::Propagation::Proceed
+            });
+
+            let canvas_rk_rel = canvas.clone();
+            rearrange_key_ctrl.connect_key_released(move |_ctrl, keyval, _keycode, _state| {
+                if matches!(keyval, gtk::gdk::Key::Shift_L | gtk::gdk::Key::Shift_R) {
+                    canvas_rk_rel.set_page_shift_held(false);
+                }
+            });
+
+            window.add_controller(rearrange_key_ctrl);
+
+            // Prevent stuck Shift state if the user Alt-Tabs away while holding Shift
+            let canvas_focus = canvas.clone();
+            window.connect_is_active_notify(move |win| {
+                if !win.is_active() {
+                    canvas_focus.set_page_shift_held(false);
+                }
+            });
+        }
+
         // Populate Dynamic Sidebar using unified helper
         refresh_sidebar();
 
@@ -9507,6 +9719,7 @@ fn sync_device_runtime(
 
 struct ConfigurePageResult {
     name: String,
+    hide_name_label: bool,
     wallpaper_path: Option<String>,
     wallpaper_mode: crate::models::PageWallpaperMode,
     wallpaper_dim: u8,
@@ -9519,6 +9732,7 @@ fn show_configure_page_dialog<F: Fn(ConfigurePageResult) + 'static>(
     page_idx: usize,
     in_folder: bool,
     current_name: &str,
+    current_hide_name_label: bool,
     current_wallpaper: Option<String>,
     current_mode: crate::models::PageWallpaperMode,
     current_dim: u8,
@@ -9585,10 +9799,19 @@ fn show_configure_page_dialog<F: Fn(ConfigurePageResult) + 'static>(
         });
     }
 
+    let hide_name_row = adw::SwitchRow::builder()
+        .title("Hide Page Name")
+        .subtitle("Hide the title above the deck grid (still shown in tooltips & actions)")
+        .active(current_hide_name_label)
+        .build();
+
     group.add(&name_row);
+    group.add(&hide_name_row);
     root.append(&group);
 
-    let hint = gtk::Label::new(Some("Leave blank to hide the page title above the grid."));
+    let hint = gtk::Label::new(Some(
+        "Leave Page Name blank to use default \"Page N\" numbering.",
+    ));
     hint.add_css_class("dim-label");
     hint.add_css_class("caption");
     hint.set_xalign(0.0);
@@ -9950,6 +10173,7 @@ fn show_configure_page_dialog<F: Fn(ConfigurePageResult) + 'static>(
     let on_save_rc = Rc::new(on_save);
     let do_save: Rc<dyn Fn()> = {
         let name_s = name_row.clone();
+        let hide_s = hide_name_row.clone();
         let wp_s = pending_wp_path.clone();
         let mode_s = pending_wp_mode.clone();
         let dim_s = pending_wp_dim.clone();
@@ -9958,6 +10182,7 @@ fn show_configure_page_dialog<F: Fn(ConfigurePageResult) + 'static>(
         Rc::new(move || {
             let result = ConfigurePageResult {
                 name: name_s.text().to_string(),
+                hide_name_label: hide_s.is_active(),
                 wallpaper_path: wp_s.borrow().clone(),
                 wallpaper_mode: mode_s.get(),
                 wallpaper_dim: dim_s.get(),

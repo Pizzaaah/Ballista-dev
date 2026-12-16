@@ -145,8 +145,8 @@ pub enum LabelPos {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageNav {
-    Next,
-    Prev,
+    Next { wrap: bool },
+    Prev { wrap: bool },
     Index(usize),
 }
 

@@ -1,5 +1,17 @@
 # Changelogs
 
+## 0.2.8
+- Added **Drag-and-Drop Page Rearrangement** for both top-level pages and multi-page folders:
+  - **Quick `Shift + Drag` & Right-Click `Rearrange Pages` Mode**: Hover the bottom `Pages:` pill and hold **`Shift`** to wake up a gentle staggered jiggle animation and drag pages directly (closing automatically when `Shift` is released), or right-click any page chip and select **`Rearrange Pages`** for persistent reordering with a **`✓ Done`** pill button and **`Esc`** exit (disabled when only 1 page exists and auto-closing on device, profile, or folder switches).
+  - **iOS/Android Push-Aside Physics & Live Number Updates**: Neighboring page chips glide smoothly aside (`translateX`) while continuing to jiggle, immediately updating both the pushed chips' numbers and the floating drag badge (`3 → 2 → 1`) in real time, with snap-reset drop handoff and smooth spring-back on cancel.
+  - **Automatic Reference Integrity**: Reordering top-level pages automatically remaps 1-based `Go to Page` (`Deck Control`, same-deck and cross-device) and `Multi-Action` `SwitchPage` (`steps` & `steps_b`) targets in both profiles and live mounted runtimes, auto-renumbers unnamed `"Page N"` pages, and preserves custom names.
+- Added opt-in **Page Cycling** switches (disabled by default) in **Core `Deck Control`**:
+  - **Next Page key**: **`Cycle to First Page`** (*Jump back to Page 1 when on the last page*).
+  - **Previous Page key**: **`Cycle to Last Page`** (*Jump to the last page when on Page 1*).
+  - **Dial Page Switcher**: **`Cycle Pages`** (*Wrap around between the first and last pages*).
+- Added a per-page **`Hide Page Name`** toggle inside **Configure Page (`⚙`)**:
+  - Hides the custom title heading above the deck grid while keeping the page name visible in page chip tooltips, `Go to Page` actions, Dial Page Switcher cards, and folder breadcrumbs.
+
 ## 0.2.7
 - Added native Rust **Core `Soundboard`** (`ballista.soundboard`) inside **Ballista Core** (`KEYS_AND_DIALS`) with 1:1 Elgato Stream Deck Soundboard parity:
   - **Audio Formats & Playback Engine**: Supports **MP3**, **WAV**, **FLAC**, and **M4A** (AAC / ALAC) via pure-Rust `symphonia` decoding (with `ffmpeg` fallback), 64 MB decoded clip caching + streaming for long tracks, polyphonic soft-clipped overlap, click-free slew ramps, and zero idle audio subprocesses.

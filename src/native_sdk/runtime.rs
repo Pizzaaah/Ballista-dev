@@ -126,6 +126,104 @@ impl NativePluginHost {
         guard.available_decks.clone()
     }
 
+    /// Remaps live in-memory `target_page` settings on mounted `ballista.deck_control` (`mode == 2`)
+    /// instances across all decks, plus numeric `MultiActionStep::SwitchPage` targets on
+    /// `reordered_device_key`, after a top-level page move `from -> to`.
+    pub fn remap_live_page_references(
+        &self,
+        reordered_device_key: &str,
+        from: usize,
+        to: usize,
+        page_count: usize,
+    ) {
+        use crate::models::remap_page_index;
+        use crate::native_sdk::plugin::MultiActionStep;
+
+        if from == to || page_count == 0 {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap();
+        for (device_key, rt) in guard.decks.iter_mut() {
+            let is_reordered_deck = device_key == reordered_device_key;
+            for inst in rt.instances.values_mut() {
+                if inst.action_id == "ballista.deck_control" {
+                    let mode = inst
+                        .settings
+                        .get("mode")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
+                        .unwrap_or(0);
+                    if mode == 2 {
+                        let target_dev = inst
+                            .settings
+                            .get("target_device_key")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        let matches = if target_dev.is_empty() {
+                            is_reordered_deck
+                        } else {
+                            !reordered_device_key.is_empty() && target_dev == reordered_device_key
+                        };
+                        if matches {
+                            let old_page = inst
+                                .settings
+                                .get("target_page")
+                                .and_then(|v| {
+                                    v.as_f64()
+                                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                                })
+                                .unwrap_or(1.0)
+                                .round()
+                                .max(1.0) as usize;
+                            if (1..=page_count).contains(&old_page) {
+                                let new_page = remap_page_index(old_page - 1, from, to) + 1;
+                                if new_page != old_page {
+                                    inst.settings.insert(
+                                        "target_page".to_string(),
+                                        serde_json::json!(new_page),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else if inst.action_id == "ballista.multi_action" && is_reordered_deck {
+                    for seq_key in ["steps", "steps_b"] {
+                        let Some(val) = inst.settings.get(seq_key).cloned() else {
+                            continue;
+                        };
+                        let Ok(mut steps) = serde_json::from_value::<Vec<MultiActionStep>>(val)
+                        else {
+                            continue;
+                        };
+                        let mut seq_changed = false;
+                        for st in &mut steps {
+                            if let MultiActionStep::SwitchPage { target } = st {
+                                if let Ok(old_page) = target.trim().parse::<usize>() {
+                                    if (1..=page_count).contains(&old_page) {
+                                        let new_page =
+                                            remap_page_index(old_page - 1, from, to) + 1;
+                                        if new_page != old_page {
+                                            *target = new_page.to_string();
+                                            seq_changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if seq_changed {
+                            if let Ok(serialized) = serde_json::to_value(&steps) {
+                                inst.settings.insert(seq_key.to_string(), serialized);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Re-runs `on_load` on all active instances matching `action_id` across EVERY connected device
     /// so cross-deck actions (like `ballista.deck_control` Go to Page keys & Page Switcher dials)
     /// immediately pick up renamed, added, or deleted pages across all decks.

@@ -316,6 +316,11 @@ headerbar.ballista-headerbar button.header-store-btn.has-updates:hover {
     transition: all 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
+.page-pill.rearranging {
+    border-color: alpha(@accent_bg_color, 0.58);
+    box-shadow: 0 0 12px alpha(@accent_bg_color, 0.24);
+}
+
 /* Folder Breadcrumb Navigation Bar */
 .folder-breadcrumb-pill {
     background-color: @ballista_pill_bg;
@@ -468,6 +473,28 @@ headerbar.ballista-headerbar button.header-store-btn.has-updates:hover {
     transition: all 200ms ease;
 }
 
+.page-chip-slot {
+    transform: translateX(0px);
+    transition: transform 200ms cubic-bezier(0.22, 1.0, 0.36, 1.0), opacity 120ms ease;
+}
+
+.page-chip-slot.push-right {
+    transform: translateX(32px);
+}
+
+.page-chip-slot.push-left {
+    transform: translateX(-32px);
+}
+
+.page-chip-slot.dragging-origin {
+    opacity: 0;
+}
+
+.page-chips-box.snap-reset .page-chip-slot,
+.page-chips-box.snap-reset .page-chip {
+    transition: none;
+}
+
 .page-chip {
     min-width: 28px;
     min-height: 28px;
@@ -479,7 +506,7 @@ headerbar.ballista-headerbar button.header-store-btn.has-updates:hover {
     background: transparent;
     border: none;
     box-shadow: none;
-    transition: all 140ms ease;
+    transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
 }
 
 .page-chip:hover {
@@ -491,6 +518,47 @@ headerbar.ballista-headerbar button.header-store-btn.has-updates:hover {
     background-color: @accent_bg_color;
     color: @accent_fg_color;
     box-shadow: 0 2px 8px alpha(@accent_bg_color, 0.45);
+}
+
+@keyframes page-chip-jiggle {
+    0% {
+        transform: rotate(-3deg) translateY(0px);
+    }
+    50% {
+        transform: rotate(3deg) translateY(-0.5px);
+    }
+    100% {
+        transform: rotate(-3deg) translateY(0px);
+    }
+}
+
+.page-chip.rearranging {
+    animation: page-chip-jiggle 260ms ease-in-out infinite;
+}
+
+.page-chip-slot:nth-child(even) .page-chip.rearranging {
+    animation-delay: -130ms;
+}
+
+.page-chip.rearranging.drag-source {
+    animation: none;
+}
+
+.page-done-chip {
+    min-height: 26px;
+    border-radius: 13px;
+    padding: 0 10px;
+    font-size: 11.5px;
+    font-weight: 700;
+    background-color: alpha(@accent_bg_color, 0.22);
+    color: @accent_color;
+    border: 1px solid alpha(@accent_bg_color, 0.48);
+    transition: all 140ms ease;
+}
+
+.page-done-chip:hover {
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
 }
 
 .page-add-chip {

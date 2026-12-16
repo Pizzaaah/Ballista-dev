@@ -26,10 +26,16 @@ pub enum PageWallpaperMode {
     GridAndTouchStrip,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Page {
     pub id: usize,
     pub name: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hide_name_label: bool,
     pub keys: HashMap<usize, KeyAction>,
     #[serde(default)]
     pub dial_actions: HashMap<usize, KeyAction>,
@@ -50,6 +56,7 @@ impl Page {
         Self {
             id,
             name: format!("Page {}", id + 1),
+            hide_name_label: false,
             keys: HashMap::new(),
             dial_actions: HashMap::new(),
             touchscreen_action: None,
@@ -346,6 +353,22 @@ impl Profile {
         }
     }
 
+    /// Returns whether page `idx` hides its custom title heading above the deck grid
+    /// (keeping the name visible in page chip tooltips, Go to Page actions, and folders).
+    pub fn active_page_hide_name_label(&self, idx: usize) -> bool {
+        self.active_page_ref(idx)
+            .is_some_and(|pg| pg.hide_name_label)
+    }
+
+    /// Returns the title to render above the deck grid for page `idx`, or `None` when the page
+    /// uses a default `"Page N"` name or has `hide_name_label` enabled.
+    pub fn active_page_visible_title(&self, idx: usize) -> Option<String> {
+        if self.active_page_hide_name_label(idx) {
+            return None;
+        }
+        self.active_page_custom_name(idx)
+    }
+
     pub fn current_page(&self) -> Option<&Page> {
         if let Some(fid) = self.current_folder_id() {
             let idx = self.active_page_idx();
@@ -582,6 +605,21 @@ impl Profile {
             return false;
         }
         pg.name = next;
+        true
+    }
+
+    /// Sets whether page `idx` hides its custom name label above the deck grid.
+    pub fn set_page_hide_name_label_at(&mut self, idx: usize, hide: bool) -> bool {
+        if idx >= self.active_pages_len() {
+            return false;
+        }
+        let Some(pg) = self.active_page_mut(idx) else {
+            return false;
+        };
+        if pg.hide_name_label == hide {
+            return false;
+        }
+        pg.hide_name_label = hide;
         true
     }
 
@@ -979,39 +1017,138 @@ impl Profile {
         }
     }
 
-    pub fn next_page(&mut self) -> bool {
-        if let Some(fid) = self.current_folder_id().map(|s| s.to_string()) {
-            let cur = self.active_page_idx();
-            let count = self.folder_page_count(&fid);
-            if cur + 1 < count {
-                self.folder_page_indices.insert(fid, cur + 1);
-                return true;
-            }
+    /// Moves page `from` to index `to` (insert/shift semantics) in the active navigation context
+    /// (top-level pages or multi-page folder), keeping the viewed page content anchored and
+    /// normalizing sequential page IDs and default `"Page N"` names.
+    pub fn move_page(&mut self, from: usize, to: usize) -> bool {
+        if from == to {
             return false;
         }
-        if self.current_page_idx + 1 < self.pages.len() {
-            self.current_page_idx += 1;
-            true
-        } else {
-            false
+        if let Some(fid) = self.current_folder_id().map(|s| s.to_string()) {
+            let count = self.folder_page_count(&fid);
+            if from >= count || to >= count {
+                return false;
+            }
+            let Some(first) = self.folders.remove(&fid) else {
+                return false;
+            };
+            let mut all = Vec::with_capacity(count);
+            all.push(first);
+            if let Some(extras) = self.folder_extra_pages.remove(&fid) {
+                all.extend(extras);
+            }
+            let moved = all.remove(from);
+            all.insert(to, moved);
+
+            let mut iter = all.into_iter();
+            if let Some(new_first) = iter.next() {
+                self.folders.insert(fid.clone(), new_first);
+            }
+            let new_extras: Vec<Page> = iter.collect();
+            if !new_extras.is_empty() {
+                self.folder_extra_pages.insert(fid.clone(), new_extras);
+            }
+
+            let cur = self
+                .folder_page_indices
+                .get(&fid)
+                .copied()
+                .unwrap_or(0)
+                .min(count - 1);
+            self.folder_page_indices
+                .insert(fid, remap_page_index(cur, from, to));
+            self.normalize_pages();
+            return true;
         }
+
+        let count = self.pages.len();
+        if from >= count || to >= count {
+            return false;
+        }
+        let moved = self.pages.remove(from);
+        self.pages.insert(to, moved);
+        let cur = self.current_page_idx.min(count - 1);
+        self.current_page_idx = remap_page_index(cur, from, to);
+        self.normalize_pages();
+        true
+    }
+
+    pub fn next_page(&mut self) -> bool {
+        self.next_page_with_wrap(false)
     }
 
     pub fn prev_page(&mut self) -> bool {
+        self.prev_page_with_wrap(false)
+    }
+
+    /// Advances to the next page in the active context (top-level or folder).
+    /// When `wrap` is `true` and there are 2+ pages, cycles from the last page back to Page 1.
+    pub fn next_page_with_wrap(&mut self, wrap: bool) -> bool {
         if let Some(fid) = self.current_folder_id().map(|s| s.to_string()) {
-            let cur = self.active_page_idx();
-            if cur > 0 {
-                self.folder_page_indices.insert(fid, cur - 1);
-                return true;
+            let count = self.folder_page_count(&fid);
+            if count <= 1 {
+                return false;
             }
+            let cur = self.active_page_idx();
+            let next = if cur + 1 < count {
+                cur + 1
+            } else if wrap {
+                0
+            } else {
+                return false;
+            };
+            self.folder_page_indices.insert(fid, next);
+            return true;
+        }
+        let count = self.pages.len();
+        if count <= 1 {
             return false;
         }
-        if self.current_page_idx > 0 {
-            self.current_page_idx -= 1;
-            true
+        let cur = self.current_page_idx.min(count - 1);
+        let next = if cur + 1 < count {
+            cur + 1
+        } else if wrap {
+            0
         } else {
-            false
+            return false;
+        };
+        self.current_page_idx = next;
+        true
+    }
+
+    /// Moves to the previous page in the active context (top-level or folder).
+    /// When `wrap` is `true` and there are 2+ pages, cycles from Page 1 to the last page.
+    pub fn prev_page_with_wrap(&mut self, wrap: bool) -> bool {
+        if let Some(fid) = self.current_folder_id().map(|s| s.to_string()) {
+            let count = self.folder_page_count(&fid);
+            if count <= 1 {
+                return false;
+            }
+            let cur = self.active_page_idx();
+            let prev = if cur > 0 {
+                cur - 1
+            } else if wrap {
+                count - 1
+            } else {
+                return false;
+            };
+            self.folder_page_indices.insert(fid, prev);
+            return true;
         }
+        let count = self.pages.len();
+        if count <= 1 {
+            return false;
+        }
+        let cur = self.current_page_idx.min(count - 1);
+        let prev = if cur > 0 {
+            cur - 1
+        } else if wrap {
+            count - 1
+        } else {
+            return false;
+        };
+        self.current_page_idx = prev;
+        true
     }
 
     /// Captures a self-contained, immutable snapshot of `root_folder_id` and all nested
@@ -1246,6 +1383,170 @@ pub struct PageClipboardEntry {
     pub page: Page,
     pub source_name: String,
     pub folder_trees: HashMap<String, FolderTreeSnapshot>,
+}
+
+/// Maps a 0-based page index `idx` across an insert/shift page move (`from -> to`).
+pub fn remap_page_index(idx: usize, from: usize, to: usize) -> usize {
+    if from == to {
+        return idx;
+    }
+    if idx == from {
+        to
+    } else if from < to && idx > from && idx <= to {
+        idx - 1
+    } else if to < from && idx >= to && idx < from {
+        idx + 1
+    } else {
+        idx
+    }
+}
+
+fn remap_page_references_in_page(
+    page: &mut Page,
+    is_same_profile: bool,
+    reordered_device_key: &str,
+    from: usize,
+    to: usize,
+    page_count: usize,
+) -> bool {
+    use crate::native_sdk::plugin::MultiActionStep;
+
+    let mut changed = false;
+    for action in page
+        .keys
+        .values_mut()
+        .chain(page.dial_actions.values_mut())
+        .chain(page.touchscreen_action.iter_mut())
+    {
+        if action.action_id == "ballista.deck_control" {
+            let merged = action.merged_settings_json();
+            let mode = merged
+                .get("mode")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
+                .unwrap_or(0);
+            if mode == 2 {
+                let target_dev_key = merged
+                    .get("target_device_key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let matches_target = if target_dev_key.is_empty() {
+                    is_same_profile
+                } else {
+                    !reordered_device_key.is_empty() && target_dev_key == reordered_device_key
+                };
+                if matches_target {
+                    let old_page = merged
+                        .get("target_page")
+                        .and_then(|v| {
+                            v.as_f64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
+                        .unwrap_or(1.0)
+                        .round()
+                        .max(1.0) as usize;
+                    if (1..=page_count).contains(&old_page) {
+                        let new_page = remap_page_index(old_page - 1, from, to) + 1;
+                        if new_page != old_page {
+                            action
+                                .raw_settings
+                                .insert("target_page".to_string(), serde_json::json!(new_page));
+                            if action.parameters.contains_key("target_page") {
+                                action
+                                    .parameters
+                                    .insert("target_page".to_string(), new_page.to_string());
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        } else if action.action_id == "ballista.multi_action" && is_same_profile {
+            for seq_key in ["steps", "steps_b"] {
+                let Some(val) = action.raw_settings.get(seq_key).cloned() else {
+                    continue;
+                };
+                let Ok(mut steps) = serde_json::from_value::<Vec<MultiActionStep>>(val) else {
+                    continue;
+                };
+                let mut seq_changed = false;
+                for st in &mut steps {
+                    if let MultiActionStep::SwitchPage { target } = st {
+                        if let Ok(old_page) = target.trim().parse::<usize>() {
+                            if (1..=page_count).contains(&old_page) {
+                                let new_page = remap_page_index(old_page - 1, from, to) + 1;
+                                if new_page != old_page {
+                                    *target = new_page.to_string();
+                                    seq_changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if seq_changed {
+                    if let Ok(serialized) = serde_json::to_value(&steps) {
+                        action.raw_settings.insert(seq_key.to_string(), serialized);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Remaps 1-based page indices stored in `Go to Page` (`ballista.deck_control`, `mode == 2`)
+/// and `MultiActionStep::SwitchPage` actions across `profile` (all top-level and folder pages)
+/// after a top-level page move `from -> to`.
+pub fn remap_page_references_in_profile(
+    profile: &mut Profile,
+    reordered_profile_id: &str,
+    reordered_device_key: &str,
+    from: usize,
+    to: usize,
+    page_count: usize,
+) -> bool {
+    if from == to || page_count == 0 {
+        return false;
+    }
+    let is_same_profile = profile.id == reordered_profile_id;
+    let mut changed = false;
+    for page in &mut profile.pages {
+        changed |= remap_page_references_in_page(
+            page,
+            is_same_profile,
+            reordered_device_key,
+            from,
+            to,
+            page_count,
+        );
+    }
+    for folder in profile.folders.values_mut() {
+        changed |= remap_page_references_in_page(
+            folder,
+            is_same_profile,
+            reordered_device_key,
+            from,
+            to,
+            page_count,
+        );
+    }
+    for extras in profile.folder_extra_pages.values_mut() {
+        for pg in extras {
+            changed |= remap_page_references_in_page(
+                pg,
+                is_same_profile,
+                reordered_device_key,
+                from,
+                to,
+                page_count,
+            );
+        }
+    }
+    changed
 }
 
 fn collect_page_folder_ids(page: &Page) -> Vec<String> {
@@ -2292,5 +2593,278 @@ mod tests {
         ));
         assert_eq!(mk2.active_page_wallpaper(0).1, PageWallpaperMode::GridOnly);
         assert!(!mk2.pages[0].uses_page_wallpaper_on_touch_strip(DeviceKind::StreamDeckMK2));
+    }
+
+    #[test]
+    fn page_navigation_wrapping_on_top_level_and_folder_pages() {
+        let mut prof = Profile::new_for_device("Test", DeviceKind::StreamDeckPlus);
+        // Single page: wrapping must remain a no-op
+        assert!(!prof.next_page_with_wrap(true));
+        assert!(!prof.prev_page_with_wrap(true));
+
+        // 6 top-level pages (indices 0..=5)
+        for _ in 0..5 {
+            prof.add_page();
+        }
+        assert_eq!(prof.pages.len(), 6);
+        assert_eq!(prof.current_page_idx, 5);
+
+        // Non-wrapping stops at last and first pages
+        assert!(!prof.next_page_with_wrap(false));
+        assert_eq!(prof.current_page_idx, 5);
+
+        // Wrapping cycles Page 6 -> Page 1 and Page 1 -> Page 6
+        assert!(prof.next_page_with_wrap(true));
+        assert_eq!(prof.current_page_idx, 0);
+        assert!(!prof.prev_page_with_wrap(false));
+        assert_eq!(prof.current_page_idx, 0);
+        assert!(prof.prev_page_with_wrap(true));
+        assert_eq!(prof.current_page_idx, 5);
+
+        // Multi-page folder wrapping + slide-to-exit preservation
+        prof.enter_folder("f-wrap", "Wrap Folder");
+        prof.set_folder_swipe_exit("f-wrap", true);
+        assert!(!prof.next_page_with_wrap(true));
+        prof.add_page();
+        prof.add_page(); // 3 folder pages, currently on index 2
+        assert_eq!(prof.active_pages_len(), 3);
+        assert_eq!(prof.active_page_idx(), 2);
+
+        assert!(!prof.next_page_with_wrap(false));
+        assert!(prof.next_page_with_wrap(true));
+        assert_eq!(prof.active_page_idx(), 0);
+        assert!(prof.prev_page_with_wrap(true));
+        assert_eq!(prof.active_page_idx(), 2);
+
+        // Returning to Page 1 and swiping right still exits the slide-to-exit folder
+        assert!(prof.set_active_page(0));
+        assert!(prof.handle_touch_swipe(true));
+        assert!(!prof.is_in_folder());
+    }
+
+    #[test]
+    fn move_page_reorders_top_level_and_folder_pages_preserving_active_view_and_names() {
+        let mut prof = Profile::new_for_device("Test", DeviceKind::StreamDeckPlus);
+        prof.add_page(); // Page 2
+        prof.add_page(); // Page 3
+        prof.add_page(); // Page 4
+        assert!(prof.rename_page_at(0, "Home"));
+        // Keep Page 2 as default unnamed "Page 2"
+        assert!(prof.rename_page_at(2, "OBS"));
+        assert!(prof.rename_page_at(3, "Audio"));
+        assert!(prof.set_page(2)); // Active = "OBS" (index 2)
+
+        // No-op and out-of-bounds guards
+        assert!(!prof.move_page(2, 2));
+        assert!(!prof.move_page(0, 99));
+        assert!(!prof.move_page(99, 0));
+
+        // Move active page "OBS" (2) -> 0: ["OBS", "Home", "Page 3", "Audio"], active follows to 0
+        assert!(prof.move_page(2, 0));
+        assert_eq!(prof.current_page_idx, 0);
+        assert_eq!(prof.page_display_name(0), "OBS");
+        assert_eq!(prof.page_display_name(1), "Home");
+        assert_eq!(prof.page_display_name(2), "Page 3"); // default name auto-renumbered
+        assert_eq!(prof.page_display_name(3), "Audio");
+
+        // Move inactive "Audio" (3) -> 1 while viewing "OBS" (0): active stays on "OBS" (0)
+        assert!(prof.move_page(3, 1));
+        assert_eq!(prof.current_page_idx, 0);
+        assert_eq!(prof.page_display_name(0), "OBS");
+        assert_eq!(prof.page_display_name(1), "Audio");
+        assert_eq!(prof.page_display_name(2), "Home");
+        assert_eq!(prof.page_display_name(3), "Page 4");
+
+        // Switch active to "Audio" (1), move inactive "OBS" (0) -> 3: active shifts 1 -> 0 ("Audio")
+        assert!(prof.set_page(1));
+        assert!(prof.move_page(0, 3));
+        assert_eq!(prof.current_page_idx, 0);
+        assert_eq!(prof.page_display_name(0), "Audio");
+        assert_eq!(prof.page_display_name(1), "Home");
+        assert_eq!(prof.page_display_name(2), "Page 3");
+        assert_eq!(prof.page_display_name(3), "OBS");
+
+        // Multi-page folder reorder across folders[fid] (idx 0) <-> folder_extra_pages[fid] (idx 1..)
+        prof.enter_folder("f-reord", "Media");
+        assert!(prof.rename_page_at(0, "F1"));
+        prof.add_page();
+        assert!(prof.rename_page_at(1, "F2"));
+        prof.add_page();
+        assert!(prof.rename_page_at(2, "F3"));
+        assert!(prof.set_active_page(1)); // viewing "F2"
+
+        // Move "F3" (2) -> 0: ["F3", "F1", "F2"], active shifts 1 -> 2 ("F2")
+        assert!(prof.move_page(2, 0));
+        assert_eq!(prof.active_page_idx(), 2);
+        assert_eq!(prof.active_page_display_name(0), "F3");
+        assert_eq!(prof.active_page_display_name(1), "F1");
+        assert_eq!(prof.active_page_display_name(2), "F2");
+
+        // Move "F3" (0) -> 2: ["F1", "F2", "F3"], active shifts 2 -> 1 ("F2")
+        assert!(prof.move_page(0, 2));
+        assert_eq!(prof.active_page_idx(), 1);
+        assert_eq!(prof.active_page_display_name(0), "F1");
+        assert_eq!(prof.active_page_display_name(1), "F2");
+        assert_eq!(prof.active_page_display_name(2), "F3");
+
+        // Serde round-trip preserves reordered folder pages cleanly
+        let json = serde_json::to_string(&prof).unwrap();
+        let mut restored: Profile = serde_json::from_str(&json).unwrap();
+        restored.enter_folder("f-reord", "Media");
+        assert_eq!(restored.active_page_display_name(0), "F1");
+        assert_eq!(restored.active_page_display_name(1), "F2");
+        assert_eq!(restored.active_page_display_name(2), "F3");
+    }
+
+    #[test]
+    fn remap_page_references_updates_go_to_page_cross_device_and_multi_action_steps() {
+        use crate::native_sdk::plugin::MultiActionStep;
+
+        let mut prof_a = Profile::new_for_device("Deck A", DeviceKind::StreamDeckPlus);
+        for _ in 0..5 {
+            prof_a.add_page();
+        }
+        let prof_a_id = prof_a.id.clone();
+
+        // Same-profile Go to Page actions targeting pages 1, 2, 6
+        let make_goto = |dev_key: &str, target_page: usize| {
+            let mut a = KeyAction::new(
+                crate::native_sdk::BALLISTA_CORE_PLUGIN_ID,
+                crate::native_sdk::BALLISTA_CORE_PLUGIN_NAME,
+                "ballista.deck_control",
+                "Deck Control",
+            );
+            a.raw_settings.insert("mode".into(), serde_json::json!(2));
+            a.raw_settings
+                .insert("target_device_key".into(), serde_json::json!(dev_key));
+            a.raw_settings
+                .insert("target_page".into(), serde_json::json!(target_page));
+            a
+        };
+        prof_a.pages[0].keys.insert(0, make_goto("", 1));
+        prof_a.pages[0].keys.insert(1, make_goto("", 2));
+        prof_a.pages[0].keys.insert(2, make_goto("", 6));
+
+        // Multi-Action Toggle containing both `steps` and `steps_b` with next/prev + numeric page targets
+        let mut ma = KeyAction::new(
+            crate::native_sdk::BALLISTA_CORE_PLUGIN_ID,
+            crate::native_sdk::BALLISTA_CORE_PLUGIN_NAME,
+            "ballista.multi_action",
+            "Multi-Action",
+        );
+        let steps_a = vec![
+            MultiActionStep::SwitchPage {
+                target: "next".into(),
+            },
+            MultiActionStep::SwitchPage { target: "6".into() },
+        ];
+        let steps_b = vec![
+            MultiActionStep::SwitchPage {
+                target: "prev".into(),
+            },
+            MultiActionStep::SwitchPage { target: "3".into() },
+        ];
+        ma.raw_settings
+            .insert("steps".into(), serde_json::to_value(&steps_a).unwrap());
+        ma.raw_settings
+            .insert("steps_b".into(), serde_json::to_value(&steps_b).unwrap());
+        prof_a.pages[0].keys.insert(3, ma);
+
+        // Cross-device profile B with Go to Page targeting Deck A (page 6) and Deck C (page 6)
+        let mut prof_b = Profile::new_for_device("Deck B", DeviceKind::StreamDeckXL);
+        prof_b.pages[0].keys.insert(0, make_goto("sd-a", 6));
+        prof_b.pages[0].keys.insert(1, make_goto("sd-other", 6));
+
+        // Move Page 6 (idx 5) -> Page 2 (idx 1) on Deck A
+        assert!(prof_a.move_page(5, 1));
+        assert!(remap_page_references_in_profile(
+            &mut prof_a,
+            &prof_a_id,
+            "sd-a",
+            5,
+            1,
+            6
+        ));
+        assert!(remap_page_references_in_profile(
+            &mut prof_b,
+            &prof_a_id,
+            "sd-a",
+            5,
+            1,
+            6
+        ));
+
+        let tp = |p: &Profile, k: usize| {
+            p.pages[0].keys[&k]
+                .raw_settings
+                .get("target_page")
+                .and_then(|v| v.as_u64())
+        };
+        assert_eq!(tp(&prof_a, 0), Some(1)); // Page 1 stayed 1
+        assert_eq!(tp(&prof_a, 1), Some(3)); // Old Page 2 shifted right -> 3
+        assert_eq!(tp(&prof_a, 2), Some(2)); // Old Page 6 moved -> 2
+        assert_eq!(tp(&prof_b, 0), Some(2)); // Cross-device Deck A Page 6 -> 2
+        assert_eq!(tp(&prof_b, 1), Some(6)); // Unrelated Deck C Page 6 untouched
+
+        let new_steps_a: Vec<MultiActionStep> =
+            serde_json::from_value(prof_a.pages[0].keys[&3].raw_settings["steps"].clone()).unwrap();
+        let new_steps_b: Vec<MultiActionStep> =
+            serde_json::from_value(prof_a.pages[0].keys[&3].raw_settings["steps_b"].clone())
+                .unwrap();
+        assert_eq!(
+            new_steps_a,
+            vec![
+                MultiActionStep::SwitchPage {
+                    target: "next".into()
+                },
+                MultiActionStep::SwitchPage { target: "2".into() },
+            ]
+        );
+        assert_eq!(
+            new_steps_b,
+            vec![
+                MultiActionStep::SwitchPage {
+                    target: "prev".into()
+                },
+                MultiActionStep::SwitchPage { target: "4".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn hide_page_name_label_hides_grid_title_while_preserving_tooltip_and_serialization() {
+        let mut prof = Profile::new_for_device("Test", DeviceKind::StreamDeckPlus);
+        assert!(!prof.active_page_hide_name_label(0));
+        assert!(prof.rename_page_at(0, "OBS"));
+        assert_eq!(prof.active_page_custom_name(0).as_deref(), Some("OBS"));
+        assert_eq!(prof.active_page_visible_title(0).as_deref(), Some("OBS"));
+        assert_eq!(prof.active_page_display_name(0), "OBS");
+
+        // Omitted from JSON when false
+        let json_default = serde_json::to_string(&prof.pages[0]).unwrap();
+        assert!(!json_default.contains("hide_name_label"));
+
+        // Enabling hide_name_label hides only the visible title; tooltip/display/custom name stay intact
+        assert!(prof.set_page_hide_name_label_at(0, true));
+        assert!(!prof.set_page_hide_name_label_at(0, true)); // no-op when unchanged
+        assert!(prof.active_page_hide_name_label(0));
+        assert_eq!(prof.active_page_visible_title(0), None);
+        assert_eq!(prof.active_page_custom_name(0).as_deref(), Some("OBS"));
+        assert_eq!(prof.active_page_display_name(0), "OBS");
+
+        // Round-trips cleanly when true and carries over on Duplicate while Paste preserves destination
+        let json_hidden = serde_json::to_string(&prof).unwrap();
+        let mut restored: Profile = serde_json::from_str(&json_hidden).unwrap();
+        assert!(restored.active_page_hide_name_label(0));
+        assert_eq!(restored.active_page_visible_title(0), None);
+        assert_eq!(restored.active_page_display_name(0), "OBS");
+
+        let dup_idx = restored.duplicate_page_at(0).expect("duplicate succeeds");
+        assert!(restored.active_page_hide_name_label(dup_idx));
+        assert_eq!(restored.active_page_visible_title(dup_idx), None);
+
+        // Unhiding restores visible title immediately
+        assert!(restored.set_page_hide_name_label_at(0, false));
+        assert_eq!(restored.active_page_visible_title(0).as_deref(), Some("OBS"));
     }
 }

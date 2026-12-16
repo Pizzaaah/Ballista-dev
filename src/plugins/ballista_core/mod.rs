@@ -500,7 +500,11 @@ mod tests {
         assert!(dial_rows[1].visible);
         assert_eq!(dial_rows[1].title, "Brightness Step");
         assert_eq!(dial_rows[1].selected, 1);
-        assert!(dial_rows[3].subtitle.contains("±2%"));
+        let dial_controls = dial_rows
+            .iter()
+            .find(|r| r.title == "Dial Controls")
+            .expect("Dial Controls info row");
+        assert!(dial_controls.subtitle.contains("±2%"));
     }
 
     #[test]

@@ -537,6 +537,7 @@ pub fn create_drag_chip_texture(icon_path: Option<&str>, icon_name: Option<&str>
 }
 
 const SLOT_MOVE_PREFIX: &str = "ballista-slot-move:";
+const PAGE_MOVE_PREFIX: &str = "ballista-page-move:";
 
 #[derive(Debug, Clone, Default)]
 pub struct SlotContextMenuInfo {
@@ -556,6 +557,9 @@ pub enum SlotContextCommand {
 
 #[derive(Debug, Clone, Default)]
 pub struct PageContextMenuInfo {
+    pub can_rearrange: bool,
+    pub is_rearranging: bool,
+    pub rearrange_tooltip: Option<String>,
     pub can_duplicate: bool,
     pub duplicate_tooltip: Option<String>,
     pub can_delete: bool,
@@ -568,6 +572,7 @@ pub struct PageContextMenuInfo {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageContextCommand {
+    ToggleRearrange,
     Duplicate,
     Delete,
     Copy,
@@ -638,6 +643,183 @@ fn decode_slot_move(payload: &str) -> Option<crate::ui::inspector::InspectorTarg
     } else {
         None
     }
+}
+
+fn encode_page_move(page_idx: usize) -> String {
+    format!("{PAGE_MOVE_PREFIX}{page_idx}")
+}
+
+fn decode_page_move(payload: &str) -> Option<usize> {
+    payload.strip_prefix(PAGE_MOVE_PREFIX)?.parse::<usize>().ok()
+}
+
+/// Renders a crisp circular drag badge displaying the 1-based target page number being rearranged.
+/// Active page drags render solid purple; inactive page drags render dark charcoal with a purple rim.
+fn create_page_drag_chip_texture(page_idx: usize, is_active: bool) -> Option<gtk::gdk::Texture> {
+    const SIZE: i32 = 34;
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, SIZE, SIZE).ok()?;
+    let cr = cairo::Context::new(&surface).ok()?;
+    let c = SIZE as f64 / 2.0;
+    let r = c - 2.0;
+
+    cr.arc(c, c, r, 0.0, 2.0 * std::f64::consts::PI);
+    if is_active {
+        cr.set_source_rgba(0.569, 0.275, 1.0, 0.96);
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(0.84, 0.72, 1.0, 0.95);
+        cr.set_line_width(1.5);
+    } else {
+        cr.set_source_rgba(0.114, 0.114, 0.149, 0.96);
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(0.569, 0.275, 1.0, 0.96);
+        cr.set_line_width(1.75);
+    }
+    let _ = cr.stroke();
+
+    let label = format!("{}", page_idx + 1);
+    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.set_font_size(13.5);
+    if let Ok(ext) = cr.text_extents(&label) {
+        let tx = c - (ext.width() / 2.0 + ext.x_bearing());
+        let ty = c - (ext.height() / 2.0 + ext.y_bearing());
+        cr.move_to(tx, ty);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+        let _ = cr.show_text(&label);
+    }
+
+    drop(cr);
+    let stride = surface.stride();
+    let data = surface.take_data().ok()?;
+    let bytes = glib::Bytes::from(&*data);
+    let texture = gtk::gdk::MemoryTexture::new(
+        SIZE,
+        SIZE,
+        gtk::gdk::MemoryFormat::B8g8r8a8Premultiplied,
+        &bytes,
+        stride as usize,
+    );
+    Some(texture.upcast())
+}
+
+fn compute_page_slot_at_x(page_chips_box: &Box, count: usize, x: f64) -> usize {
+    if count <= 1 {
+        return 0;
+    }
+    let box_w = page_chips_box.width().max(1) as f64;
+    let slot_w = box_w / count as f64;
+    ((x / slot_w).floor() as isize).clamp(0, (count - 1) as isize) as usize
+}
+
+/// Applies iOS/Android-style push-aside transforms to neighbor `.page-chip-slot` wrappers
+/// and immediately updates every chip's 1-based number + the floating drag icon to match
+/// the live `from_idx -> target_idx` preview order.
+fn apply_page_drag_push_preview(
+    slots: &Rc<RefCell<Vec<Box>>>,
+    chips: &Rc<RefCell<Vec<Button>>>,
+    active_drag: &Rc<RefCell<Option<gtk::gdk::Drag>>>,
+    drag_was_active: &Rc<Cell<bool>>,
+    from_idx: usize,
+    target_idx: usize,
+) {
+    let slots_b = slots.borrow();
+    let chips_b = chips.borrow();
+    for (k, (slot, chip)) in slots_b.iter().zip(chips_b.iter()).enumerate() {
+        slot.remove_css_class("push-left");
+        slot.remove_css_class("push-right");
+        if k == from_idx {
+            slot.add_css_class("dragging-origin");
+        } else {
+            slot.remove_css_class("dragging-origin");
+            if target_idx < from_idx && k >= target_idx && k < from_idx {
+                slot.add_css_class("push-right");
+            } else if target_idx > from_idx && k > from_idx && k <= target_idx {
+                slot.add_css_class("push-left");
+            }
+        }
+        let preview_num = crate::models::remap_page_index(k, from_idx, target_idx) + 1;
+        chip.set_label(&preview_num.to_string());
+    }
+
+    if let Some(ref drag) = *active_drag.borrow() {
+        if let Some(tex) = create_page_drag_chip_texture(target_idx, drag_was_active.get()) {
+            let paintable: gtk::gdk::Paintable = tex.upcast();
+            gtk::DragIcon::set_from_paintable(drag, &paintable, 17, 17);
+        }
+    }
+}
+
+/// Clears all drag push-aside transforms and restores canonical `1..=N` labels.
+/// When `snap_reset` is `true` (on a committed drop), temporarily disables transitions for one
+/// paint cycle so chips land instantaneously in their new positions without snapping backward.
+fn clear_page_drag_push_preview(
+    page_chips_box: &Box,
+    slots: &Rc<RefCell<Vec<Box>>>,
+    chips: &Rc<RefCell<Vec<Button>>>,
+    snap_reset: bool,
+) {
+    if snap_reset {
+        page_chips_box.add_css_class("snap-reset");
+    }
+    let slots_b = slots.borrow();
+    let chips_b = chips.borrow();
+    for (k, (slot, chip)) in slots_b.iter().zip(chips_b.iter()).enumerate() {
+        slot.remove_css_class("push-left");
+        slot.remove_css_class("push-right");
+        slot.remove_css_class("dragging-origin");
+        chip.remove_css_class("drag-source");
+        chip.set_label(&format!("{}", k + 1));
+    }
+    if snap_reset {
+        let box_weak = page_chips_box.downgrade();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(40), move || {
+            if let Some(b) = box_weak.upgrade() {
+                b.remove_css_class("snap-reset");
+            }
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_page_rearrange_visuals_inner(
+    page_pill_box: &Box,
+    page_chips: &Rc<RefCell<Vec<Button>>>,
+    add_page_btn: &Button,
+    done_rearrange_btn: &Button,
+    rearrange_mode: &Rc<Cell<bool>>,
+    shift_held: &Rc<Cell<bool>>,
+    pill_hovered: &Rc<Cell<bool>>,
+    dragging_page_idx: &Rc<Cell<Option<usize>>>,
+) {
+    let chips = page_chips.borrow();
+    let can_rearrange = chips.len() > 1;
+    if !can_rearrange && rearrange_mode.get() {
+        rearrange_mode.set(false);
+    }
+    let persistent = can_rearrange && rearrange_mode.get();
+    let active = can_rearrange
+        && (persistent
+            || (shift_held.get() && pill_hovered.get())
+            || dragging_page_idx.get().is_some());
+
+    if active {
+        page_pill_box.add_css_class("rearranging");
+    } else {
+        page_pill_box.remove_css_class("rearranging");
+    }
+
+    for chip in chips.iter() {
+        if active {
+            chip.add_css_class("rearranging");
+            chip.set_cursor_from_name(Some("grab"));
+        } else {
+            chip.remove_css_class("rearranging");
+            chip.set_cursor_from_name(None);
+        }
+    }
+
+    // Only swap [+] for [Done] in persistent Rearrange Mode so Shift+Hover never shifts the pill under the cursor
+    add_page_btn.set_visible(!persistent);
+    done_rearrange_btn.set_visible(persistent);
 }
 
 /// Renders a crisp 48x48 rounded Midnight drag chip for moving/swapping an existing canvas slot.
@@ -868,10 +1050,21 @@ pub struct Canvas {
     page_wallpaper_timer: Rc<RefCell<Option<glib::SourceId>>>,
     pub page_pill_box: Box,
     pub page_chips_box: Box,
+    pub page_chip_slots: Rc<RefCell<Vec<Box>>>,
     pub page_chips: Rc<RefCell<Vec<Button>>>,
     pub add_page_btn: Button,
+    pub done_rearrange_btn: Button,
     pub page_config_btn: Button,
+    pub page_rearrange_mode: Rc<Cell<bool>>,
+    pub page_shift_held: Rc<Cell<bool>>,
+    pub page_pill_hovered: Rc<Cell<bool>>,
+    pub dragging_page_idx: Rc<Cell<Option<usize>>>,
+    hover_page_idx: Rc<Cell<Option<usize>>>,
+    active_page_drag: Rc<RefCell<Option<gtk::gdk::Drag>>>,
+    dragging_page_was_active: Rc<Cell<bool>>,
+    last_rearrange_context_key: Rc<RefCell<String>>,
     pub on_page_selected: Rc<RefCell<Option<std::boxed::Box<dyn Fn(usize)>>>>,
+    pub on_page_moved: Rc<RefCell<Option<std::boxed::Box<dyn Fn(usize, usize)>>>>,
     pub active_ui_animations: Rc<RefCell<std::collections::HashMap<usize, glib::SourceId>>>,
     pub key_pressed_since: Rc<RefCell<std::collections::HashMap<usize, std::time::Instant>>>,
     pub key_release_timers: Rc<RefCell<std::collections::HashMap<usize, glib::SourceId>>>,
@@ -957,9 +1150,238 @@ impl Canvas {
         add_page_btn.add_css_class("page-add-chip");
         add_page_btn.set_tooltip_text(Some("Add New Page (Max 10)"));
 
+        let done_rearrange_btn = Button::new();
+        let done_inner = Box::new(Orientation::Horizontal, 4);
+        let done_icon = gtk::Image::from_icon_name("object-select-symbolic");
+        done_icon.set_pixel_size(13);
+        let done_lbl = Label::new(Some("Done"));
+        done_inner.append(&done_icon);
+        done_inner.append(&done_lbl);
+        done_rearrange_btn.set_child(Some(&done_inner));
+        done_rearrange_btn.add_css_class("flat");
+        done_rearrange_btn.add_css_class("page-done-chip");
+        done_rearrange_btn.set_tooltip_text(Some("Finish Rearranging Pages (Esc)"));
+        done_rearrange_btn.set_visible(false);
+
         page_pill_box.append(&pages_caption);
         page_pill_box.append(&page_chips_box);
         page_pill_box.append(&add_page_btn);
+        page_pill_box.append(&done_rearrange_btn);
+
+        let active_drag_caps: Rc<Cell<Option<crate::native_sdk::TargetCaps>>> =
+            Rc::new(Cell::new(None));
+        let page_chip_slots: Rc<RefCell<Vec<Box>>> = Rc::new(RefCell::new(Vec::new()));
+        let page_chips: Rc<RefCell<Vec<Button>>> = Rc::new(RefCell::new(Vec::new()));
+        let page_rearrange_mode = Rc::new(Cell::new(false));
+        let page_shift_held = Rc::new(Cell::new(false));
+        let page_pill_hovered = Rc::new(Cell::new(false));
+        let dragging_page_idx: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+        let hover_page_idx: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+        let active_page_drag: Rc<RefCell<Option<gtk::gdk::Drag>>> = Rc::new(RefCell::new(None));
+        let dragging_page_was_active = Rc::new(Cell::new(false));
+        let on_page_moved: Rc<RefCell<Option<std::boxed::Box<dyn Fn(usize, usize)>>>> =
+            Rc::new(RefCell::new(None));
+
+        // Stationary container-level DropTarget on `page_chips_box` so pushed `.page-chip-slot`
+        // wrappers never oscillate under the cursor and live numbers update immediately on crossing
+        {
+            let chips_drop = gtk::DropTarget::new(glib::Type::STRING, gtk::gdk::DragAction::MOVE);
+
+            let box_enter = page_chips_box.clone();
+            let slots_enter = page_chip_slots.clone();
+            let chips_enter = page_chips.clone();
+            let drag_idx_enter = dragging_page_idx.clone();
+            let hov_idx_enter = hover_page_idx.clone();
+            let active_drag_enter = active_page_drag.clone();
+            let was_act_enter = dragging_page_was_active.clone();
+            chips_drop.connect_enter(move |_t, x, _y| {
+                let Some(from_idx) = drag_idx_enter.get() else {
+                    return gtk::gdk::DragAction::empty();
+                };
+                let count = chips_enter.borrow().len();
+                let target_idx = compute_page_slot_at_x(&box_enter, count, x);
+                if hov_idx_enter.get() != Some(target_idx) {
+                    hov_idx_enter.set(Some(target_idx));
+                    apply_page_drag_push_preview(
+                        &slots_enter,
+                        &chips_enter,
+                        &active_drag_enter,
+                        &was_act_enter,
+                        from_idx,
+                        target_idx,
+                    );
+                }
+                gtk::gdk::DragAction::MOVE
+            });
+
+            let box_motion = page_chips_box.clone();
+            let slots_motion = page_chip_slots.clone();
+            let chips_motion = page_chips.clone();
+            let drag_idx_motion = dragging_page_idx.clone();
+            let hov_idx_motion = hover_page_idx.clone();
+            let active_drag_motion = active_page_drag.clone();
+            let was_act_motion = dragging_page_was_active.clone();
+            chips_drop.connect_motion(move |_t, x, _y| {
+                let Some(from_idx) = drag_idx_motion.get() else {
+                    return gtk::gdk::DragAction::empty();
+                };
+                let count = chips_motion.borrow().len();
+                let target_idx = compute_page_slot_at_x(&box_motion, count, x);
+                if hov_idx_motion.get() != Some(target_idx) {
+                    hov_idx_motion.set(Some(target_idx));
+                    apply_page_drag_push_preview(
+                        &slots_motion,
+                        &chips_motion,
+                        &active_drag_motion,
+                        &was_act_motion,
+                        from_idx,
+                        target_idx,
+                    );
+                }
+                gtk::gdk::DragAction::MOVE
+            });
+
+            let slots_leave = page_chip_slots.clone();
+            let chips_leave = page_chips.clone();
+            let drag_idx_leave = dragging_page_idx.clone();
+            let hov_idx_leave = hover_page_idx.clone();
+            let active_drag_leave = active_page_drag.clone();
+            let was_act_leave = dragging_page_was_active.clone();
+            chips_drop.connect_leave(move |_t| {
+                if let Some(from_idx) = drag_idx_leave.get() {
+                    if hov_idx_leave.get() != Some(from_idx) {
+                        hov_idx_leave.set(Some(from_idx));
+                        apply_page_drag_push_preview(
+                            &slots_leave,
+                            &chips_leave,
+                            &active_drag_leave,
+                            &was_act_leave,
+                            from_idx,
+                            from_idx,
+                        );
+                    }
+                }
+            });
+
+            let box_drop = page_chips_box.clone();
+            let slots_drop = page_chip_slots.clone();
+            let chips_drop_ref = page_chips.clone();
+            let drag_idx_drop = dragging_page_idx.clone();
+            let hov_idx_drop = hover_page_idx.clone();
+            let active_drag_drop = active_page_drag.clone();
+            let caps_drop = active_drag_caps.clone();
+            let pill_hov_drop = page_pill_hovered.clone();
+            let moved_cb = on_page_moved.clone();
+            chips_drop.connect_drop(move |_t, val, x, _y| {
+                let Ok(payload) = val.get::<String>() else {
+                    return false;
+                };
+                let Some(from_idx) = decode_page_move(&payload) else {
+                    return false;
+                };
+                let count = chips_drop_ref.borrow().len();
+                let to_idx = compute_page_slot_at_x(&box_drop, count, x);
+
+                drag_idx_drop.set(None);
+                hov_idx_drop.set(None);
+                *active_drag_drop.borrow_mut() = None;
+                caps_drop.set(None);
+                pill_hov_drop.set(true);
+
+                if from_idx == to_idx {
+                    clear_page_drag_push_preview(&box_drop, &slots_drop, &chips_drop_ref, false);
+                    return false;
+                }
+
+                // Snap-reset transforms without transition so chips settle seamlessly into their pushed positions
+                clear_page_drag_push_preview(&box_drop, &slots_drop, &chips_drop_ref, true);
+                if let Some(ref cb) = *moved_cb.borrow() {
+                    cb(from_idx, to_idx);
+                    return true;
+                }
+                false
+            });
+
+            page_chips_box.add_controller(chips_drop);
+        }
+
+        {
+            let pill_done = page_pill_box.clone();
+            let chips_done = page_chips.clone();
+            let add_done = add_page_btn.clone();
+            let done_self = done_rearrange_btn.clone();
+            let mode_done = page_rearrange_mode.clone();
+            let shift_done = page_shift_held.clone();
+            let hov_done = page_pill_hovered.clone();
+            let drag_done = dragging_page_idx.clone();
+            done_rearrange_btn.connect_clicked(move |_| {
+                mode_done.set(false);
+                sync_page_rearrange_visuals_inner(
+                    &pill_done,
+                    &chips_done,
+                    &add_done,
+                    &done_self,
+                    &mode_done,
+                    &shift_done,
+                    &hov_done,
+                    &drag_done,
+                );
+            });
+        }
+
+        // Hover tracking on the page pill so Shift+Hover gently wakes up page-chip jiggle without layout jump
+        {
+            let pill_motion = gtk::EventControllerMotion::new();
+
+            let pill_e = page_pill_box.clone();
+            let chips_e = page_chips.clone();
+            let add_e = add_page_btn.clone();
+            let done_e = done_rearrange_btn.clone();
+            let mode_e = page_rearrange_mode.clone();
+            let shift_e = page_shift_held.clone();
+            let hov_e = page_pill_hovered.clone();
+            let drag_e = dragging_page_idx.clone();
+            pill_motion.connect_enter(move |_m, _x, _y| {
+                hov_e.set(true);
+                sync_page_rearrange_visuals_inner(
+                    &pill_e, &chips_e, &add_e, &done_e, &mode_e, &shift_e, &hov_e, &drag_e,
+                );
+            });
+
+            let pill_m = page_pill_box.clone();
+            let chips_m = page_chips.clone();
+            let add_m = add_page_btn.clone();
+            let done_m = done_rearrange_btn.clone();
+            let mode_m = page_rearrange_mode.clone();
+            let shift_m = page_shift_held.clone();
+            let hov_m = page_pill_hovered.clone();
+            let drag_m = dragging_page_idx.clone();
+            pill_motion.connect_motion(move |_m, _x, _y| {
+                if !hov_m.get() {
+                    hov_m.set(true);
+                    sync_page_rearrange_visuals_inner(
+                        &pill_m, &chips_m, &add_m, &done_m, &mode_m, &shift_m, &hov_m, &drag_m,
+                    );
+                }
+            });
+
+            let pill_l = page_pill_box.clone();
+            let chips_l = page_chips.clone();
+            let add_l = add_page_btn.clone();
+            let done_l = done_rearrange_btn.clone();
+            let mode_l = page_rearrange_mode.clone();
+            let shift_l = page_shift_held.clone();
+            let hov_l = page_pill_hovered.clone();
+            let drag_l = dragging_page_idx.clone();
+            pill_motion.connect_leave(move |_m| {
+                hov_l.set(false);
+                sync_page_rearrange_visuals_inner(
+                    &pill_l, &chips_l, &add_l, &done_l, &mode_l, &shift_l, &hov_l, &drag_l,
+                );
+            });
+
+            page_pill_box.add_controller(pill_motion);
+        }
 
         let page_config_icon = gtk::Image::from_icon_name("emblem-system-symbolic");
         page_config_icon.set_pixel_size(18);
@@ -1074,7 +1496,7 @@ impl Canvas {
             key_drag_meta: Rc::new(RefCell::new(Vec::new())),
             dial_drag_meta: Rc::new(RefCell::new(Vec::new())),
             dragging_source: Rc::new(RefCell::new(None)),
-            active_drag_caps: Rc::new(Cell::new(None)),
+            active_drag_caps,
             grid: Rc::new(RefCell::new(None)),
             selected_idx: Rc::new(RefCell::new(None)),
             current_kind: Rc::new(RefCell::new(initial_kind)),
@@ -1091,10 +1513,21 @@ impl Canvas {
             page_wallpaper_timer: Rc::new(RefCell::new(None)),
             page_pill_box,
             page_chips_box,
-            page_chips: Rc::new(RefCell::new(Vec::new())),
+            page_chip_slots,
+            page_chips,
             add_page_btn,
+            done_rearrange_btn,
             page_config_btn,
+            page_rearrange_mode,
+            page_shift_held,
+            page_pill_hovered,
+            dragging_page_idx,
+            hover_page_idx,
+            active_page_drag,
+            dragging_page_was_active,
+            last_rearrange_context_key: Rc::new(RefCell::new(String::new())),
             on_page_selected: Rc::new(RefCell::new(None)),
+            on_page_moved,
             active_ui_animations: Rc::new(RefCell::new(std::collections::HashMap::new())),
             key_pressed_since: Rc::new(RefCell::new(std::collections::HashMap::new())),
             key_release_timers: Rc::new(RefCell::new(std::collections::HashMap::new())),
@@ -1110,6 +1543,42 @@ impl Canvas {
         *self.on_page_selected.borrow_mut() = Some(std::boxed::Box::new(f));
     }
 
+    pub fn set_page_moved_callback<F: Fn(usize, usize) + 'static>(&self, f: F) {
+        *self.on_page_moved.borrow_mut() = Some(std::boxed::Box::new(f));
+    }
+
+    pub fn is_page_rearrange_mode(&self) -> bool {
+        self.page_rearrange_mode.get()
+    }
+
+    pub fn set_page_rearrange_mode(&self, active: bool) {
+        let allowed = active && self.page_chips.borrow().len() > 1;
+        if self.page_rearrange_mode.get() != allowed {
+            self.page_rearrange_mode.set(allowed);
+        }
+        self.sync_page_rearrange_visuals();
+    }
+
+    pub fn set_page_shift_held(&self, held: bool) {
+        if self.page_shift_held.get() != held {
+            self.page_shift_held.set(held);
+            self.sync_page_rearrange_visuals();
+        }
+    }
+
+    pub fn sync_page_rearrange_visuals(&self) {
+        sync_page_rearrange_visuals_inner(
+            &self.page_pill_box,
+            &self.page_chips,
+            &self.add_page_btn,
+            &self.done_rearrange_btn,
+            &self.page_rearrange_mode,
+            &self.page_shift_held,
+            &self.page_pill_hovered,
+            &self.dragging_page_idx,
+        );
+    }
+
     /// Updates page chip tooltips, folder breadcrumb & Neo info bar after an inline page rename.
     pub fn refresh_page_metadata(&self, profile: &Profile) {
         let total_pages = profile.active_pages_len();
@@ -1121,7 +1590,7 @@ impl Canvas {
         if profile.is_in_folder() {
             self.folder_breadcrumb_label.set_text(&profile.folder_breadcrumb());
         }
-        match profile.active_page_custom_name(cur_idx) {
+        match profile.active_page_visible_title(cur_idx) {
             Some(custom_name) => {
                 self.page_title_label.set_text(&custom_name);
                 self.page_title_label.set_visible(true);
@@ -1336,6 +1805,25 @@ impl Canvas {
                 PageContextCommand::Paste,
             ));
 
+            let sep2 = gtk::Separator::new(Orientation::Horizontal);
+            sep2.set_margin_top(2);
+            sep2.set_margin_bottom(2);
+            pop_box.append(&sep2);
+
+            let (rearrange_icon, rearrange_lbl) = if info.is_rearranging {
+                ("object-select-symbolic", "Done Rearranging")
+            } else {
+                ("object-flip-horizontal-symbolic", "Rearrange Pages")
+            };
+            pop_box.append(&make_row(
+                rearrange_icon,
+                rearrange_lbl,
+                info.can_rearrange,
+                info.rearrange_tooltip.as_deref(),
+                false,
+                PageContextCommand::ToggleRearrange,
+            ));
+
             popover_ref.set_child(Some(&pop_box));
 
             let pt = chip_weak
@@ -1354,6 +1842,151 @@ impl Canvas {
         });
 
         chip.add_controller(right_click);
+    }
+
+    fn attach_page_chip_dnd(&self, chip: &Button, page_idx: usize) {
+        // DragSource (Capture phase so plain clicks select pages cleanly while Shift+Drag or Rearrange Mode drags).
+        // Drop hit-testing & iOS/Android push-aside previews live on the stationary `page_chips_box` DropTarget.
+        let drag_src = gtk::DragSource::new();
+        drag_src.set_actions(gtk::gdk::DragAction::MOVE);
+        drag_src.set_propagation_phase(gtk::PropagationPhase::Capture);
+
+        let mode_prep = self.page_rearrange_mode.clone();
+        let shift_prep = self.page_shift_held.clone();
+        let chips_prep = self.page_chips.clone();
+        drag_src.connect_prepare(move |src, _x, _y| {
+            if chips_prep.borrow().len() <= 1 {
+                return None;
+            }
+            let shift_now = src
+                .current_event_state()
+                .contains(gtk::gdk::ModifierType::SHIFT_MASK)
+                || shift_prep.get();
+            if !mode_prep.get() && !shift_now {
+                return None;
+            }
+            let payload = encode_page_move(page_idx);
+            Some(gtk::gdk::ContentProvider::for_value(&payload.to_value()))
+        });
+
+        let drag_idx_begin = self.dragging_page_idx.clone();
+        let hov_idx_begin = self.hover_page_idx.clone();
+        let active_drag_begin = self.active_page_drag.clone();
+        let was_act_begin = self.dragging_page_was_active.clone();
+        let caps_begin = self.active_drag_caps.clone();
+        let chip_begin = chip.clone();
+        let slots_b = self.page_chip_slots.clone();
+        let pill_b = self.page_pill_box.clone();
+        let chips_b = self.page_chips.clone();
+        let add_b = self.add_page_btn.clone();
+        let done_b = self.done_rearrange_btn.clone();
+        let mode_b = self.page_rearrange_mode.clone();
+        let shift_b = self.page_shift_held.clone();
+        let hov_b = self.page_pill_hovered.clone();
+        let pop_b = self.page_context_popover.clone();
+        drag_src.connect_drag_begin(move |src, drag| {
+            pop_b.popdown();
+            let is_active = chip_begin.has_css_class("active");
+            was_act_begin.set(is_active);
+            drag_idx_begin.set(Some(page_idx));
+            hov_idx_begin.set(Some(page_idx));
+            *active_drag_begin.borrow_mut() = Some(drag.clone());
+            // Block canvas key/dial/touchscreen DropTargets from lighting up while dragging a page chip
+            caps_begin.set(Some(crate::native_sdk::TargetCaps::NONE));
+            chip_begin.add_css_class("drag-source");
+            if let Some(tex) = create_page_drag_chip_texture(page_idx, is_active) {
+                let paintable: gtk::gdk::Paintable = tex.upcast();
+                src.set_icon(Some(&paintable), 17, 17);
+            }
+            apply_page_drag_push_preview(
+                &slots_b,
+                &chips_b,
+                &active_drag_begin,
+                &was_act_begin,
+                page_idx,
+                page_idx,
+            );
+            sync_page_rearrange_visuals_inner(
+                &pill_b,
+                &chips_b,
+                &add_b,
+                &done_b,
+                &mode_b,
+                &shift_b,
+                &hov_b,
+                &drag_idx_begin,
+            );
+        });
+
+        let drag_idx_end = self.dragging_page_idx.clone();
+        let hov_idx_end = self.hover_page_idx.clone();
+        let active_drag_end = self.active_page_drag.clone();
+        let caps_end = self.active_drag_caps.clone();
+        let box_e = self.page_chips_box.clone();
+        let slots_e = self.page_chip_slots.clone();
+        let pill_e = self.page_pill_box.clone();
+        let chips_e = self.page_chips.clone();
+        let add_e = self.add_page_btn.clone();
+        let done_e = self.done_rearrange_btn.clone();
+        let mode_e = self.page_rearrange_mode.clone();
+        let shift_e = self.page_shift_held.clone();
+        let hov_e = self.page_pill_hovered.clone();
+        drag_src.connect_drag_end(move |_src, _drag, _delete| {
+            let was_pending = drag_idx_end.take().is_some();
+            hov_idx_end.set(None);
+            *active_drag_end.borrow_mut() = None;
+            caps_end.set(None);
+            if was_pending {
+                // Drag ended without a committed drop: smoothly ease pushed chips back home
+                clear_page_drag_push_preview(&box_e, &slots_e, &chips_e, false);
+            }
+            sync_page_rearrange_visuals_inner(
+                &pill_e,
+                &chips_e,
+                &add_e,
+                &done_e,
+                &mode_e,
+                &shift_e,
+                &hov_e,
+                &drag_idx_end,
+            );
+        });
+
+        let drag_idx_cancel = self.dragging_page_idx.clone();
+        let hov_idx_cancel = self.hover_page_idx.clone();
+        let active_drag_cancel = self.active_page_drag.clone();
+        let caps_cancel = self.active_drag_caps.clone();
+        let box_c = self.page_chips_box.clone();
+        let slots_c = self.page_chip_slots.clone();
+        let pill_c = self.page_pill_box.clone();
+        let chips_c = self.page_chips.clone();
+        let add_c = self.add_page_btn.clone();
+        let done_c = self.done_rearrange_btn.clone();
+        let mode_c = self.page_rearrange_mode.clone();
+        let shift_c = self.page_shift_held.clone();
+        let hov_c = self.page_pill_hovered.clone();
+        drag_src.connect_drag_cancel(move |_src, _drag, _reason| {
+            let was_pending = drag_idx_cancel.take().is_some();
+            hov_idx_cancel.set(None);
+            *active_drag_cancel.borrow_mut() = None;
+            caps_cancel.set(None);
+            if was_pending {
+                clear_page_drag_push_preview(&box_c, &slots_c, &chips_c, false);
+            }
+            sync_page_rearrange_visuals_inner(
+                &pill_c,
+                &chips_c,
+                &add_c,
+                &done_c,
+                &mode_c,
+                &shift_c,
+                &hov_c,
+                &drag_idx_cancel,
+            );
+            true
+        });
+
+        chip.add_controller(drag_src);
     }
 
     fn attach_slot_context_menu<W: IsA<gtk::Widget>>(
@@ -3448,15 +4081,34 @@ impl Canvas {
         let cur_idx = profile.active_page_idx();
         let in_folder = profile.is_in_folder();
 
+        // Automatically exit persistent Rearrange Mode when switching device, profile, or folder context
+        {
+            let active_dkey = self.active_device_key.borrow();
+            let folder_ids: Vec<&str> = profile.folder_stack.iter().map(|(id, _)| id.as_str()).collect();
+            let ctx_key = format!("{}|{}|{:?}", *active_dkey, profile.id, folder_ids);
+            let mut prev_ctx = self.last_rearrange_context_key.borrow_mut();
+            if *prev_ctx != ctx_key {
+                if !prev_ctx.is_empty() && self.page_rearrange_mode.get() {
+                    self.page_rearrange_mode.set(false);
+                }
+                *prev_ctx = ctx_key;
+            }
+        }
+
         // Incrementally update dynamic circular page chips [ (1) ] [ 2 ] [ 3 ] ...
-        // Works seamlessly for both top-level pages and multi-page folders (up to 10 pages each).
+        // Each chip sits inside a `.page-chip-slot` wrapper so horizontal push-aside slides and
+        // inner `.page-chip` jiggle animations compose smoothly without CSS transform conflicts.
         if self.page_chips.borrow().len() != total_pages {
             while let Some(child) = self.page_chips_box.first_child() {
                 self.page_chips_box.remove(&child);
             }
+            self.page_chip_slots.borrow_mut().clear();
             self.page_chips.borrow_mut().clear();
 
             for i in 0..total_pages {
+                let slot = Box::new(Orientation::Horizontal, 0);
+                slot.add_css_class("page-chip-slot");
+
                 let chip = Button::with_label(&format!("{}", i + 1));
                 chip.add_css_class("page-chip");
 
@@ -3467,13 +4119,20 @@ impl Canvas {
                     }
                 });
                 self.attach_page_context_menu(&chip, i);
+                self.attach_page_chip_dnd(&chip, i);
 
-                self.page_chips_box.append(&chip);
+                slot.append(&chip);
+                self.page_chips_box.append(&slot);
+                self.page_chip_slots.borrow_mut().push(slot);
                 self.page_chips.borrow_mut().push(chip);
             }
         }
 
+        let is_dragging_page = self.dragging_page_idx.get().is_some();
         for (i, chip) in self.page_chips.borrow().iter().enumerate() {
+            if !is_dragging_page {
+                chip.set_label(&format!("{}", i + 1));
+            }
             let active = i == cur_idx;
             if active {
                 chip.add_css_class("active");
@@ -3483,6 +4142,7 @@ impl Canvas {
             let page_name = profile.active_page_display_name(i);
             chip.set_tooltip_text(Some(&page_name));
         }
+        self.sync_page_rearrange_visuals();
 
         let can_add_page = total_pages < 10;
         self.add_page_btn.set_sensitive(can_add_page);
@@ -3505,7 +4165,7 @@ impl Canvas {
         } else {
             self.folder_bar_box.set_visible(false);
         }
-        match profile.active_page_custom_name(cur_idx) {
+        match profile.active_page_visible_title(cur_idx) {
             Some(custom_name) => {
                 self.page_title_label.set_text(&custom_name);
                 self.page_title_label.set_visible(true);

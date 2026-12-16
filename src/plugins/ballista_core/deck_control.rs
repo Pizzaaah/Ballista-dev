@@ -34,6 +34,7 @@ pub struct DeckControlAction {
     brightness_pct: u8,
     brightness_step: u8,
     dial_brightness_step: u8,
+    cycle_pages: bool,
     accent_color: String,
     // Live mirrored deck state for rich 200x100 dial card rendering
     live_brightness: u8,
@@ -58,6 +59,7 @@ impl DeckControlAction {
             brightness_pct: 80,
             brightness_step: DEFAULT_KEY_BRIGHTNESS_STEP,
             dial_brightness_step: DEFAULT_DIAL_BRIGHTNESS_STEP,
+            cycle_pages: false,
             accent_color: "#9146ff".to_string(),
             live_brightness: 80,
             live_page_idx: 0,
@@ -181,6 +183,7 @@ impl DeckControlAction {
             .get_f64("dial_brightness_step", DEFAULT_DIAL_BRIGHTNESS_STEP as f64)
             .round()
             .clamp(1.0, 50.0) as u8;
+        self.cycle_pages = ctx.get_bool("cycle_pages", false);
         self.accent_color = ctx.get_str("accent_color", "#9146ff");
 
         self.live_brightness = ctx.current_brightness;
@@ -469,11 +472,15 @@ impl BallistaAction for DeckControlAction {
     fn on_key_down(&mut self, ctx: &mut ActionContext) {
         match self.mode_idx {
             0 => ctx.push(HostCommand::SwitchPage {
-                nav: PageNav::Next,
+                nav: PageNav::Next {
+                    wrap: self.cycle_pages,
+                },
                 target_device_key: None,
             }),
             1 => ctx.push(HostCommand::SwitchPage {
-                nav: PageNav::Prev,
+                nav: PageNav::Prev {
+                    wrap: self.cycle_pages,
+                },
                 target_device_key: None,
             }),
             2 => {
@@ -530,12 +537,16 @@ impl BallistaAction for DeckControlAction {
                 self.last_rotate_step = Some(now);
                 if delta > 0 {
                     ctx.push(HostCommand::SwitchPage {
-                        nav: PageNav::Next,
+                        nav: PageNav::Next {
+                            wrap: self.cycle_pages,
+                        },
                         target_device_key: None,
                     });
                 } else {
                     ctx.push(HostCommand::SwitchPage {
-                        nav: PageNav::Prev,
+                        nav: PageNav::Prev {
+                            wrap: self.cycle_pages,
+                        },
                         target_device_key: None,
                     });
                 }
@@ -640,14 +651,19 @@ impl BallistaAction for DeckControlAction {
             let mut r2 = make_row(2, "ColorRow", "Accent Color");
             r2.color = ctx.get_str("accent_color", "#9146ff");
 
-            let mut r3 = make_row(3, "ActionRow", "Dial Controls");
-            r3.subtitle = match d_mode {
+            let mut r3 = make_row(3, "SwitchRow", "Cycle Pages");
+            r3.subtitle = "Wrap around between the first and last pages".into();
+            r3.active = ctx.get_bool("cycle_pages", false);
+            r3.visible = d_mode == 1;
+
+            let mut r4 = make_row(4, "ActionRow", "Dial Controls");
+            r4.subtitle = match d_mode {
                 0 => format!("Rotate: Dim / Brighten (±{dial_step}%) · Press: Sleep / Wake"),
                 1 => "Rotate: Next / Previous Page · Press: Jump to Page 1".into(),
                 _ => "Rotate: Cycle Profiles · Press: Default Profile".into(),
             };
 
-            return vec![r0, r1, r2, r3];
+            return vec![r0, r1, r2, r3, r4];
         }
 
         // Square Key Settings
@@ -736,7 +752,23 @@ impl BallistaAction for DeckControlAction {
         r6.selected = key_step_idx;
         r6.visible = mode == 4 && (b_op == 1 || b_op == 2);
 
-        vec![r0, r1, r2, r3, r4, r5, r6]
+        let (cycle_title, cycle_subtitle) = if mode == 1 {
+            (
+                "Cycle to Last Page",
+                "Jump to the last page when on Page 1",
+            )
+        } else {
+            (
+                "Cycle to First Page",
+                "Jump back to Page 1 when on the last page",
+            )
+        };
+        let mut r7 = make_row(7, "SwitchRow", cycle_title);
+        r7.subtitle = cycle_subtitle.into();
+        r7.active = ctx.get_bool("cycle_pages", false);
+        r7.visible = mode == 0 || mode == 1;
+
+        vec![r0, r1, r2, r3, r4, r5, r6, r7]
     }
 
     fn on_config_changed(&mut self, ctx: &mut ActionContext, row_idx: usize, change: ConfigChange) {
@@ -759,6 +791,11 @@ impl BallistaAction for DeckControlAction {
                 2 => {
                     if let Some(c) = change.color {
                         ctx.set_setting("accent_color", json!(c));
+                    }
+                }
+                3 => {
+                    if let Some(a) = change.active {
+                        ctx.set_setting("cycle_pages", json!(a));
                     }
                 }
                 _ => {}
@@ -844,6 +881,11 @@ impl BallistaAction for DeckControlAction {
                         if let Some(&step_val) = KEY_BRIGHTNESS_STEPS.get(s) {
                             ctx.set_setting("brightness_step", json!(step_val));
                         }
+                    }
+                }
+                7 => {
+                    if let Some(a) = change.active {
+                        ctx.set_setting("cycle_pages", json!(a));
                     }
                 }
                 _ => {}
@@ -1014,6 +1056,206 @@ mod tests {
                 .commands
                 .iter()
                 .any(|c| matches!(c, HostCommand::DirtyVisual)));
+        }
+    }
+
+    #[test]
+    fn next_prev_and_dial_page_switcher_cycle_toggle_defaults_off_and_emits_wrap() {
+        let profiles = vec!["Default Profile".to_string()];
+        let decks: Vec<DeckDeviceInfo> = vec![];
+
+        fn make_cfg<'a>(
+            slot: &'a str,
+            settings: &'a HashMap<String, serde_json::Value>,
+            profiles: &'a [String],
+            decks: &'a [DeckDeviceInfo],
+            page_idx: usize,
+            dev_key: &'a str,
+        ) -> ConfigContext<'a> {
+            ConfigContext {
+                slot,
+                surface: SlotSurface::from_slot(slot),
+                settings,
+                available_profiles: profiles,
+                active_profile_name: "Default Profile",
+                current_page_idx: page_idx,
+                total_pages: 6,
+                current_brightness: 80,
+                device_key: dev_key,
+                available_decks: decks,
+            }
+        }
+
+        // 1. Square Key: Next Page (mode 0) defaults to cycle_pages = false
+        let mut settings = HashMap::new();
+        settings.insert("mode".into(), json!(0));
+        let mut key_act = DeckControlAction::new();
+        {
+            let mut ctx = ActionContext::with_decks(
+                "key_0",
+                &mut settings,
+                &profiles,
+                "Default Profile",
+                5,
+                6,
+                80,
+                "sd-xl",
+                &decks,
+            );
+            key_act.on_load(&mut ctx);
+            key_act.on_key_down(&mut ctx);
+            assert!(ctx.commands.iter().any(|c| matches!(
+                c,
+                HostCommand::SwitchPage {
+                    nav: PageNav::Next { wrap: false },
+                    target_device_key: None
+                }
+            )));
+        }
+        {
+            let cfg = make_cfg("key_0", &settings, &profiles, &decks, 5, "sd-xl");
+            let rows = key_act.config_rows(&cfg);
+            let r7 = rows.iter().find(|r| r.index == 7).expect("cycle row 7");
+            assert_eq!(r7.row_type, "SwitchRow");
+            assert_eq!(r7.title, "Cycle to First Page");
+            assert!(r7.visible);
+            assert!(!r7.active);
+        }
+
+        // Toggle cycle ON -> Next Page emits wrap: true
+        {
+            let mut ctx = ActionContext::with_decks(
+                "key_0",
+                &mut settings,
+                &profiles,
+                "Default Profile",
+                5,
+                6,
+                80,
+                "sd-xl",
+                &decks,
+            );
+            key_act.on_config_changed(
+                &mut ctx,
+                7,
+                ConfigChange {
+                    active: Some(true),
+                    ..Default::default()
+                },
+            );
+            ctx.commands.clear();
+            key_act.on_key_down(&mut ctx);
+            assert!(ctx.commands.iter().any(|c| matches!(
+                c,
+                HostCommand::SwitchPage {
+                    nav: PageNav::Next { wrap: true },
+                    target_device_key: None
+                }
+            )));
+        }
+
+        // Switch to Previous Page (mode 1) -> unique label & emits Prev { wrap: true }
+        {
+            let mut ctx = ActionContext::with_decks(
+                "key_0",
+                &mut settings,
+                &profiles,
+                "Default Profile",
+                0,
+                6,
+                80,
+                "sd-xl",
+                &decks,
+            );
+            key_act.on_config_changed(
+                &mut ctx,
+                0,
+                ConfigChange {
+                    selected: Some(1),
+                    ..Default::default()
+                },
+            );
+            ctx.commands.clear();
+            key_act.on_key_down(&mut ctx);
+            assert!(ctx.commands.iter().any(|c| matches!(
+                c,
+                HostCommand::SwitchPage {
+                    nav: PageNav::Prev { wrap: true },
+                    target_device_key: None
+                }
+            )));
+        }
+        {
+            let cfg = make_cfg("key_0", &settings, &profiles, &decks, 0, "sd-xl");
+            let rows = key_act.config_rows(&cfg);
+            let r7 = rows.iter().find(|r| r.index == 7).expect("cycle row 7");
+            assert_eq!(r7.title, "Cycle to Last Page");
+            assert!(r7.visible);
+            assert!(r7.active);
+        }
+
+        // Switch to Go to Page (mode 2) -> cycle row hidden
+        settings.insert("mode".into(), json!(2));
+        {
+            let cfg = make_cfg("key_0", &settings, &profiles, &decks, 0, "sd-xl");
+            let rows = key_act.config_rows(&cfg);
+            let r7 = rows.iter().find(|r| r.index == 7).expect("cycle row 7");
+            assert!(!r7.visible);
+        }
+
+        // 2. Dial Page Switcher (dial_mode 1) defaults to cycle_pages = false and respects toggle
+        let mut dial_settings = HashMap::new();
+        dial_settings.insert("dial_mode".into(), json!(1));
+        let mut dial_act = DeckControlAction::new();
+        {
+            let cfg = make_cfg("dial_0", &dial_settings, &profiles, &decks, 0, "sd-plus");
+            let rows = dial_act.config_rows(&cfg);
+            let r3 = rows.iter().find(|r| r.index == 3).expect("dial cycle row 3");
+            assert_eq!(r3.row_type, "SwitchRow");
+            assert_eq!(r3.title, "Cycle Pages");
+            assert!(r3.visible);
+            assert!(!r3.active);
+        }
+        {
+            let mut ctx = ActionContext::with_decks(
+                "dial_0",
+                &mut dial_settings,
+                &profiles,
+                "Default Profile",
+                0,
+                6,
+                80,
+                "sd-plus",
+                &decks,
+            );
+            dial_act.on_load(&mut ctx);
+            dial_act.on_dial_rotate(&mut ctx, -1);
+            assert!(ctx.commands.iter().any(|c| matches!(
+                c,
+                HostCommand::SwitchPage {
+                    nav: PageNav::Prev { wrap: false },
+                    target_device_key: None
+                }
+            )));
+
+            dial_act.on_config_changed(
+                &mut ctx,
+                3,
+                ConfigChange {
+                    active: Some(true),
+                    ..Default::default()
+                },
+            );
+            dial_act.last_rotate_step = None;
+            ctx.commands.clear();
+            dial_act.on_dial_rotate(&mut ctx, 1);
+            assert!(ctx.commands.iter().any(|c| matches!(
+                c,
+                HostCommand::SwitchPage {
+                    nav: PageNav::Next { wrap: true },
+                    target_device_key: None
+                }
+            )));
         }
     }
 }
