@@ -4355,6 +4355,8 @@ impl MainWindow {
                             color,
                             font_size,
                             font_family,
+                            state,
+                            all_states,
                         } => {
                             let parsed_color = color.as_ref().and_then(parse_bridge_color);
                             let align_pos = match position.as_deref().unwrap_or("bottom") {
@@ -4362,13 +4364,15 @@ impl MainWindow {
                                 "center" => TextVerticalAlign::Center,
                                 _ => TextVerticalAlign::Bottom,
                             };
-                            let (_, lbl_base_slot) = split_bridge_slot(&slot);
-                            let lbl_surface = match parse_slot_target(lbl_base_slot) {
+                            let (opt_lbl_dkey, lbl_base_slot) = split_bridge_slot(&slot);
+                            let lbl_target = parse_slot_target(lbl_base_slot);
+                            let lbl_surface = match lbl_target {
                                 InspectorTarget::Key(_) => crate::native_sdk::SlotSurface::Key,
                                 InspectorTarget::Dial(_) => crate::native_sdk::SlotSurface::Dial,
                                 InspectorTarget::Touchscreen => crate::native_sdk::SlotSurface::Touchscreen,
                             };
-                            let label_val = if text.is_empty() { None } else { Some(text.clone()) };
+                            let mut any_state_changed = false;
+                            let mut active_state_changed = false;
                             apply_bridge_slot_update(
                                 &slot,
                                 &mut |action| {
@@ -4377,58 +4381,47 @@ impl MainWindow {
                                         &action.action_id,
                                         lbl_surface,
                                     );
-                                    let apply_label = |app: &mut KeyAppearance| -> bool {
-                                        if title_editable && app.is_slot_custom_override(align_pos) {
-                                            return false;
-                                        }
-                                        let before = app.resolved_slot(align_pos);
-                                        let old_title = app.title.clone();
-                                        let prev_show = app.show_title;
-
-                                        app.promote_legacy_title_to_slots();
-                                        app.materialize_all_slot_styles();
-
-                                        match align_pos {
-                                            TextVerticalAlign::Top => app.top_label = label_val.clone(),
-                                            TextVerticalAlign::Center => app.center_label = label_val.clone(),
-                                            TextVerticalAlign::Bottom => app.bottom_label = label_val.clone(),
-                                        }
-                                        let has_any_labels = app.has_plugin_labels();
-                                        let st = app.ensure_slot_style_mut(align_pos);
-                                        if !title_editable {
-                                            if label_val.is_some() {
-                                                st.visible = true;
-                                            } else if !has_any_labels {
-                                                st.visible = false;
-                                            }
-                                        }
-                                        if let Some(ref c) = parsed_color {
-                                            st.text_color = c.clone();
-                                        }
-                                        if let Some(fs) = font_size {
-                                            if fs > 0 {
-                                                st.font_size = fs.max(6);
-                                            }
-                                        }
-                                        if let Some(ref ff) = font_family {
-                                            if !ff.is_empty() {
-                                                st.font_family = ff.clone();
-                                            }
-                                        }
-                                        app.sync_legacy_summary();
-                                        app.resolved_slot(align_pos) != before
-                                            || app.title != old_title
-                                            || app.show_title != prev_show
-                                    };
-                                    let mut changed = apply_label(&mut action.appearance);
-                                    let cur_st = action.current_state;
-                                    if cur_st < action.states.len() {
-                                        changed |= apply_label(&mut action.states[cur_st]);
-                                    }
-                                    changed
+                                    let (show_labels_default, _) = pm_bridge
+                                        .borrow()
+                                        .get_action_label_policy(&action.plugin_id, &action.action_id);
+                                    let (any_ch, act_ch) = action.apply_plugin_label(
+                                        align_pos,
+                                        &text,
+                                        parsed_color.as_deref(),
+                                        font_size,
+                                        font_family.as_deref(),
+                                        state,
+                                        all_states,
+                                        title_editable,
+                                        show_labels_default,
+                                    );
+                                    any_state_changed |= any_ch;
+                                    active_state_changed |= act_ch;
+                                    act_ch
                                 },
                                 true,
                             );
+                            // If only an inactive state changed (e.g. pre-populating State 1 while State 0
+                            // is active), still persist the profile and refresh the Inspector preview if
+                            // this slot is currently selected — with zero Canvas/Hardware flicker.
+                            if any_state_changed && !active_state_changed {
+                                let active_gui_key = active_device_key_for(
+                                    &devs_bridge,
+                                    &act_bridge,
+                                    prof_bridge.borrow().device_kind,
+                                );
+                                let is_gui_slot = opt_lbl_dkey
+                                    .map(|k| k == active_gui_key)
+                                    .unwrap_or(true);
+                                if is_gui_slot {
+                                    need_persist_gui = true;
+                                    if lbl_target == *insp_bridge.current_target.borrow() {
+                                        gui_preview_dirty = true;
+                                    }
+                                } else {
+                                    need_persist_bg = true;
+                                }
+                            }
                         }
                         crate::core::plugin_bridge::BridgeEvent::SetState { slot, state } => {
                             let active_gui_key = active_device_key_for(
@@ -7493,7 +7486,7 @@ impl MainWindow {
                 if let Some(page) = prof.current_page_mut() {
                     mutate_target_appearance(page, target, st, |app| {
                         let next_vis = !app.resolved_slot(pos).visible;
-                        app.set_slot_visible(pos, next_vis);
+                        app.set_slot_visible_by_user(pos, next_vis);
                         updated_app = Some(app.clone());
                     });
                 }

@@ -300,6 +300,8 @@ class ActionCore(_RPYC_BASE):
         font_weight=None,
         font_style: str = None,
         update: bool = True,
+        state: int = None,
+        all_states: bool = False,
     ):
         text_str = "" if text is None else str(text)
         self.labels[position] = {
@@ -322,6 +324,8 @@ class ActionCore(_RPYC_BASE):
                 font_size=font_size,
                 outline_width=outline_width,
                 outline_color=outline_color,
+                state=state,
+                all_states=all_states,
             )
 
     def set_top_label(
@@ -335,9 +339,11 @@ class ActionCore(_RPYC_BASE):
         font_weight=None,
         font_style: str = None,
         update: bool = True,
+        state: int = None,
+        all_states: bool = False,
     ):
         self.set_label(
-            text, "top", color, font_family, font_size, outline_width, outline_color, font_weight, font_style, update
+            text, "top", color, font_family, font_size, outline_width, outline_color, font_weight, font_style, update, state, all_states
         )
 
     def set_center_label(
@@ -351,9 +357,11 @@ class ActionCore(_RPYC_BASE):
         font_weight=None,
         font_style: str = None,
         update: bool = True,
+        state: int = None,
+        all_states: bool = False,
     ):
         self.set_label(
-            text, "center", color, font_family, font_size, outline_width, outline_color, font_weight, font_style, update
+            text, "center", color, font_family, font_size, outline_width, outline_color, font_weight, font_style, update, state, all_states
         )
 
     def set_bottom_label(
@@ -367,9 +375,11 @@ class ActionCore(_RPYC_BASE):
         font_weight=None,
         font_style: str = None,
         update: bool = True,
+        state: int = None,
+        all_states: bool = False,
     ):
         self.set_label(
-            text, "bottom", color, font_family, font_size, outline_width, outline_color, font_weight, font_style, update
+            text, "bottom", color, font_family, font_size, outline_width, outline_color, font_weight, font_style, update, state, all_states
         )
 
     def set_state(self, state_index: int):

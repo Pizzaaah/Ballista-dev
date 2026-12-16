@@ -1,5 +1,11 @@
 # Changelogs
 
+## 0.2.11
+- Improved simultaneous 3-slot (`Top`, `Center`, `Bottom`) and multi-state plugin label support:
+  - **Auto-Reveal on Icon-Backed Actions & User Eye-Hide Protection**: Non-empty plugin `set_label` calls on normal (`show_labels: true`) actions with default icon assets now automatically reveal that label slot (dropping stale hidden fallback titles), while explicit Inspector eye (`👁`) hides persist via `user_visibility_override` so future plugin updates never re-show labels the user hid.
+  - **Per-State & Shared All-States `SetLabel` Targeting**: Added optional `state: Option<usize>` (`0` | `1`) and `all_states: bool` fields to `BridgeEvent::SetLabel` (and Python `set_label` / `set_top_label` / `set_center_label` / `set_bottom_label`), allowing 2-state keys to pre-populate per-state labels with zero inactive-state flicker or apply a shared label across all states in one call.
+  - **Inspector 3-Slot Visual Indicators**: Added active (solid accent dot) and hidden (hollow ring) indicators plus per-slot status tooltips on the Inspector's `Top`, `Center`, and `Bottom` buttons, with live sync during plugin `set_label` updates.
+
 ## 0.2.10
 - Added per-action label visibility and editability policies (`show_labels` and optional `editable_labels`) for Native Rust and StreamController plugins via `BridgeActionMeta` (`plugin_initialized`), `manifest.json`, and the Python bridge:
   - **Self-Rendered Mode (`"show_labels": false`)**: Suppresses default titles on action drop and hides Inspector **Appearance → Label & Font** controls (matching built-in self-rendered actions like Clock, System Metrics, and Volume Control) while still honoring explicit plugin `set_label` calls if emitted.

@@ -425,6 +425,9 @@ pub struct PropertyInspector {
     pub pos_top_btn: Button,
     pub pos_mid_btn: Button,
     pub pos_bot_btn: Button,
+    pos_top_dot: Box,
+    pos_mid_dot: Box,
+    pos_bot_dot: Box,
     pub title_row: Box,
     pub font_row: Box,
     pub btn_color_row: Box,
@@ -819,6 +822,9 @@ impl PropertyInspector {
             .build();
         title_scroll.add_css_class("inspector-label-scroll");
         title_scroll.set_size_request(240, 34);
+        title_scroll.set_tooltip_text(Some(
+            "Edit the selected position's label — Top, Center, and Bottom can all be set at the same time",
+        ));
 
         {
             let scroll_resize = title_scroll.clone();
@@ -843,10 +849,26 @@ impl PropertyInspector {
         label_input_row.append(&title_scroll);
         label_input_row.append(&title_toggle_btn);
 
+        let make_pos_slot_btn = |caption: &str| -> (Button, Box) {
+            let btn = Button::new();
+            btn.add_css_class("label-slot-btn");
+            let inner = Box::new(Orientation::Horizontal, 5);
+            inner.set_halign(gtk::Align::Center);
+            let lbl = Label::new(Some(caption));
+            let dot = Box::new(Orientation::Horizontal, 0);
+            dot.add_css_class("label-slot-dot");
+            dot.set_valign(gtk::Align::Center);
+            dot.set_visible(false);
+            inner.append(&lbl);
+            inner.append(&dot);
+            btn.set_child(Some(&inner));
+            (btn, dot)
+        };
+
         let pos_btns_row = Box::new(Orientation::Horizontal, 8);
-        let pos_top_btn = Button::with_label("Top");
-        let pos_mid_btn = Button::with_label("Center");
-        let pos_bot_btn = Button::with_label("Bottom");
+        let (pos_top_btn, pos_top_dot) = make_pos_slot_btn("Top");
+        let (pos_mid_btn, pos_mid_dot) = make_pos_slot_btn("Center");
+        let (pos_bot_btn, pos_bot_dot) = make_pos_slot_btn("Bottom");
         pos_bot_btn.add_css_class("suggested-action");
 
         pos_btns_row.append(&pos_top_btn);
@@ -1157,6 +1179,9 @@ impl PropertyInspector {
             pos_top_btn,
             pos_mid_btn,
             pos_bot_btn,
+            pos_top_dot,
+            pos_mid_dot,
+            pos_bot_dot,
             title_row,
             font_row,
             btn_color_row,
@@ -1250,6 +1275,29 @@ impl PropertyInspector {
             TextVerticalAlign::Top => self.pos_top_btn.add_css_class("suggested-action"),
             TextVerticalAlign::Center => self.pos_mid_btn.add_css_class("suggested-action"),
             TextVerticalAlign::Bottom => self.pos_bot_btn.add_css_class("suggested-action"),
+        }
+
+        for (slot_pos, slot_name, btn, dot) in [
+            (TextVerticalAlign::Top, "Top", &self.pos_top_btn, &self.pos_top_dot),
+            (TextVerticalAlign::Center, "Center", &self.pos_mid_btn, &self.pos_mid_dot),
+            (TextVerticalAlign::Bottom, "Bottom", &self.pos_bot_btn, &self.pos_bot_dot),
+        ] {
+            let resolved = app.resolved_slot(slot_pos);
+            let (state, tip) = describe_label_slot_indicator(slot_name, &resolved);
+            dot.remove_css_class("label-slot-dot-active");
+            dot.remove_css_class("label-slot-dot-hidden");
+            match state {
+                LabelSlotIndicator::Empty => dot.set_visible(false),
+                LabelSlotIndicator::Active => {
+                    dot.add_css_class("label-slot-dot-active");
+                    dot.set_visible(true);
+                }
+                LabelSlotIndicator::Hidden => {
+                    dot.add_css_class("label-slot-dot-hidden");
+                    dot.set_visible(true);
+                }
+            }
+            btn.set_tooltip_text(Some(&tip));
         }
 
         if (force_entry || !self.title_entry.has_focus())
@@ -2182,6 +2230,7 @@ impl PropertyInspector {
                 .unwrap_or(true)
         };
 
+        self.sync_label_controls(app, false);
         self.refresh_preview_labels(Some(app), title_editable);
         self.is_updating.set(false);
     }
@@ -4410,5 +4459,73 @@ pub fn get_action_description(action_id: &str, action_name: &str, plugin_name: &
         "Executes custom shell command".into()
     } else {
         format!("Action provided by {plugin_name}")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LabelSlotIndicator {
+    Empty,
+    Active,
+    Hidden,
+}
+
+fn describe_label_slot_indicator(
+    pos_name: &str,
+    slot: &crate::models::ResolvedLabelSlot,
+) -> (LabelSlotIndicator, String) {
+    let trimmed = slot.text.trim();
+    if trimmed.is_empty() {
+        (
+            LabelSlotIndicator::Empty,
+            format!("{pos_name} label: empty — click to set an independent label (Top, Center, and Bottom can all be used at once)"),
+        )
+    } else {
+        let preview = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" / ");
+        if slot.visible {
+            (
+                LabelSlotIndicator::Active,
+                format!("{pos_name} label: \"{preview}\" (shown) — click to edit independently"),
+            )
+        } else {
+            (
+                LabelSlotIndicator::Hidden,
+                format!("{pos_name} label: \"{preview}\" (hidden) — click to edit or reveal"),
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod label_indicator_tests {
+    use super::*;
+    use crate::models::{KeyAppearance, TextVerticalAlign};
+
+    #[test]
+    fn label_slot_indicators_distinguish_empty_active_and_hidden_simultaneous_slots() {
+        let mut app = KeyAppearance::default();
+        app.set_slot_text(TextVerticalAlign::Top, "Living Room".into(), true);
+        app.set_slot_text(TextVerticalAlign::Bottom, "ON".into(), true);
+        app.set_slot_visible_by_user(TextVerticalAlign::Bottom, false);
+
+        let (top_st, top_tip) =
+            describe_label_slot_indicator("Top", &app.resolved_slot(TextVerticalAlign::Top));
+        let (cen_st, cen_tip) =
+            describe_label_slot_indicator("Center", &app.resolved_slot(TextVerticalAlign::Center));
+        let (bot_st, bot_tip) =
+            describe_label_slot_indicator("Bottom", &app.resolved_slot(TextVerticalAlign::Bottom));
+
+        assert_eq!(top_st, LabelSlotIndicator::Active);
+        assert!(top_tip.contains("\"Living Room\" (shown)"));
+
+        assert_eq!(cen_st, LabelSlotIndicator::Empty);
+        assert!(cen_tip.contains("Top, Center, and Bottom"));
+
+        assert_eq!(bot_st, LabelSlotIndicator::Hidden);
+        assert!(bot_tip.contains("\"ON\" (hidden)"));
     }
 }

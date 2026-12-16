@@ -348,6 +348,13 @@ pub enum BridgeEvent {
         font_size: Option<u32>,
         #[serde(default)]
         font_family: Option<String>,
+        /// Optional state index (`0` | `1`) for multi-state keys; `None` targets the active state.
+        #[serde(default)]
+        state: Option<usize>,
+        /// When `true`, applies this label update across every state of a multi-state key
+        /// (skipping individual states that have a user custom override on that slot).
+        #[serde(default)]
+        all_states: bool,
     },
     #[serde(rename = "set_state")]
     SetState { slot: String, state: usize },
@@ -1601,6 +1608,50 @@ mod tests {
         assert!(readonly_meta.show_labels);
         assert_eq!(readonly_meta.editable_labels, Some(false));
         assert!(!readonly_meta.resolved_editable_labels());
+    }
+
+    #[test]
+    fn set_label_event_deserializes_legacy_per_state_and_all_states_forms() {
+        // Legacy payload (omits state & all_states)
+        let ev_legacy: BridgeEvent = serde_json::from_str(
+            r##"{"event":"set_label","slot":"dev::key_0","text":"ON","position":"bottom","color":"#4ade80","font_size":12}"##,
+        )
+        .unwrap();
+        match ev_legacy {
+            BridgeEvent::SetLabel { state, all_states, position, text, .. } => {
+                assert_eq!(state, None);
+                assert!(!all_states);
+                assert_eq!(position.as_deref(), Some("bottom"));
+                assert_eq!(text, "ON");
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // Explicit per-state payload
+        let ev_state: BridgeEvent = serde_json::from_str(
+            r##"{"event":"set_label","slot":"dev::key_0","text":"OFF","position":"bottom","state":0}"##,
+        )
+        .unwrap();
+        match ev_state {
+            BridgeEvent::SetLabel { state, all_states, .. } => {
+                assert_eq!(state, Some(0));
+                assert!(!all_states);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // Shared all-states payload
+        let ev_all: BridgeEvent = serde_json::from_str(
+            r##"{"event":"set_label","slot":"dev::key_0","text":"Living Room","position":"top","all_states":true}"##,
+        )
+        .unwrap();
+        match ev_all {
+            BridgeEvent::SetLabel { state, all_states, .. } => {
+                assert_eq!(state, None);
+                assert!(all_states);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 
     #[test]

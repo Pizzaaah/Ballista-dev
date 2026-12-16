@@ -26,6 +26,10 @@ pub struct LabelSlotStyle {
     pub text_color: String,
     #[serde(default)]
     pub custom_override: bool,
+    /// Set to `true` when the user explicitly toggles this slot's visibility (`👁`) in the
+    /// Inspector so plugin `set_label` calls never re-show a label the user hid.
+    #[serde(default)]
+    pub user_visibility_override: bool,
 }
 
 impl Default for LabelSlotStyle {
@@ -36,6 +40,7 @@ impl Default for LabelSlotStyle {
             font_size: default_font_size(),
             text_color: default_text_color(),
             custom_override: false,
+            user_visibility_override: false,
         }
     }
 }
@@ -262,6 +267,7 @@ impl KeyAppearance {
                 self.text_color.clone()
             },
             custom_override: self.is_slot_custom_override(pos),
+            user_visibility_override: false,
         };
         self.slot_style_opt_mut(pos).get_or_insert(inherited)
     }
@@ -282,6 +288,7 @@ impl KeyAppearance {
                     font_size: r.font_size,
                     text_color: r.text_color,
                     custom_override: r.custom_override,
+                    user_visibility_override: false,
                 });
             }
         }
@@ -340,6 +347,91 @@ impl KeyAppearance {
         self.materialize_all_slot_styles();
         self.ensure_slot_style_mut(pos).visible = visible;
         self.sync_legacy_summary();
+    }
+
+    /// Sets independent visibility (`👁`) from an explicit user click in the Inspector,
+    /// marking `user_visibility_override` so plugin `set_label` calls respect the user's choice.
+    pub fn set_slot_visible_by_user(&mut self, pos: TextVerticalAlign, visible: bool) {
+        self.promote_legacy_title_to_slots();
+        self.materialize_all_slot_styles();
+        let st = self.ensure_slot_style_mut(pos);
+        st.visible = visible;
+        st.user_visibility_override = true;
+        self.sync_legacy_summary();
+    }
+
+    /// Applies a plugin-driven `set_label` update to `pos` while respecting:
+    /// - per-slot user text overrides (`custom_override`) when `title_editable` is `true`,
+    /// - per-slot user visibility overrides (`user_visibility_override`) from the Inspector eye toggle,
+    /// - action-level `show_labels_default` (auto-revealing non-empty labels on icon-backed
+    ///   `show_labels: true` actions, while keeping `show_labels: false, editable_labels: true`
+    ///   hidden by default until the user reveals or edits it).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_plugin_label(
+        &mut self,
+        pos: TextVerticalAlign,
+        text: &str,
+        color: Option<&str>,
+        font_size: Option<u32>,
+        font_family: Option<&str>,
+        title_editable: bool,
+        show_labels_default: bool,
+    ) -> bool {
+        if title_editable && self.is_slot_custom_override(pos) {
+            return false;
+        }
+        let before = self.resolved_slot(pos);
+        let old_title = self.title.clone();
+        let prev_show = self.show_title;
+
+        // Only promote a legacy single `title` when it was actually visible or user-customized;
+        // drop hidden fallback titles (e.g. from `create_state_appearance`) so unused positions
+        // stay genuinely empty when a plugin populates explicit 3-slot labels.
+        if !self.has_plugin_labels() && !self.title.is_empty() {
+            if self.show_title || self.custom_title_override {
+                self.promote_legacy_title_to_slots();
+            } else {
+                self.title.clear();
+            }
+        }
+        self.materialize_all_slot_styles();
+
+        let label_val = if text.is_empty() {
+            None
+        } else {
+            Some(text.to_string())
+        };
+        *self.slot_label_opt_mut(pos) = label_val.clone();
+
+        let has_any_labels = self.has_plugin_labels();
+        let st = self.ensure_slot_style_mut(pos);
+        if !title_editable {
+            if label_val.is_some() {
+                st.visible = true;
+            } else if !has_any_labels {
+                st.visible = false;
+            }
+        } else if show_labels_default && label_val.is_some() && !st.user_visibility_override {
+            st.visible = true;
+        }
+
+        if let Some(c) = color {
+            if !c.is_empty() {
+                st.text_color = c.to_string();
+            }
+        }
+        if let Some(fs) = font_size {
+            if fs > 0 {
+                st.font_size = fs.max(6);
+            }
+        }
+        if let Some(ff) = font_family {
+            if !ff.is_empty() {
+                st.font_family = ff.to_string();
+            }
+        }
+        self.sync_legacy_summary();
+        self.resolved_slot(pos) != before || self.title != old_title || self.show_title != prev_show
     }
 
     /// Sets independent font family & size for a single position.
@@ -481,6 +573,93 @@ impl KeyAction {
             self.appearance = self.states[self.current_state].clone();
         }
     }
+
+    /// Applies a plugin `set_label` update targeting:
+    /// - `all_states == true`: every state in `self.states` (plus `self.appearance`),
+    /// - `state == Some(idx)`: only state `idx` (plus `self.appearance` if `idx == current_state`),
+    /// - `state == None && !all_states`: only the active state (`current_state` + `self.appearance`).
+    ///
+    /// Returns `(any_changed, active_state_changed)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_plugin_label(
+        &mut self,
+        pos: TextVerticalAlign,
+        text: &str,
+        color: Option<&str>,
+        font_size: Option<u32>,
+        font_family: Option<&str>,
+        state: Option<usize>,
+        all_states: bool,
+        title_editable: bool,
+        show_labels_default: bool,
+    ) -> (bool, bool) {
+        if self.states.is_empty() {
+            self.states.push(self.appearance.clone());
+        }
+        let cur_st = self.current_state.min(self.states.len().saturating_sub(1));
+        if all_states {
+            let mut any_changed = false;
+            let mut active_changed = false;
+            for idx in 0..self.states.len() {
+                let ch = self.states[idx].apply_plugin_label(
+                    pos,
+                    text,
+                    color,
+                    font_size,
+                    font_family,
+                    title_editable,
+                    show_labels_default,
+                );
+                any_changed |= ch;
+                if idx == cur_st {
+                    active_changed |= ch;
+                }
+            }
+            let app_ch = self.appearance.apply_plugin_label(
+                pos,
+                text,
+                color,
+                font_size,
+                font_family,
+                title_editable,
+                show_labels_default,
+            );
+            active_changed |= app_ch;
+            any_changed |= app_ch;
+            return (any_changed, active_changed);
+        }
+
+        let target_st = match state {
+            Some(s) if s < self.states.len() => s,
+            Some(_) => return (false, false),
+            None => cur_st,
+        };
+        let is_active = target_st == cur_st;
+        let st_ch = self.states[target_st].apply_plugin_label(
+            pos,
+            text,
+            color,
+            font_size,
+            font_family,
+            title_editable,
+            show_labels_default,
+        );
+        if is_active {
+            let app_ch = self.appearance.apply_plugin_label(
+                pos,
+                text,
+                color,
+                font_size,
+                font_family,
+                title_editable,
+                show_labels_default,
+            );
+            let ch = st_ch || app_ch;
+            (ch, ch)
+        } else {
+            (st_ch, false)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -603,5 +782,180 @@ mod tests {
         let preserved = with_plugin_lbl.for_live_frame_overlay(false);
         assert!(preserved.has_any_visible_label());
         assert_eq!(preserved.resolved_slot(TextVerticalAlign::Bottom).text, "72°F");
+    }
+
+    #[test]
+    fn apply_plugin_label_auto_reveals_on_icon_backed_keys_and_respects_user_overrides() {
+        // Simulates `create_state_appearance` for an icon-backed Home Assistant light key:
+        // default fallback title is hidden (`show_title = false`), no explicit slot styles yet.
+        let mut app = KeyAppearance::default();
+        app.title = "Light".into();
+        app.show_title = false;
+        app.icon_path = Some("/tmp/light.png".into());
+
+        // 1. Plugin sets Top ("light.living_room") and Bottom ("ON", green) on a show_labels=true action
+        assert!(app.apply_plugin_label(
+            TextVerticalAlign::Top,
+            "light.living_room",
+            None,
+            Some(11),
+            None,
+            true,
+            true,
+        ));
+        assert!(app.apply_plugin_label(
+            TextVerticalAlign::Bottom,
+            "ON",
+            Some("#4ade80"),
+            Some(12),
+            None,
+            true,
+            true,
+        ));
+        assert!(app.resolved_slot(TextVerticalAlign::Top).is_drawn());
+        assert_eq!(app.resolved_slot(TextVerticalAlign::Top).text, "light.living_room");
+        assert!(!app.resolved_slot(TextVerticalAlign::Center).is_drawn());
+        assert!(app.center_label.is_none());
+        assert!(app.resolved_slot(TextVerticalAlign::Bottom).is_drawn());
+        assert_eq!(app.resolved_slot(TextVerticalAlign::Bottom).text, "ON");
+        assert_eq!(app.resolved_slot(TextVerticalAlign::Bottom).text_color, "#4ade80");
+
+        // 2. User renames Top to "Living Room" -> Top is protected, Bottom keeps updating dynamically
+        app.set_slot_text(TextVerticalAlign::Top, "Living Room".into(), true);
+        assert!(!app.apply_plugin_label(
+            TextVerticalAlign::Top,
+            "light.living_room_renamed",
+            None,
+            None,
+            None,
+            true,
+            true,
+        ));
+        assert_eq!(app.resolved_slot(TextVerticalAlign::Top).text, "Living Room");
+
+        assert!(app.apply_plugin_label(
+            TextVerticalAlign::Bottom,
+            "OFF",
+            Some("#94a3b8"),
+            Some(12),
+            None,
+            true,
+            true,
+        ));
+        assert_eq!(app.resolved_slot(TextVerticalAlign::Bottom).text, "OFF");
+        assert!(app.resolved_slot(TextVerticalAlign::Bottom).is_drawn());
+
+        // 3. User explicitly hides Bottom via Inspector eye toggle -> future plugin updates stay hidden
+        app.set_slot_visible_by_user(TextVerticalAlign::Bottom, false);
+        assert!(!app.resolved_slot(TextVerticalAlign::Bottom).is_drawn());
+        assert!(app.apply_plugin_label(
+            TextVerticalAlign::Bottom,
+            "ON",
+            Some("#4ade80"),
+            Some(12),
+            None,
+            true,
+            true,
+        ));
+        assert_eq!(app.resolved_slot(TextVerticalAlign::Bottom).text, "ON");
+        assert!(!app.resolved_slot(TextVerticalAlign::Bottom).visible);
+        assert!(!app.resolved_slot(TextVerticalAlign::Bottom).is_drawn());
+
+        // 4. Option 3 (`show_labels: false, editable_labels: true`) keeps labels hidden by default
+        let mut opt3 = KeyAppearance::default();
+        opt3.show_title = false;
+        assert!(opt3.apply_plugin_label(
+            TextVerticalAlign::Bottom,
+            "ON",
+            None,
+            None,
+            None,
+            true,
+            false,
+        ));
+        assert_eq!(opt3.resolved_slot(TextVerticalAlign::Bottom).text, "ON");
+        assert!(!opt3.resolved_slot(TextVerticalAlign::Bottom).visible);
+    }
+
+    #[test]
+    fn key_action_per_state_and_all_states_set_label_handles_multi_state_light_cleanly() {
+        let mut action = KeyAction::new("com_dev_HA", "Home Assistant", "LightAction", "Light");
+        let mut s0 = KeyAppearance::default();
+        s0.show_title = false;
+        let mut s1 = KeyAppearance::default();
+        s1.show_title = false;
+        action.appearance = s0.clone();
+        action.states = vec![s0, s1];
+        action.current_state = 0;
+
+        // 1. Set shared Top name across all states in one call
+        let (any, active) = action.apply_plugin_label(
+            TextVerticalAlign::Top,
+            "Living Room",
+            None,
+            Some(11),
+            None,
+            None,
+            true,
+            true,
+            true,
+        );
+        assert!(any && active);
+        assert_eq!(action.states[0].resolved_slot(TextVerticalAlign::Top).text, "Living Room");
+        assert_eq!(action.states[1].resolved_slot(TextVerticalAlign::Top).text, "Living Room");
+        assert!(action.states[0].resolved_slot(TextVerticalAlign::Top).is_drawn());
+        assert!(action.states[1].resolved_slot(TextVerticalAlign::Top).is_drawn());
+
+        // 2. Pre-populate State 0 (active) = "OFF" and State 1 (inactive) = "ON"
+        let (any0, act0) = action.apply_plugin_label(
+            TextVerticalAlign::Bottom,
+            "OFF",
+            Some("#94a3b8"),
+            Some(12),
+            None,
+            Some(0),
+            false,
+            true,
+            true,
+        );
+        assert!(any0 && act0);
+
+        let (any1, act1) = action.apply_plugin_label(
+            TextVerticalAlign::Bottom,
+            "ON",
+            Some("#4ade80"),
+            Some(12),
+            None,
+            Some(1),
+            false,
+            true,
+            true,
+        );
+        assert!(any1);
+        assert!(!act1, "updating inactive State 1 must not claim active-state redraw");
+        assert_eq!(action.appearance.resolved_slot(TextVerticalAlign::Bottom).text, "OFF");
+        assert_eq!(action.states[1].resolved_slot(TextVerticalAlign::Bottom).text, "ON");
+
+        // 3. Switching active state to 1 immediately shows "Living Room" (Top) + "ON" (Bottom, green)
+        action.set_active_state(1);
+        assert_eq!(action.appearance.resolved_slot(TextVerticalAlign::Top).text, "Living Room");
+        assert_eq!(action.appearance.resolved_slot(TextVerticalAlign::Bottom).text, "ON");
+        assert_eq!(action.appearance.resolved_slot(TextVerticalAlign::Bottom).text_color, "#4ade80");
+
+        // 4. Out-of-bounds state index is safely ignored
+        assert_eq!(
+            action.apply_plugin_label(
+                TextVerticalAlign::Center,
+                "Oops",
+                None,
+                None,
+                None,
+                Some(5),
+                false,
+                true,
+                true,
+            ),
+            (false, false)
+        );
     }
 }

@@ -679,6 +679,31 @@ textview.inspector-label-textview text {
     caret-color: @window_fg_color;
 }
 
+/* Per-slot multi-label indicators on Top / Center / Bottom buttons */
+.label-slot-dot {
+    min-width: 6px;
+    min-height: 6px;
+    border-radius: 999px;
+}
+
+.label-slot-dot-active {
+    background-color: @accent_bg_color;
+}
+
+button.suggested-action .label-slot-dot-active {
+    background-color: @accent_fg_color;
+}
+
+.label-slot-dot-hidden {
+    background-color: transparent;
+    border: 1.5px solid alpha(@window_fg_color, 0.55);
+}
+
+button.suggested-action .label-slot-dot-hidden {
+    background-color: transparent;
+    border: 1.5px solid alpha(@accent_fg_color, 0.72);
+}
+
 /* Vertical & Horizontal Resizable Splitters */
 paned > separator {
     background-color: @ballista_border;

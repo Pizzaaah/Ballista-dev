@@ -1019,6 +1019,8 @@ class BridgeRunner:
         font_size=None,
         outline_width=None,
         outline_color=None,
+        state=None,
+        all_states: bool = False,
     ):
         data = {"slot": slot, "text": text, "position": position or "bottom"}
         if color is not None:
@@ -1034,6 +1036,13 @@ class BridgeRunner:
             data["outline_width"] = outline_width
         if outline_color is not None:
             data["outline_color"] = outline_color
+        if state is not None:
+            try:
+                data["state"] = int(state)
+            except Exception:
+                pass
+        if all_states:
+            data["all_states"] = True
         self.emit("set_label", data)
 
     def emit_set_state(self, slot: str, state_index: int):
