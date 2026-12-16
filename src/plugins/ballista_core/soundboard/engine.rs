@@ -4,9 +4,10 @@ use crate::plugins::ballista_core::soundboard::decode::{
 };
 use crate::plugins::ballista_core::volume::backend::{apply_pdeathsig, DEFAULT_SINK_TOKEN};
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -690,25 +691,316 @@ pub(crate) fn mix_voices_block(voices: &mut Vec<ActiveVoice>, out_samples: &mut 
     voices.len()
 }
 
+/// Maximum bytes retained from an audio backend's stderr for diagnostics.
+const MAX_CAPTURED_STDERR_BYTES: usize = 1024;
+/// Thresholds below which a non-zero subprocess exit is treated as a startup/compatibility
+/// failure (triggering immediate fallback) rather than a transient mid-stream drop.
+const EARLY_EXIT_WINDOW: Duration = Duration::from_secs(2);
+const EARLY_EXIT_MAX_BLOCKS: u64 = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AudioBackend {
+    PwPlay,
+    Pacat,
+    Aplay,
+}
+
+impl AudioBackend {
+    pub(crate) const ORDER: [Self; 3] = [Self::PwPlay, Self::Pacat, Self::Aplay];
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::PwPlay => 0,
+            Self::Pacat => 1,
+            Self::Aplay => 2,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::PwPlay => "pw-play",
+            Self::Pacat => "pacat",
+            Self::Aplay => "aplay",
+        }
+    }
+}
+
+/// Returns candidate audio backends starting from `preferred`, rotated through `ORDER`,
+/// omitting any backends already marked failed during the current playback attempt.
+pub(crate) fn select_backend_order(
+    preferred: AudioBackend,
+    failed: &[bool; 3],
+) -> Vec<AudioBackend> {
+    let start = preferred.index();
+    let mut order = Vec::with_capacity(AudioBackend::ORDER.len());
+    for offset in 0..AudioBackend::ORDER.len() {
+        let b = AudioBackend::ORDER[(start + offset) % AudioBackend::ORDER.len()];
+        if !failed[b.index()] {
+            order.push(b);
+        }
+    }
+    order
+}
+
+/// Probed CLI capabilities of the host's `pw-play` binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PwPlayCaps {
+    pub supports_raw: bool,
+    pub supports_properties: bool,
+}
+
+/// Parses `pw-play --help` output to detect CLI compatibility across PipeWire versions.
+///
+/// PipeWire >= 1.4 introduced `-a, --raw` and requires `--raw` when reading raw PCM from
+/// stdin (`-`). Earlier PipeWire releases (e.g., 1.0.5 on Ubuntu 24.04 / Linux Mint 22)
+/// reject `--raw` as an unrecognized option and treat `-` as raw PCM automatically.
+pub(crate) fn parse_pw_play_help(help_text: &str) -> PwPlayCaps {
+    let mut supports_raw = false;
+    let mut supports_properties = false;
+    for token in help_text.split(|c: char| c.is_whitespace() || c == ',' || c == '|' || c == '=') {
+        match token {
+            "--raw" => supports_raw = true,
+            "--properties" | "-P" => supports_properties = true,
+            _ => {}
+        }
+    }
+    PwPlayCaps {
+        supports_raw,
+        supports_properties,
+    }
+}
+
+/// Builds the `pw-play` CLI argument list tailored to the host's probed capabilities.
+pub(crate) fn build_pw_play_args(target_sink: &str, caps: PwPlayCaps) -> Vec<String> {
+    let mut args = Vec::with_capacity(14);
+    if caps.supports_raw {
+        args.push("--raw".into());
+    }
+    args.extend([
+        "--format=f32".into(),
+        "--rate=48000".into(),
+        "--channels=2".into(),
+        "--latency=20ms".into(),
+        "--media-type=Audio".into(),
+        "--media-category=Playback".into(),
+        "--media-role=Music".into(),
+    ]);
+    if !target_sink.is_empty() {
+        args.push("--target".into());
+        args.push(target_sink.into());
+    }
+    if caps.supports_properties {
+        args.push("-P".into());
+        args.push(
+            "{ node.name = \"ballista_soundboard\", application.name = \"Ballista Soundboard\", application.icon-name = \"io.github.oparada1988.Ballista\", media.name = \"Soundboard\" }".into(),
+        );
+    }
+    args.push("-".into());
+    args
+}
+
+static PW_PLAY_CAPS_CACHE: Mutex<Option<PwPlayCaps>> = Mutex::new(None);
+
+fn probe_pw_play_caps() -> PwPlayCaps {
+    if let Some(cached) = *PW_PLAY_CAPS_CACHE.lock().unwrap() {
+        return cached;
+    }
+    match Command::new("pw-play")
+        .arg("--help")
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(out) => {
+            let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+            if !out.stderr.is_empty() {
+                combined.push('\n');
+                combined.push_str(&String::from_utf8_lossy(&out.stderr));
+            }
+            let parsed = parse_pw_play_help(&combined);
+            tracing::info!(
+                "Soundboard: probed pw-play capabilities (supports_raw={}, supports_properties={})",
+                parsed.supports_raw,
+                parsed.supports_properties
+            );
+            *PW_PLAY_CAPS_CACHE.lock().unwrap() = Some(parsed);
+            parsed
+        }
+        Err(e) => {
+            tracing::debug!("Soundboard: pw-play --help probe failed: {e}");
+            PwPlayCaps {
+                supports_raw: false,
+                supports_properties: false,
+            }
+        }
+    }
+}
+
+fn set_stderr_nonblocking(child: &Child) {
+    if let Some(ref err) = child.stderr {
+        let fd = err.as_raw_fd();
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+    }
+}
+
+struct OutputChild {
+    backend: AudioBackend,
+    child: Child,
+    spawned_at: Instant,
+    blocks_written: u64,
+    stderr_buf: Vec<u8>,
+}
+
+impl OutputChild {
+    fn new(backend: AudioBackend, child: Child) -> Self {
+        set_stderr_nonblocking(&child);
+        Self {
+            backend,
+            child,
+            spawned_at: Instant::now(),
+            blocks_written: 0,
+            stderr_buf: Vec::new(),
+        }
+    }
+
+    fn drain_stderr(&mut self) {
+        let Some(ref mut err) = self.child.stderr else {
+            return;
+        };
+        let mut tmp = [0u8; 512];
+        loop {
+            match err.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if self.stderr_buf.len() < MAX_CAPTURED_STDERR_BYTES {
+                        let remaining = MAX_CAPTURED_STDERR_BYTES - self.stderr_buf.len();
+                        self.stderr_buf.extend_from_slice(&tmp[..n.min(remaining)]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn stderr_summary(&self) -> String {
+        let raw = String::from_utf8_lossy(&self.stderr_buf);
+        raw.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+}
+
+struct ReapedChild {
+    backend: AudioBackend,
+    status: Option<ExitStatus>,
+    elapsed: Duration,
+    blocks_written: u64,
+    stderr: String,
+}
+
+impl ReapedChild {
+    fn is_early_failure(&self) -> bool {
+        let non_zero = self.status.map(|s| !s.success()).unwrap_or(true);
+        non_zero
+            && (self.elapsed < EARLY_EXIT_WINDOW || self.blocks_written <= EARLY_EXIT_MAX_BLOCKS)
+    }
+
+    fn describe(&self) -> String {
+        let status_str = match self.status {
+            Some(s) => s.to_string(),
+            None => "terminated".to_string(),
+        };
+        if self.stderr.is_empty() {
+            format!("{} exited ({})", self.backend.label(), status_str)
+        } else {
+            format!(
+                "{} exited ({}): {}",
+                self.backend.label(),
+                status_str,
+                self.stderr
+            )
+        }
+    }
+}
+
+fn write_audio_block(oc: &mut OutputChild, raw_bytes: &[u8]) -> bool {
+    // Periodic non-blocking stderr drain so pipe buffers can never stall long streams
+    if oc.blocks_written % 50 == 0 {
+        oc.drain_stderr();
+    }
+    // Catch immediate or asynchronous subprocess exits even before the kernel pipe fills
+    if let Ok(Some(_)) = oc.child.try_wait() {
+        return false;
+    }
+    let ok = oc
+        .child
+        .stdin
+        .as_mut()
+        .map(|st| st.write_all(raw_bytes).is_ok())
+        .unwrap_or(false);
+    if ok {
+        oc.blocks_written = oc.blocks_written.saturating_add(1);
+    }
+    ok
+}
+
 struct BusState {
     voices: Vec<ActiveVoice>,
     worker_running: bool,
+    preferred_backend: AudioBackend,
 }
 
 struct OutputBus {
     sink_name: String,
+    slot_errors: Arc<Mutex<HashMap<String, String>>>,
     state: Mutex<BusState>,
 }
 
 impl OutputBus {
-    fn new(sink_name: String) -> Arc<Self> {
+    fn new(sink_name: String, slot_errors: Arc<Mutex<HashMap<String, String>>>) -> Arc<Self> {
         Arc::new(Self {
             sink_name,
+            slot_errors,
             state: Mutex::new(BusState {
                 voices: Vec::new(),
                 worker_running: false,
+                preferred_backend: AudioBackend::PwPlay,
             }),
         })
+    }
+
+    fn sink_display(&self) -> &str {
+        if self.sink_name.is_empty() {
+            "<default>"
+        } else {
+            self.sink_name.as_str()
+        }
+    }
+
+    fn fail_all_voices(&self, err_msg: &str) {
+        let affected_slots: HashSet<String> = {
+            let mut g = self.state.lock().unwrap();
+            let slots = g.voices.iter().map(|v| v.slot_key.clone()).collect();
+            g.voices.clear();
+            g.worker_running = false;
+            // Reset preference so a fresh retry after fixing the audio daemon starts from pw-play
+            g.preferred_backend = AudioBackend::PwPlay;
+            slots
+        };
+        if !affected_slots.is_empty() {
+            let mut errs = self.slot_errors.lock().unwrap();
+            for slot in affected_slots {
+                errs.insert(slot, err_msg.to_string());
+            }
+        }
     }
 
     fn ensure_worker(self: &Arc<Self>) {
@@ -724,7 +1016,8 @@ impl OutputBus {
     }
 
     fn worker_loop(self: Arc<Self>) {
-        let mut child_opt: Option<Child> = None;
+        let mut child_opt: Option<OutputChild> = None;
+        let mut failed_backends = [false; 3];
         let mut mix_f32 = vec![0.0f32; MIX_BLOCK_FRAMES * OUTPUT_CHANNELS];
         let mut raw_bytes = vec![0u8; MIX_BLOCK_FRAMES * OUTPUT_CHANNELS * 4];
         let mut idle_since: Option<Instant> = None;
@@ -764,18 +1057,36 @@ impl OutputBus {
                     idle_since = Some(Instant::now());
                 }
                 // Write a quiet frame if pipe is warm so PipeWire doesn't underrun during brief tap gap
-                if child_opt.is_some() {
+                if let Some(ref mut oc) = child_opt {
                     raw_bytes.fill(0);
-                    let write_ok = if let Some(ref mut c) = child_opt {
-                        c.stdin
-                            .as_mut()
-                            .map(|st| st.write_all(&raw_bytes).is_ok())
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    };
-                    if !write_ok {
-                        reap_output_child(&mut child_opt);
+                    if !write_audio_block(oc, &raw_bytes) {
+                        if let Some(reaped) = reap_output_child(&mut child_opt) {
+                            if reaped.is_early_failure() {
+                                failed_backends[reaped.backend.index()] = true;
+                                let next_candidates =
+                                    select_backend_order(reaped.backend, &failed_backends);
+                                if let Some(&next_b) = next_candidates.first() {
+                                    tracing::warn!(
+                                        "Soundboard: {} during idle keepalive (sink={}) — switching preference to '{}'",
+                                        reaped.describe(),
+                                        self.sink_display(),
+                                        next_b.label()
+                                    );
+                                    self.state.lock().unwrap().preferred_backend = next_b;
+                                } else {
+                                    tracing::warn!(
+                                        "Soundboard: {} during idle keepalive (sink={})",
+                                        reaped.describe(),
+                                        self.sink_display()
+                                    );
+                                }
+                            } else {
+                                tracing::debug!(
+                                    "Soundboard: warm output pipe closed while idle ({})",
+                                    reaped.describe()
+                                );
+                            }
+                        }
                     }
                 } else {
                     std::thread::sleep(block_dur);
@@ -785,18 +1096,6 @@ impl OutputBus {
 
             idle_since = None;
 
-            // Lazily spawn PipeWire / PulseAudio / ALSA output sink subprocess
-            if child_opt.is_none() {
-                child_opt = spawn_audio_output(&self.sink_name);
-                if child_opt.is_none() {
-                    tracing::warn!("Soundboard: no audio playback backend (pw-play / pacat / aplay) available");
-                    let mut g = self.state.lock().unwrap();
-                    g.voices.clear();
-                    g.worker_running = false;
-                    return;
-                }
-            }
-
             // Pack interleaved f32le bytes
             for (i, &s) in mix_f32.iter().enumerate() {
                 let b = s.to_le_bytes();
@@ -804,115 +1103,230 @@ impl OutputBus {
                 raw_bytes[off..off + 4].copy_from_slice(&b);
             }
 
-            let write_ok = if let Some(ref mut c) = child_opt {
-                c.stdin
-                    .as_mut()
-                    .map(|st| st.write_all(&raw_bytes).is_ok())
-                    .unwrap_or(false)
-            } else {
-                false
-            };
+            // Write audio block, automatically failing over across backends (pw-play -> pacat -> aplay)
+            // if a backend fails to spawn or exits immediately with an error.
+            let mut attempts = 0usize;
+            let mut wrote_block = false;
+            let mut last_failure: Option<String> = None;
 
-            if !write_ok {
-                reap_output_child(&mut child_opt);
-                // Retry once on broken pipe (e.g. PipeWire daemon restart or sink unplug)
-                child_opt = spawn_audio_output(&self.sink_name);
+            while attempts <= AudioBackend::ORDER.len() {
+                attempts += 1;
+
                 if child_opt.is_none() {
-                    std::thread::sleep(Duration::from_millis(50));
+                    let preferred = self.state.lock().unwrap().preferred_backend;
+                    match spawn_next_audio_output(&self.sink_name, preferred, &mut failed_backends)
+                    {
+                        Ok(oc) => {
+                            self.state.lock().unwrap().preferred_backend = oc.backend;
+                            child_opt = Some(oc);
+                        }
+                        Err(err) => {
+                            last_failure = Some(err);
+                            break;
+                        }
+                    }
                 }
+
+                if let Some(ref mut oc) = child_opt {
+                    if write_audio_block(oc, &raw_bytes) {
+                        // Once a backend has streamed healthily past startup, clear prior transient marks
+                        if oc.blocks_written > EARLY_EXIT_MAX_BLOCKS
+                            && oc.spawned_at.elapsed() >= EARLY_EXIT_WINDOW
+                        {
+                            failed_backends = [false; 3];
+                        }
+                        wrote_block = true;
+                        break;
+                    }
+                }
+
+                if let Some(reaped) = reap_output_child(&mut child_opt) {
+                    let desc = reaped.describe();
+                    if reaped.is_early_failure() {
+                        failed_backends[reaped.backend.index()] = true;
+                        last_failure = Some(desc.clone());
+                        let next_candidates =
+                            select_backend_order(reaped.backend, &failed_backends);
+                        if let Some(&next_b) = next_candidates.first() {
+                            tracing::warn!(
+                                "Soundboard: {} (sink={}) — falling back to '{}'",
+                                desc,
+                                self.sink_display(),
+                                next_b.label()
+                            );
+                            self.state.lock().unwrap().preferred_backend = next_b;
+                        } else {
+                            tracing::warn!(
+                                "Soundboard: {} (sink={}) — no fallback audio backends remaining",
+                                desc,
+                                self.sink_display()
+                            );
+                            break;
+                        }
+                    } else {
+                        tracing::warn!(
+                            "Soundboard: {} after {:.1}s (sink={}) — respawning",
+                            desc,
+                            reaped.elapsed.as_secs_f32(),
+                            self.sink_display()
+                        );
+                        last_failure = Some(desc);
+                    }
+                }
+            }
+
+            if !wrote_block && child_opt.is_none() {
+                let reason = last_failure.unwrap_or_else(|| {
+                    "No audio playback backend (pw-play / pacat / aplay) available".into()
+                });
+                tracing::warn!(
+                    "Soundboard: audio playback failed on sink={} ({})",
+                    self.sink_display(),
+                    reason
+                );
+                self.fail_all_voices(&format!("Audio output failed: {reason}"));
+                return;
             }
         }
     }
 }
 
-fn reap_output_child(child_opt: &mut Option<Child>) {
-    if let Some(mut c) = child_opt.take() {
-        // Close stdin first so pw-play drains its final 20ms gracefully without a pop
-        drop(c.stdin.take());
-        let deadline = Instant::now() + Duration::from_millis(250);
-        loop {
-            match c.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                _ => break,
+fn reap_output_child(child_opt: &mut Option<OutputChild>) -> Option<ReapedChild> {
+    let mut oc = child_opt.take()?;
+    // Close stdin first so pw-play / pacat drains its final 20ms gracefully without a pop
+    drop(oc.child.stdin.take());
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut status = None;
+    loop {
+        oc.drain_stderr();
+        match oc.child.try_wait() {
+            Ok(Some(st)) => {
+                status = Some(st);
+                break;
             }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => break,
         }
-        let _ = c.kill();
-        let _ = c.wait();
     }
+    if status.is_none() {
+        let _ = oc.child.kill();
+        if let Ok(st) = oc.child.wait() {
+            status = Some(st);
+        }
+    }
+    oc.drain_stderr();
+    Some(ReapedChild {
+        backend: oc.backend,
+        status,
+        elapsed: oc.spawned_at.elapsed(),
+        blocks_written: oc.blocks_written,
+        stderr: oc.stderr_summary(),
+    })
 }
 
-fn spawn_audio_output(target_sink: &str) -> Option<Child> {
+fn spawn_backend(backend: AudioBackend, target_sink: &str) -> Result<OutputChild, String> {
     let has_target = !target_sink.is_empty();
+    let sink_display = if has_target { target_sink } else { "<default>" };
 
-    // 1. Native PipeWire playback (`pw-play`) — shows as "Ballista Soundboard" in WaveController & GNOME Sound
-    let mut pw = Command::new("pw-play");
-    pw.args([
-        "--raw",
-        "--format=f32",
-        "--rate=48000",
-        "--channels=2",
-        "--latency=20ms",
-        "--media-type=Audio",
-        "--media-category=Playback",
-        "--media-role=Music",
-    ]);
-    if has_target {
-        pw.arg("--target").arg(target_sink);
+    match backend {
+        AudioBackend::PwPlay => {
+            // 1. Native PipeWire playback (`pw-play`) — shows as "Ballista Soundboard" in WaveController & GNOME Sound
+            let caps = probe_pw_play_caps();
+            let args = build_pw_play_args(target_sink, caps);
+            let mut pw = Command::new("pw-play");
+            pw.args(&args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            apply_pdeathsig(&mut pw);
+            let child = pw.spawn().map_err(|e| e.to_string())?;
+            tracing::info!(
+                "Soundboard: started audio output backend=pw-play (raw={}, properties={}, sink={})",
+                caps.supports_raw,
+                caps.supports_properties,
+                sink_display
+            );
+            Ok(OutputChild::new(AudioBackend::PwPlay, child))
+        }
+        AudioBackend::Pacat => {
+            // 2. PulseAudio / pipewire-pulse fallback (`pacat`)
+            let mut pa = Command::new("pacat");
+            pa.args([
+                "--playback",
+                "--raw",
+                "--format=float32le",
+                "--rate=48000",
+                "--channels=2",
+                "--latency-msec=25",
+            ]);
+            if has_target {
+                pa.arg(format!("--device={target_sink}"));
+            }
+            pa.env(
+                "PULSE_PROP",
+                "application.name='Ballista Soundboard' application.icon-name=io.github.oparada1988.Ballista",
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+            apply_pdeathsig(&mut pa);
+            let child = pa.spawn().map_err(|e| e.to_string())?;
+            tracing::info!(
+                "Soundboard: started audio output backend=pacat (sink={})",
+                sink_display
+            );
+            Ok(OutputChild::new(AudioBackend::Pacat, child))
+        }
+        AudioBackend::Aplay => {
+            // 3. Direct ALSA fallback (`aplay`)
+            let mut al = Command::new("aplay");
+            al.args(["-q", "-t", "raw", "-f", "FLOAT_LE", "-r", "48000", "-c", "2"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            apply_pdeathsig(&mut al);
+            let child = al.spawn().map_err(|e| e.to_string())?;
+            tracing::info!(
+                "Soundboard: started audio output backend=aplay (sink={})",
+                sink_display
+            );
+            Ok(OutputChild::new(AudioBackend::Aplay, child))
+        }
     }
-    pw.arg("-P")
-        .arg("{ node.name = \"ballista_soundboard\", application.name = \"Ballista Soundboard\", application.icon-name = \"io.github.oparada1988.Ballista\", media.name = \"Soundboard\" }")
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    apply_pdeathsig(&mut pw);
-    if let Ok(child) = pw.spawn() {
-        return Some(child);
-    }
+}
 
-    // 2. PulseAudio fallback (`pacat`)
-    let mut pa = Command::new("pacat");
-    pa.args([
-        "--playback",
-        "--raw",
-        "--format=float32le",
-        "--rate=48000",
-        "--channels=2",
-        "--latency-msec=25",
-    ]);
-    if has_target {
-        pa.arg(format!("--device={target_sink}"));
+fn spawn_next_audio_output(
+    target_sink: &str,
+    preferred: AudioBackend,
+    failed: &mut [bool; 3],
+) -> Result<OutputChild, String> {
+    let mut last_err = None;
+    for backend in select_backend_order(preferred, failed) {
+        match spawn_backend(backend, target_sink) {
+            Ok(oc) => return Ok(oc),
+            Err(err) => {
+                failed[backend.index()] = true;
+                tracing::debug!(
+                    "Soundboard: failed to spawn audio backend '{}': {}",
+                    backend.label(),
+                    err
+                );
+                last_err = Some(format!("{}: {}", backend.label(), err));
+            }
+        }
     }
-    pa.env(
-        "PULSE_PROP",
-        "application.name='Ballista Soundboard' application.icon-name=io.github.oparada1988.Ballista",
-    )
-    .stdin(Stdio::piped())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-    apply_pdeathsig(&mut pa);
-    if let Ok(child) = pa.spawn() {
-        return Some(child);
-    }
-
-    // 3. Direct ALSA fallback (`aplay`)
-    let mut al = Command::new("aplay");
-    al.args(["-q", "-t", "raw", "-f", "FLOAT_LE", "-r", "48000", "-c", "2"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    apply_pdeathsig(&mut al);
-    al.spawn().ok()
+    Err(last_err.unwrap_or_else(|| {
+        "No audio playback backend (pw-play / pacat / aplay) available".into()
+    }))
 }
 
 /// Process-global Soundboard audio engine managing per-sink real-time mixers,
 /// polyphonic overlapping voices, fades, and live playback telemetry across all Stream Decks.
 pub struct SoundboardEngine {
     buses: Mutex<HashMap<String, Arc<OutputBus>>>,
-    slot_errors: Mutex<HashMap<String, String>>,
+    slot_errors: Arc<Mutex<HashMap<String, String>>>,
     slot_generations: Mutex<HashMap<String, u64>>,
     pending_slots: Mutex<HashSet<String>>,
     next_voice_id: AtomicU64,
@@ -926,7 +1340,7 @@ impl SoundboardEngine {
             .get_or_init(|| {
                 Arc::new(Self {
                     buses: Mutex::new(HashMap::new()),
-                    slot_errors: Mutex::new(HashMap::new()),
+                    slot_errors: Arc::new(Mutex::new(HashMap::new())),
                     slot_generations: Mutex::new(HashMap::new()),
                     pending_slots: Mutex::new(HashSet::new()),
                     next_voice_id: AtomicU64::new(1),
@@ -938,7 +1352,7 @@ impl SoundboardEngine {
     fn get_or_create_bus(&self, sink: &str) -> Arc<OutputBus> {
         let mut g = self.buses.lock().unwrap();
         g.entry(sink.to_string())
-            .or_insert_with(|| OutputBus::new(sink.to_string()))
+            .or_insert_with(|| OutputBus::new(sink.to_string(), self.slot_errors.clone()))
             .clone()
     }
 

@@ -1,5 +1,10 @@
 # Changelogs
 
+## 0.2.9
+- Fixed **Core `Soundboard`** audio playback compatibility across older PipeWire versions (such as PipeWire `1.0.5` on Linux Mint 22 / Ubuntu 24.04 LTS and PipeWire `0.3.x`):
+  - **Automatic `pw-play` Capability Detection**: Probes `pw-play --help` once to detect `--raw` (introduced in PipeWire `1.4`) and `-P` (`--properties`) support, passing `--raw` only on PipeWire `>= 1.4` and omitting it on older PipeWire builds where `-` natively streams raw PCM from stdin.
+  - **Runtime Audio Backend Failover & Diagnostics**: Captures non-blocking `stderr` and detects immediate subprocess exits so failed backends automatically fall over along `pw-play` → `pacat` → `aplay` instead of silently failing, logs the active backend/target sink and any backend errors to `ballista.log`, and surfaces persistent playback errors in the Soundboard inspector.
+
 ## 0.2.8
 - Added **Drag-and-Drop Page Rearrangement** for both top-level pages and multi-page folders:
   - **Quick `Shift + Drag` & Right-Click `Rearrange Pages` Mode**: Hover the bottom `Pages:` pill and hold **`Shift`** to wake up a gentle staggered jiggle animation and drag pages directly (closing automatically when `Shift` is released), or right-click any page chip and select **`Rearrange Pages`** for persistent reordering with a **`✓ Done`** pill button and **`Esc`** exit (disabled when only 1 page exists and auto-closing on device, profile, or folder switches).

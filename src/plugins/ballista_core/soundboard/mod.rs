@@ -1043,7 +1043,8 @@ mod tests {
         StereoResampler, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE,
     };
     use crate::plugins::ballista_core::soundboard::engine::{
-        mix_voices_block, soft_clip, volume_pct_to_gain, ActiveVoice, MIX_BLOCK_FRAMES,
+        build_pw_play_args, mix_voices_block, parse_pw_play_help, select_backend_order, soft_clip,
+        volume_pct_to_gain, ActiveVoice, AudioBackend, PwPlayCaps, MIX_BLOCK_FRAMES,
     };
     use crate::plugins::ballista_core::volume::backend::AudioDeviceEntry;
     use std::collections::HashMap;
@@ -1465,5 +1466,130 @@ mod tests {
         let restored: MultiActionStep = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, step);
         assert_eq!(restored.summary(), "Soundboard: (choose audio)");
+    }
+
+    #[test]
+    fn pw_play_capability_probe_handles_old_and_new_pipewire_versions() {
+        // PipeWire >= 1.4 (e.g. 1.6.2): advertises both `-a, --raw` and `-P --properties`
+        let pw_1_6_help = "\
+pw-play [options] [<file>|-]
+  -h, --help                            Show this help
+      --latency                         Set node latency (default 100ms)
+  -P  --properties                      Set node properties
+      --format                          Sample format (default s16)
+  -a, --raw                             RAW mode
+";
+        assert_eq!(
+            parse_pw_play_help(pw_1_6_help),
+            PwPlayCaps {
+                supports_raw: true,
+                supports_properties: true,
+            }
+        );
+
+        // PipeWire 1.0.5 (Ubuntu 24.04 / Linux Mint 22): supports `-P --properties`, NO `--raw`
+        let pw_1_0_5_help = "\
+pw-play [options] [<file>|-]
+  -h, --help                            Show this help
+      --media-type                      Set media type (default Audio)
+      --latency                         Set node latency (default 100ms)
+  -P  --properties                      Set node properties
+      --rate                            Sample rate (default 48000)
+      --channels                        Number of channels (default 2)
+      --format                          Sample format (default s16)
+";
+        assert_eq!(
+            parse_pw_play_help(pw_1_0_5_help),
+            PwPlayCaps {
+                supports_raw: false,
+                supports_properties: true,
+            }
+        );
+
+        // Minimal / older PipeWire 0.3.x without `-P` or `--raw`
+        let pw_0_3_help = "\
+pw-play [options] [<file>|-]
+  -h, --help                            Show this help
+      --rate                            Sample rate (default 48000)
+      --channels                        Number of channels (default 2)
+      --format                          Sample format (default s16)
+";
+        assert_eq!(
+            parse_pw_play_help(pw_0_3_help),
+            PwPlayCaps {
+                supports_raw: false,
+                supports_properties: false,
+            }
+        );
+    }
+
+    #[test]
+    fn pw_play_arg_builder_matches_pipewire_capabilities_and_target_sink() {
+        // PipeWire >= 1.4 with default output
+        let args_new = build_pw_play_args(
+            "",
+            PwPlayCaps {
+                supports_raw: true,
+                supports_properties: true,
+            },
+        );
+        assert_eq!(args_new.first().map(String::as_str), Some("--raw"));
+        assert!(args_new.iter().any(|a| a == "-P"));
+        assert!(!args_new.iter().any(|a| a == "--target"));
+        assert_eq!(args_new.last().map(String::as_str), Some("-"));
+
+        // PipeWire 1.0.5 (Linux Mint 22 / Ubuntu 24.04) with explicit WaveController sink
+        let args_1_0 = build_pw_play_args(
+            "WaveController_sfx_Sink",
+            PwPlayCaps {
+                supports_raw: false,
+                supports_properties: true,
+            },
+        );
+        assert!(
+            !args_1_0.iter().any(|a| a == "--raw"),
+            "PipeWire < 1.4 must NOT receive --raw"
+        );
+        assert!(args_1_0.iter().any(|a| a == "--format=f32"));
+        assert!(args_1_0.iter().any(|a| a == "--rate=48000"));
+        assert!(args_1_0.iter().any(|a| a == "--channels=2"));
+        assert!(args_1_0.windows(2).any(|w| w[0] == "--target" && w[1] == "WaveController_sfx_Sink"));
+        assert!(args_1_0.iter().any(|a| a == "-P"));
+        assert_eq!(args_1_0.last().map(String::as_str), Some("-"));
+
+        // Older PipeWire without `-P`
+        let args_old = build_pw_play_args(
+            "",
+            PwPlayCaps {
+                supports_raw: false,
+                supports_properties: false,
+            },
+        );
+        assert!(!args_old.iter().any(|a| a == "--raw"));
+        assert!(!args_old.iter().any(|a| a == "-P"));
+        assert_eq!(args_old.last().map(String::as_str), Some("-"));
+    }
+
+    #[test]
+    fn audio_backend_cascade_rotates_and_skips_failed_backends() {
+        assert_eq!(
+            select_backend_order(AudioBackend::PwPlay, &[false, false, false]),
+            vec![AudioBackend::PwPlay, AudioBackend::Pacat, AudioBackend::Aplay]
+        );
+        // After pw-play fails early -> cascade starts with pacat then aplay
+        assert_eq!(
+            select_backend_order(AudioBackend::PwPlay, &[true, false, false]),
+            vec![AudioBackend::Pacat, AudioBackend::Aplay]
+        );
+        // When pacat is preferred -> rotates cleanly [pacat, aplay, pw-play]
+        assert_eq!(
+            select_backend_order(AudioBackend::Pacat, &[false, false, false]),
+            vec![AudioBackend::Pacat, AudioBackend::Aplay, AudioBackend::PwPlay]
+        );
+        // After all backends fail -> empty (terminates cascade cleanly)
+        assert_eq!(
+            select_backend_order(AudioBackend::PwPlay, &[true, true, true]),
+            Vec::<AudioBackend>::new()
+        );
     }
 }
