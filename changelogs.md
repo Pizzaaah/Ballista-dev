@@ -1,5 +1,9 @@
 # Changelogs
 
+## 0.2.13
+- Fixed **Core `Volume Control`** (`ballista.volume`) standalone **`Switch Default Device`** and **`Set Volume`** keys ignoring custom **`Slider Color`**:
+  - **Consistent Custom Ring Color Across Key Modes**: Aligned `effective_live_meter()` and `render_key_standalone()` with `config_rows()` so standalone `Set Volume` and `Switch Default Device` keys (which do not use Live Peak Meter) immediately render the selected custom `Slider Color` instead of staying stuck on VU green when `live_meter` defaults to `true`.
+
 ## 0.2.12
 - Fixed **Core `Volume Control`** (`ballista.volume`) DX Radial dial custom color arc inconsistency and hardened PipeWire audio & Stream Deck USB HID handling:
   - **Consistent Custom `Slider Color` When Live Peak Meter Is OFF**: Gated the DX Radial 2.0 s white adjustment-peek arc strictly to Live Peak Meter ON so turning a dial with Live VU OFF always renders the user's custom `Slider Color` (plus amber >100% boost), and fixed the silent-target `on_tick()` expiration transition so the 2.0 s white peek cleanly restores when Live VU is ON without requiring a deck switch.

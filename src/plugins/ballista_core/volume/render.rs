@@ -1433,7 +1433,8 @@ pub fn render_key_standalone(
 ) {
     let s = w.min(h) / 112.0;
     let custom_rgb = parse_hex(p.slider_color_hex).unwrap_or((0.0, 168.0 / 255.0, 1.0));
-    let accent = if p.live_meter {
+    let effective_vu = p.live_meter && p.key_mode == KeyMode::MuteToggle;
+    let accent = if effective_vu {
         (61.0 / 255.0, 179.0 / 255.0, 86.0 / 255.0)
     } else {
         custom_rgb
@@ -1503,14 +1504,14 @@ pub fn render_key_standalone(
     };
     let frac = (display_vol.clamp(0, p.max_pct) as f64) / max_f;
     if !p.muted && frac > 0.005 {
-        let arc_rgb = if p.live_meter && p.peak > 0.02 {
+        let arc_rgb = if effective_vu && p.peak > 0.02 {
             vu_rgb((p.peak as f64).min(frac))
         } else if display_vol > 100 {
             (245.0 / 255.0, 158.0 / 255.0, 11.0 / 255.0)
         } else {
             accent
         };
-        let fill_frac = if p.live_meter && p.key_mode == KeyMode::MuteToggle && p.peak > 0.02 {
+        let fill_frac = if effective_vu && p.peak > 0.02 {
             (p.peak as f64).min(frac)
         } else {
             frac

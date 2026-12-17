@@ -691,6 +691,12 @@ impl VolumeControlAction {
     }
 
     fn effective_live_meter(&self) -> bool {
+        if self.surface == SlotSurface::Key
+            && self.stitched.is_none()
+            && matches!(self.key_mode, KeyMode::SetVolume | KeyMode::SwitchDevice)
+        {
+            return false;
+        }
         let base = self
             .stitched
             .as_ref()
@@ -3129,5 +3135,87 @@ mod tests {
                 ..
             } if target_id == "source_b"
         )));
+    }
+
+    #[test]
+    fn standalone_switch_device_and_set_volume_keys_honor_custom_slider_color_when_live_meter_default_on() {
+        // 1. Default-initialized key (live_meter omitted -> defaults to true) switched directly to
+        //    SwitchDevice or SetVolume must report effective_live_meter() == false.
+        let mut key = VolumeControlAction::new();
+        let mut settings = HashMap::from([
+            ("target_kind".into(), json!("sink")),
+            ("target_id".into(), json!("alsa_output.wave_xlr")),
+            ("slider_color".into(), json!("#e66100")),
+        ]);
+        {
+            let ctx = ActionContext::with_decks("key_7", &mut settings, &[], "Default", 0, 1, 80, "dev-plus", &[]);
+            key.sync_from_settings(&ctx);
+        }
+        assert!(key.live_meter, "fresh key defaults live_meter=true");
+        assert!(key.effective_live_meter(), "MuteToggle key supports Live VU");
+
+        for mode_str in ["switch_device", "set_volume"] {
+            settings.insert("key_mode".into(), json!(mode_str));
+            let ctx = ActionContext::with_decks("key_7", &mut settings, &[], "Default", 0, 1, 80, "dev-plus", &[]);
+            key.sync_from_settings(&ctx);
+            assert!(
+                !key.effective_live_meter(),
+                "standalone key in mode '{mode_str}' must not use Live VU even when live_meter=true"
+            );
+        }
+
+        // 2. render_key_standalone must paint custom Slider Color (#e66100 -> 230, 97, 0) for
+        //    SwitchDevice & SetVolume even if live_meter=true is passed, while MuteToggle keeps VU green.
+        let sample_key_arc_rgb = |mode: KeyMode, live_meter: bool, hex: &str| -> (u8, u8, u8) {
+            let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 112, 112).unwrap();
+            {
+                let cr = cairo::Context::new(&surf).unwrap();
+                render_key_standalone(
+                    &cr,
+                    112.0,
+                    112.0,
+                    &StandaloneKeyVisualParams {
+                        key_mode: mode,
+                        target_kind: TargetKind::Sink,
+                        title: "Elgato Wave XLR",
+                        node_name: "alsa_output.wave_xlr",
+                        custom_icon_path: "",
+                        desktop_icon_name: None,
+                        volume_pct: 100,
+                        preset_pct: 50,
+                        max_pct: 100,
+                        muted: false,
+                        use_db: false,
+                        live_meter,
+                        peak: 0.0,
+                        slider_color_hex: hex,
+                        dual_enabled: false,
+                        active_slot: 1,
+                    },
+                );
+            }
+            let stride = surf.stride() as usize;
+            let data = surf.data().unwrap();
+            // Sample midpoint along the 145°..270° section of the arc at 200° (cx=56, cy=59.36, r=28)
+            let rad = 200.0f64.to_radians();
+            let x = (56.0 + 28.0 * rad.cos()).round() as usize;
+            let y = (59.36 + 28.0 * rad.sin()).round() as usize;
+            let off = y * stride + x * 4;
+            (data[off + 2], data[off + 1], data[off])
+        };
+
+        for mode in [KeyMode::SwitchDevice, KeyMode::SetVolume] {
+            let (r, g, b) = sample_key_arc_rgb(mode, true, "#e66100");
+            assert!(
+                (r as i16 - 230).abs() <= 2 && (g as i16 - 97).abs() <= 2 && (b as i16).abs() <= 2,
+                "{mode:?} must render custom Slider Color #e66100 even with live_meter=true, got ({r}, {g}, {b})"
+            );
+        }
+
+        let (mr, mg, mb) = sample_key_arc_rgb(KeyMode::MuteToggle, true, "#e66100");
+        assert!(
+            (mr as i16 - 61).abs() <= 2 && (mg as i16 - 179).abs() <= 2 && (mb as i16 - 86).abs() <= 2,
+            "MuteToggle with live_meter=true must preserve VU green accent, got ({mr}, {mg}, {mb})"
+        );
     }
 }
