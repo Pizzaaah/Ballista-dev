@@ -866,6 +866,9 @@ impl VolumeControlAction {
         if !self.has_custom_color {
             self.slider_color = default_slider_color(self.surface, self.stitched.is_some()).to_string();
         }
+        if !self.effective_live_meter() {
+            self.vu.last_adjust_at = None;
+        }
         self.refresh_status_and_meter();
     }
 
@@ -955,7 +958,11 @@ impl VolumeControlAction {
         let next = (current + delta).clamp(0, max_pct);
         let now = Instant::now();
         self.cached_status.volume_pct = next;
-        self.vu.mark_adjusted(now);
+        if self.effective_live_meter() {
+            self.vu.mark_adjusted(now);
+        } else {
+            self.vu.last_adjust_at = None;
+        }
         self.pending_settle_flush_at = Some(now + Duration::from_millis(45));
         if self.registered_key.is_some() {
             slider_registry().touch();
@@ -1096,7 +1103,9 @@ impl BallistaAction for VolumeControlAction {
                 let max_pct = self.effective_max_pct();
                 let target_v = self.preset_pct.clamp(0, max_pct);
                 self.cached_status.volume_pct = target_v;
-                self.vu.mark_adjusted(Instant::now());
+                if self.effective_live_meter() {
+                    self.vu.mark_adjusted(Instant::now());
+                }
                 self.service.set_volume(kind, &tid, target_v, max_pct);
                 self.last_audio_ver = self.service.version();
                 ctx.mark_dirty();
@@ -1156,7 +1165,7 @@ impl BallistaAction for VolumeControlAction {
             || slider_sync_due
             || flashing
             || self.pending_settle_flush_at.is_some()
-            || self.vu.is_adjusting(now)
+            || (self.effective_live_meter() && self.vu.last_adjust_at.is_some())
         {
             Some(Duration::from_millis(16))
         } else if live_peak_nonzero || self.vu.is_active(now) {
@@ -1259,7 +1268,7 @@ impl BallistaAction for VolumeControlAction {
         let prev_l = self.vu.peak_l;
         let prev_r = self.vu.peak_r;
         let prev_h = self.vu.peak_hold;
-        let was_adj = self.vu.is_adjusting(now);
+        let had_adjust_peek = self.vu.last_adjust_at.is_some();
 
         self.vu.step(
             raw_peak,
@@ -1268,14 +1277,14 @@ impl BallistaAction for VolumeControlAction {
             now,
         );
 
-        let now_adj = self.vu.is_adjusting(now);
+        let has_adjust_peek = self.vu.last_adjust_at.is_some();
         if (self.vu.peak_l - prev_l).abs() > 0.008
             || (self.vu.peak_r - prev_r).abs() > 0.008
             || (self.vu.peak_hold - prev_h).abs() > 0.008
             || (self.vu.peak_l == 0.0 && prev_l > 0.0)
             || (self.vu.peak_r == 0.0 && prev_r > 0.0)
             || (self.vu.peak_hold == 0.0 && prev_h > 0.0)
-            || was_adj != now_adj
+            || had_adjust_peek != has_adjust_peek
         {
             dirty = true;
         }
@@ -1944,7 +1953,7 @@ impl BallistaAction for VolumeControlAction {
                     peak_l: self.vu.peak_l,
                     peak_r: self.vu.peak_r,
                     peak_hold: self.vu.peak_hold,
-                    is_adjusting: self.vu.is_adjusting(now),
+                    is_adjusting: live_meter && self.vu.is_adjusting(now),
                     slider_color_hex: slider_color,
                     is_default: self.cached_status.is_default,
                     dual_enabled: self.dual_enabled,
@@ -2882,5 +2891,243 @@ mod tests {
             let img = image::RgbaImage::from_raw(sw as u32, sh as u32, rgba).unwrap();
             img.save(&out_path).unwrap();
         }
+    }
+
+    #[test]
+    fn dx_dial_custom_color_is_consistent_when_live_vu_off_and_peek_expires_cleanly_when_on() {
+        // 1. DX Radial with Live VU OFF must ALWAYS paint the custom Slider Color — even if
+        //    `is_adjusting` is true (never flashing white or hiding custom colors).
+        let sample_arc_rgb = |live_meter: bool, is_adjusting: bool, hex: &str| -> (u8, u8, u8) {
+            let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 200, 100).unwrap();
+            {
+                let cr = cairo::Context::new(&surf).unwrap();
+                render_dial(
+                    &cr,
+                    200.0,
+                    100.0,
+                    &DialVisualParams {
+                        style: DialStyle::Dx,
+                        target_kind: TargetKind::Sink,
+                        title: "Speakers",
+                        subtitle: "Output",
+                        node_name: "alsa_output.speakers",
+                        custom_icon_path: "",
+                        desktop_icon_name: None,
+                        volume_pct: 80,
+                        max_pct: 100,
+                        muted: false,
+                        use_db: false,
+                        live_meter,
+                        peak_l: 0.0,
+                        peak_r: 0.0,
+                        peak_hold: 0.0,
+                        is_adjusting,
+                        slider_color_hex: hex,
+                        is_default: false,
+                        dual_enabled: false,
+                        active_slot: 1,
+                        flash_text: None,
+                    },
+                );
+            }
+            let stride = surf.stride() as usize;
+            let data = surf.data().unwrap();
+            // Sample midpoint along the 210°..306° (80%) arc at 250° (cx=70, cy=104, r_arc=47.5)
+            let rad = 250.0f64.to_radians();
+            let x = (70.0 + 47.5 * rad.cos()).round() as usize;
+            let y = (104.0 + 47.5 * rad.sin()).round() as usize;
+            let off = y * stride + x * 4;
+            // ARgb32 little-endian = BGRA
+            (data[off + 2], data[off + 1], data[off])
+        };
+
+        // Live VU OFF + adjusting -> must still render custom #dc8add (220, 138, 221), NOT white!
+        let (r, g, b) = sample_arc_rgb(false, true, "#dc8add");
+        assert!(
+            (r as i16 - 220).abs() <= 2 && (g as i16 - 138).abs() <= 2 && (b as i16 - 221).abs() <= 2,
+            "DX Radial with live_meter=false must keep custom color #dc8add during adjust, got ({r}, {g}, {b})"
+        );
+
+        // Live VU ON + adjusting -> must render crisp white volume-peek arc (255, 255, 255)
+        let (wr, wg, wb) = sample_arc_rgb(true, true, "#dc8add");
+        assert!(
+            wr >= 250 && wg >= 250 && wb >= 250,
+            "DX Radial with live_meter=true & is_adjusting=true must render white peek, got ({wr}, {wg}, {wb})"
+        );
+
+        // 2. Live VU OFF dial rotation must not arm `last_adjust_at` at all
+        let mut dial = VolumeControlAction::new();
+        let mut settings = HashMap::from([
+            ("target_kind".into(), json!("sink")),
+            ("target_id".into(), json!("alsa_output.test_sink")),
+            ("live_meter".into(), json!(false)),
+            ("slider_color".into(), json!("#dc8add")),
+        ]);
+        {
+            let ctx = ActionContext::with_decks("dial_3", &mut settings, &[], "Default", 0, 1, 80, "dev-plus", &[]);
+            dial.sync_from_settings(&ctx);
+        }
+        {
+            let mut ctx = ActionContext::with_decks("dial_3", &mut settings, &[], "Default", 0, 1, 80, "dev-plus", &[]);
+            dial.adjust_volume_by(-5, &mut ctx);
+        }
+        assert!(
+            dial.vu.last_adjust_at.is_none(),
+            "adjust_volume_by must not arm white peek when live_meter is OFF"
+        );
+
+        // 3. Live VU ON on a silent target: once 2.0s elapse, `on_tick()` must clear
+        //    `last_adjust_at` and emit `HostCommand::DirtyVisual` exactly once.
+        settings.insert("live_meter".into(), json!(true));
+        {
+            let ctx = ActionContext::with_decks("dial_3", &mut settings, &[], "Default", 0, 1, 80, "dev-plus", &[]);
+            dial.sync_from_settings(&ctx);
+        }
+        dial.pending_settle_flush_at = None;
+        dial.vu.last_adjust_at = Some(Instant::now() - Duration::from_millis(2100));
+        assert_eq!(
+            dial.tick_interval(),
+            Some(Duration::from_millis(16)),
+            "fast tick must stay armed until on_tick() flushes the expired 2.0s peek"
+        );
+        {
+            let mut ctx = ActionContext::with_decks("dial_3", &mut settings, &[], "Default", 0, 1, 80, "dev-plus", &[]);
+            dial.on_tick(&mut ctx);
+            assert!(dial.vu.last_adjust_at.is_none(), "expired peek must clear last_adjust_at");
+            assert!(
+                ctx.commands.iter().any(|c| matches!(c, HostCommand::DirtyVisual)),
+                "expiring 2.0s peek on silent Live VU target must emit DirtyVisual"
+            );
+        }
+        // Subsequent idle tick must not re-emit DirtyVisual
+        {
+            let mut ctx = ActionContext::with_decks("dial_3", &mut settings, &[], "Default", 0, 1, 80, "dev-plus", &[]);
+            dial.on_tick(&mut ctx);
+            assert!(
+                !ctx.commands.iter().any(|c| matches!(c, HostCommand::DirtyVisual)),
+                "post-expiration idle tick must not emit redundant DirtyVisual"
+            );
+        }
+    }
+
+    #[test]
+    fn pw_parser_honors_soft_mute_and_preserves_fields_on_partial_props_updates() {
+        let mut parser = PwGraphParser::default();
+        // Initial node with volume=80% (0.512 cubic), mute=false, softMute=true (common on Easy Effects / software sinks)
+        assert!(parser.apply_batch(&[json!({
+            "id": 77,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+                "props": {
+                    "media.class": "Audio/Source/Virtual",
+                    "node.name": "easyeffects_source",
+                    "node.description": "Easy Effects Source"
+                },
+                "params": {
+                    "Props": [{ "mute": false, "softMute": true, "channelVolumes": [0.512, 0.512] }]
+                }
+            }
+        })]));
+        let s1 = parser.snapshot(1);
+        assert_eq!(s1.sources.len(), 1);
+        assert_eq!(s1.sources[0].volume_pct, 80);
+        assert!(
+            s1.sources[0].muted,
+            "mute=false paired with softMute=true must resolve as muted"
+        );
+
+        // Partial Props update containing only `softMute: false` must unmute WITHOUT clobbering volume back to 100%
+        assert!(parser.apply_batch(&[json!({
+            "id": 77,
+            "info": {
+                "params": {
+                    "Props": [{ "softMute": false }]
+                }
+            }
+        })]));
+        let s2 = parser.snapshot(2);
+        assert_eq!(s2.sources[0].volume_pct, 80);
+        assert!(!s2.sources[0].muted);
+
+        // Partial Props update containing only `channelVolumes` while muted must preserve `muted = true`
+        assert!(parser.apply_batch(&[json!({
+            "id": 77,
+            "info": {
+                "params": {
+                    "Props": [{ "mute": true }]
+                }
+            }
+        })]));
+        assert!(parser.apply_batch(&[json!({
+            "id": 77,
+            "info": {
+                "params": {
+                    "Props": [{ "channelVolumes": [0.125, 0.125] }]
+                }
+            }
+        })]));
+        let s3 = parser.snapshot(3);
+        assert_eq!(s3.sources[0].volume_pct, 50);
+        assert!(
+            s3.sources[0].muted,
+            "volume-only partial Props update must preserve muted=true"
+        );
+    }
+
+    #[test]
+    fn cmd_queue_coalesces_rapid_mute_toggles_per_target_latest_wins() {
+        use backend::{CmdQueueState, PendingCmd};
+
+        let mut q = CmdQueueState::default();
+        assert!(q.is_empty());
+
+        // Simulate 3 rapid taps on Sink A (true -> false -> true) + 1 tap on Source B (false)
+        for m in [true, false, true] {
+            q.push_mute(
+                TargetKind::Sink,
+                "sink_a".into(),
+                PendingCmd::SetMute {
+                    kind: TargetKind::Sink,
+                    target_id: "sink_a".into(),
+                    node_ids: vec![42],
+                    mute: Some(m),
+                    allow_default_fallback: false,
+                },
+            );
+        }
+        q.push_mute(
+            TargetKind::Source,
+            "source_b".into(),
+            PendingCmd::SetMute {
+                kind: TargetKind::Source,
+                target_id: "source_b".into(),
+                node_ids: vec![84],
+                mute: Some(false),
+                allow_default_fallback: false,
+            },
+        );
+        assert!(!q.is_empty());
+
+        let drained = q.drain_batch();
+        assert!(q.is_empty());
+        assert_eq!(drained.len(), 2, "rapid taps on same target must coalesce to 1 latest command");
+        assert!(drained.iter().any(|c| matches!(
+            c,
+            PendingCmd::SetMute {
+                kind: TargetKind::Sink,
+                target_id,
+                mute: Some(true),
+                ..
+            } if target_id == "sink_a"
+        )));
+        assert!(drained.iter().any(|c| matches!(
+            c,
+            PendingCmd::SetMute {
+                kind: TargetKind::Source,
+                target_id,
+                mute: Some(false),
+                ..
+            } if target_id == "source_b"
+        )));
     }
 }

@@ -829,13 +829,13 @@ fn render_dial_dx(cr: &cairo::Context, w: f64, h: f64, p: &DialVisualParams<'_>)
     cr.set_line_width(1.3 * s);
     let _ = cr.stroke();
 
-    // 6. Active curved arc (2.0s white peek OR live VU gradient OR custom Slider Color)
+    // 6. Active curved arc (Live VU: 2.0s white peek or VU gradient; Static: custom Slider Color)
     let vol_frac = (p.volume_pct.clamp(0, p.max_pct) as f64) / max_f;
     let unity_frac = (100.0 / max_f).min(1.0);
     if !p.muted && vol_frac > 0.004 {
         cr.set_line_width(arc_w);
         cr.set_line_cap(cairo::LineCap::Round);
-        if p.is_adjusting {
+        if p.live_meter && p.is_adjusting {
             cr.set_source_rgb(1.0, 1.0, 1.0);
             cr.new_path();
             cr.arc(

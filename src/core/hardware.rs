@@ -335,6 +335,12 @@ struct PendingSyncWork {
     stopped: bool,
 }
 
+/// Matches Stream Deck + / + XL / Studio `EP 0x81 IN` `wMaxPacketSize` (512 bytes).
+const HID_INPUT_REPORT_BUF_LEN: usize = 512;
+/// Upper bound on non-blocking reads drained right after opening a HID handle so a stuck
+/// or chattering endpoint can never stall device initialization.
+const MAX_STALE_HID_DRAIN_READS: usize = 64;
+
 pub trait DeckDevice: Send + Sync {
     /// Atomically transmits all packets belonging to a single multi-packet transfer
     /// (e.g., all 1024-byte chunks of one key or touchscreen JPEG) while holding the
@@ -1003,16 +1009,44 @@ impl HardwareManager {
 
         // Match python-elgato-streamdeck LibUSBHIDAPI: always use non-blocking reads so the
         // input polling thread never holds the device mutex while waiting for USB reports!
-        if let Err(e) = dev.set_blocking_mode(false) {
-            tracing::warn!("Could not set non-blocking mode on {}: {e}", path_str);
-        }
+        let nonblocking_ok = match dev.set_blocking_mode(false) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("Could not set non-blocking mode on {}: {e}", path_str);
+                false
+            }
+        };
 
         let arc: Arc<dyn DeckDevice> = Arc::new(Mutex::new(dev));
+        if nonblocking_ok {
+            Self::drain_stale_input_reports(arc.as_ref(), &path_str);
+        }
         self.open_handles
             .lock()
             .unwrap()
             .insert(dev_path.to_path_buf(), arc.clone());
         Ok(arc)
+    }
+
+    /// Discards any stale buffered input reports lingering on a newly opened non-blocking HID
+    /// handle so old pre-open button/touch events cannot replay on startup or USB recovery.
+    fn drain_stale_input_reports(dev: &dyn DeckDevice, dev_label: &str) -> usize {
+        let mut buf = [0u8; HID_INPUT_REPORT_BUF_LEN];
+        let mut drained = 0usize;
+        for _ in 0..MAX_STALE_HID_DRAIN_READS {
+            match dev.read_input_report(&mut buf) {
+                Ok(n) if n > 0 => drained += 1,
+                _ => break,
+            }
+        }
+        if drained > 0 {
+            tracing::debug!(
+                "Drained {} stale HID input report(s) on {}",
+                drained,
+                dev_label
+            );
+        }
+        drained
     }
 
     fn lookup_kind(&self, dev_path: &Path) -> DeviceKind {
@@ -5537,7 +5571,7 @@ impl HardwareManager {
             let mut prev_keys = vec![false; key_count];
             let mut prev_touch_keys = vec![false; touch_key_count];
             let mut prev_dial_press = vec![false; dial_count];
-            let mut buf = [0u8; 128];
+            let mut buf = [0u8; HID_INPUT_REPORT_BUF_LEN];
             let mut consecutive_errors: u32 = 0;
 
             tracing::info!(
@@ -5653,6 +5687,22 @@ impl HardwareManager {
                                 let event_type = buf[4];
                                 let x = u16::from_le_bytes([buf[6], buf[7]]);
                                 let y = u16::from_le_bytes([buf[8], buf[9]]);
+                                if tracing::enabled!(tracing::Level::DEBUG) {
+                                    let raw_hex: String = buf[..n.min(16)]
+                                        .iter()
+                                        .map(|b| format!("{b:02x}"))
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
+                                    tracing::debug!(
+                                        "HID touch report [{}] len={} type=0x{:02x} x={} y={} raw=[{}]",
+                                        kind.name(),
+                                        n,
+                                        event_type,
+                                        x,
+                                        y,
+                                        raw_hex
+                                    );
+                                }
                                 if event_type == 0x03 && n >= 14 {
                                     let x_out = u16::from_le_bytes([buf[10], buf[11]]);
                                     if x_out > x + 50 {
@@ -6592,5 +6642,55 @@ mod tests {
         .expect("composite over custom bg");
         assert_eq!(over_bg.get_pixel(2, 2).0, [80, 20, 40]);
         assert_eq!(over_bg.get_pixel(3, 3).0, [255, 255, 255]);
+    }
+
+    #[test]
+    fn drain_stale_input_reports_uses_512_byte_buffer_and_respects_bound() {
+        struct MockReadDeck {
+            remaining: Mutex<usize>,
+            seen_buf_len: Mutex<usize>,
+        }
+        impl DeckDevice for MockReadDeck {
+            fn write_packets(&self, _packets: &[Vec<u8>]) -> Result<(), String> {
+                Ok(())
+            }
+            fn send_feature_report(&self, _data: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+            fn read_input_report(&self, buf: &mut [u8]) -> Result<usize, String> {
+                *self.seen_buf_len.lock().unwrap() = buf.len();
+                let mut rem = self.remaining.lock().unwrap();
+                if *rem > 0 {
+                    *rem -= 1;
+                    buf[0] = 0x01;
+                    Ok(14)
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+
+        // Drains exact count when fewer than MAX_STALE_HID_DRAIN_READS reports are pending
+        let deck_small = MockReadDeck {
+            remaining: Mutex::new(3),
+            seen_buf_len: Mutex::new(0),
+        };
+        assert_eq!(
+            HardwareManager::drain_stale_input_reports(&deck_small, "mock-small"),
+            3
+        );
+        assert_eq!(*deck_small.seen_buf_len.lock().unwrap(), 512);
+        assert_eq!(*deck_small.remaining.lock().unwrap(), 0);
+
+        // Caps at MAX_STALE_HID_DRAIN_READS so a chattering endpoint cannot stall open
+        let deck_flood = MockReadDeck {
+            remaining: Mutex::new(200),
+            seen_buf_len: Mutex::new(0),
+        };
+        assert_eq!(
+            HardwareManager::drain_stale_input_reports(&deck_flood, "mock-flood"),
+            MAX_STALE_HID_DRAIN_READS
+        );
+        assert_eq!(*deck_flood.remaining.lock().unwrap(), 200 - MAX_STALE_HID_DRAIN_READS);
     }
 }

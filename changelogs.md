@@ -1,5 +1,11 @@
 # Changelogs
 
+## 0.2.12
+- Fixed **Core `Volume Control`** (`ballista.volume`) DX Radial dial custom color arc inconsistency and hardened PipeWire audio & Stream Deck USB HID handling:
+  - **Consistent Custom `Slider Color` When Live Peak Meter Is OFF**: Gated the DX Radial 2.0 s white adjustment-peek arc strictly to Live Peak Meter ON so turning a dial with Live VU OFF always renders the user's custom `Slider Color` (plus amber >100% boost), and fixed the silent-target `on_tick()` expiration transition so the 2.0 s white peek cleanly restores when Live VU is ON without requiring a deck switch.
+  - **PipeWire `softMute`, Partial `Props` Preservation & Coalesced Mute Commands**: Updated `PwGraphParser` to honor `mute || softMute` and preserve unchanged volume/mute fields across partial PipeWire `Props`/`Route` updates, coalesced `PendingCmd::SetMute` latest-wins per `(kind, target_id)` to prevent rapid tap echoes, and added `wpctl`/`pactl` failure diagnostics to `ballista.log`.
+  - **USB HID Input Buffer & Startup Drain Hardening**: Increased the HID listener read buffer to `512` bytes (matching Stream Deck + / + XL / Studio `EP 0x81 IN` `wMaxPacketSize`), added a bounded non-blocking stale-report drain on device open, and added `DEBUG`-gated raw HID touch-report hex logging.
+
 ## 0.2.11
 - Improved simultaneous 3-slot (`Top`, `Center`, `Bottom`) and multi-state plugin label support:
   - **Auto-Reveal on Icon-Backed Actions & User Eye-Hide Protection**: Non-empty plugin `set_label` calls on normal (`show_labels: true`) actions with default icon assets now automatically reveal that label slot (dropping stale hidden fallback titles), while explicit Inspector eye (`👁`) hides persist via `user_visibility_override` so future plugin updates never re-show labels the user hid.

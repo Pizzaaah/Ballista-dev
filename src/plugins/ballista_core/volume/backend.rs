@@ -290,7 +290,10 @@ fn is_internal_plumbing_node(node_name: &str, app_name: &str) -> bool {
         || app_lower == "org.pulseaudio.pavucontrol"
 }
 
-fn extract_props_volume(props_list: &[Value]) -> Option<(i32, bool)> {
+fn extract_props_volume(
+    props_list: &[Value],
+    prev: Option<(i32, bool)>,
+) -> Option<(i32, bool)> {
     for entry in props_list {
         let Some(obj) = entry.as_object() else {
             continue;
@@ -298,16 +301,19 @@ fn extract_props_volume(props_list: &[Value]) -> Option<(i32, bool)> {
         let has_ch = obj.contains_key("channelVolumes");
         let has_vol = obj.contains_key("volume");
         let has_mute = obj.contains_key("mute");
-        if !has_ch && !has_vol && !has_mute {
+        let has_soft_mute = obj.contains_key("softMute");
+        if !has_ch && !has_vol && !has_mute && !has_soft_mute {
             continue;
         }
-        let muted = obj
-            .get("mute")
-            .and_then(|v| v.as_bool())
-            .or_else(|| obj.get("softMute").and_then(|v| v.as_bool()))
-            .unwrap_or(false);
+        let mute_val = obj.get("mute").and_then(|v| v.as_bool());
+        let soft_mute_val = obj.get("softMute").and_then(|v| v.as_bool());
+        let muted = if mute_val.is_some() || soft_mute_val.is_some() {
+            mute_val.unwrap_or(false) || soft_mute_val.unwrap_or(false)
+        } else {
+            prev.map(|p| p.1).unwrap_or(false)
+        };
 
-        let linear = obj
+        let parsed_vol = obj
             .get("channelVolumes")
             .and_then(|v| v.as_array())
             .and_then(|arr| {
@@ -319,9 +325,11 @@ fn extract_props_volume(props_list: &[Value]) -> Option<(i32, bool)> {
                 }
             })
             .or_else(|| obj.get("volume").and_then(|v| v.as_f64()))
-            .unwrap_or(1.0);
+            .map(linear_to_pct);
 
-        return Some((linear_to_pct(linear), muted));
+        let vol_pct = parsed_vol.unwrap_or_else(|| prev.map(|p| p.0).unwrap_or(100));
+
+        return Some((vol_pct, muted));
     }
     None
 }
@@ -435,12 +443,13 @@ impl PwGraphParser {
                             .unwrap_or("Output");
                         let is_input = dir.eq_ignore_ascii_case("input");
                         if let Some(rprops) = route.get("props") {
+                            let key = (id, route_dev, is_input);
+                            let prev_tuple =
+                                self.device_routes.get(&key).map(|p| (p.volume_pct, p.muted));
                             if let Some((vol_pct, muted)) =
-                                extract_props_volume(std::slice::from_ref(rprops))
+                                extract_props_volume(std::slice::from_ref(rprops), prev_tuple)
                             {
-                                let key = (id, route_dev, is_input);
-                                let prev = self.device_routes.get(&key);
-                                if prev.map(|p| (p.volume_pct, p.muted)) != Some((vol_pct, muted)) {
+                                if prev_tuple != Some((vol_pct, muted)) {
                                     self.device_routes.insert(key, RouteVol { volume_pct: vol_pct, muted });
                                     changed = true;
                                 }
@@ -515,12 +524,13 @@ impl PwGraphParser {
                 .and_then(val_to_u32)
                 .or_else(|| existing.as_ref().and_then(|e| e.card_profile_device));
 
+            let prev_tuple = existing.as_ref().map(|e| (e.volume_pct, e.muted));
             let (volume_pct, muted) = info
                 .get("params")
                 .and_then(|p| p.get("Props"))
                 .and_then(|v| v.as_array())
-                .and_then(|arr| extract_props_volume(arr))
-                .or_else(|| existing.as_ref().map(|e| (e.volume_pct, e.muted)))
+                .and_then(|arr| extract_props_volume(arr, prev_tuple))
+                .or(prev_tuple)
                 .unwrap_or((100, false));
 
             let new_state = PwNodeState {
@@ -870,8 +880,8 @@ pub fn resolve_target_in_snapshot(
     }
 }
 
-#[derive(Debug, Clone)]
-enum PendingCmd {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PendingCmd {
     SetVolume {
         kind: TargetKind,
         target_id: String,
@@ -974,10 +984,37 @@ impl SharedState {
     }
 }
 
-struct CmdQueueState {
+#[derive(Default)]
+pub(crate) struct CmdQueueState {
     /// Coalesced latest volume command per `(kind, target_id)` so rapid dial spins never backlog.
     volume_coalesced: HashMap<(TargetKind, String), PendingCmd>,
+    /// Coalesced latest mute command per `(kind, target_id)` so rapid mute taps never replay stale echoes.
+    mute_coalesced: HashMap<(TargetKind, String), PendingCmd>,
     immediate: Vec<PendingCmd>,
+}
+
+impl CmdQueueState {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.immediate.is_empty()
+            && self.volume_coalesced.is_empty()
+            && self.mute_coalesced.is_empty()
+    }
+
+    pub(crate) fn push_mute(&mut self, kind: TargetKind, target_id: String, cmd: PendingCmd) {
+        self.mute_coalesced.insert((kind, target_id), cmd);
+    }
+
+    pub(crate) fn drain_batch(&mut self) -> Vec<PendingCmd> {
+        let mut batch = Vec::new();
+        batch.append(&mut self.immediate);
+        for (_, mcmd) in self.mute_coalesced.drain() {
+            batch.push(mcmd);
+        }
+        for (_, vcmd) in self.volume_coalesced.drain() {
+            batch.push(vcmd);
+        }
+        batch
+    }
 }
 
 /// Shared lazy singleton PipeWire/WirePlumber audio monitor & control dispatcher.
@@ -1005,10 +1042,7 @@ impl PipeWireAudioService {
                     optimistic_mutes: HashMap::new(),
                 }));
                 let cv = Arc::new(Condvar::new());
-                let cmd_q = Arc::new(Mutex::new(CmdQueueState {
-                    volume_coalesced: HashMap::new(),
-                    immediate: Vec::new(),
-                }));
+                let cmd_q = Arc::new(Mutex::new(CmdQueueState::default()));
                 let cmd_cv = Arc::new(Condvar::new());
                 let last_activity_ms = Arc::new(AtomicU64::new(0));
 
@@ -1242,13 +1276,17 @@ impl PipeWireAudioService {
         self.mark_activity();
 
         let mut q = self.cmd_q.lock().unwrap();
-        q.immediate.push(PendingCmd::SetMute {
+        q.push_mute(
             kind,
-            target_id: target_id.to_string(),
-            node_ids: status.node_ids,
-            mute: Some(new_mute),
-            allow_default_fallback,
-        });
+            target_id.to_string(),
+            PendingCmd::SetMute {
+                kind,
+                target_id: target_id.to_string(),
+                node_ids: status.node_ids,
+                mute: Some(new_mute),
+                allow_default_fallback,
+            },
+        );
         self.cmd_cv.notify_one();
     }
 
@@ -1572,15 +1610,10 @@ fn command_worker_loop(
     loop {
         let cmds: Vec<PendingCmd> = {
             let mut q = cmd_q.lock().unwrap();
-            while q.immediate.is_empty() && q.volume_coalesced.is_empty() {
+            while q.is_empty() {
                 q = cmd_cv.wait(q).unwrap();
             }
-            let mut batch = Vec::new();
-            batch.append(&mut q.immediate);
-            for (_, vcmd) in q.volume_coalesced.drain() {
-                batch.push(vcmd);
-            }
-            batch
+            q.drain_batch()
         };
 
         for cmd in cmds {
@@ -1595,8 +1628,30 @@ fn run_quiet(program: &str, args: &[&str]) -> bool {
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd.status().map(|s| s.success()).unwrap_or(false)
+        .stderr(Stdio::piped());
+    match cmd.output() {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            tracing::debug!(
+                "Volume backend command failed: {} {} (status={:?}, stderr={:?})",
+                program,
+                args.join(" "),
+                out.status.code(),
+                stderr.trim()
+            );
+            false
+        }
+        Err(e) => {
+            tracing::debug!(
+                "Volume backend command failed to spawn: {} {} ({})",
+                program,
+                args.join(" "),
+                e
+            );
+            false
+        }
+    }
 }
 
 fn execute_pending_cmd(cmd: PendingCmd) {
@@ -1637,6 +1692,7 @@ fn execute_pending_cmd(cmd: PendingCmd) {
 
             if !ok {
                 let pct_s = format!("{vol_pct}%");
+                let mut fallback_ok = false;
                 match kind {
                     TargetKind::Sink => {
                         let is_def = is_default_token(TargetKind::Sink, &target_id);
@@ -1644,7 +1700,7 @@ fn execute_pending_cmd(cmd: PendingCmd) {
                             return;
                         }
                         let t = if is_def { "@DEFAULT_SINK@" } else { &target_id };
-                        let _ = run_quiet("pactl", &["set-sink-volume", t, &pct_s]);
+                        fallback_ok = run_quiet("pactl", &["set-sink-volume", t, &pct_s]);
                     }
                     TargetKind::Source => {
                         let is_def = is_default_token(TargetKind::Source, &target_id);
@@ -1652,14 +1708,25 @@ fn execute_pending_cmd(cmd: PendingCmd) {
                             return;
                         }
                         let t = if is_def { "@DEFAULT_SOURCE@" } else { &target_id };
-                        let _ = run_quiet("pactl", &["set-source-volume", t, &pct_s]);
+                        fallback_ok = run_quiet("pactl", &["set-source-volume", t, &pct_s]);
                     }
                     TargetKind::App => {
                         for id in &node_ids {
                             let id_s = id.to_string();
-                            let _ = run_quiet("pactl", &["set-sink-input-volume", &id_s, &pct_s]);
+                            if run_quiet("pactl", &["set-sink-input-volume", &id_s, &pct_s]) {
+                                fallback_ok = true;
+                            }
                         }
                     }
+                }
+                if !fallback_ok {
+                    tracing::warn!(
+                        "Volume Control SetVolume failed for {:?} '{}' (node_ids={:?}, vol={}%)",
+                        kind,
+                        target_id,
+                        node_ids,
+                        vol_pct
+                    );
                 }
             }
         }
@@ -1701,6 +1768,7 @@ fn execute_pending_cmd(cmd: PendingCmd) {
                     Some(false) => "0",
                     None => "toggle",
                 };
+                let mut fallback_ok = false;
                 match kind {
                     TargetKind::Sink => {
                         let is_def = is_default_token(TargetKind::Sink, &target_id);
@@ -1708,7 +1776,7 @@ fn execute_pending_cmd(cmd: PendingCmd) {
                             return;
                         }
                         let t = if is_def { "@DEFAULT_SINK@" } else { &target_id };
-                        let _ = run_quiet("pactl", &["set-sink-mute", t, pa_val]);
+                        fallback_ok = run_quiet("pactl", &["set-sink-mute", t, pa_val]);
                     }
                     TargetKind::Source => {
                         let is_def = is_default_token(TargetKind::Source, &target_id);
@@ -1716,14 +1784,25 @@ fn execute_pending_cmd(cmd: PendingCmd) {
                             return;
                         }
                         let t = if is_def { "@DEFAULT_SOURCE@" } else { &target_id };
-                        let _ = run_quiet("pactl", &["set-source-mute", t, pa_val]);
+                        fallback_ok = run_quiet("pactl", &["set-source-mute", t, pa_val]);
                     }
                     TargetKind::App => {
                         for id in &node_ids {
                             let id_s = id.to_string();
-                            let _ = run_quiet("pactl", &["set-sink-input-mute", &id_s, pa_val]);
+                            if run_quiet("pactl", &["set-sink-input-mute", &id_s, pa_val]) {
+                                fallback_ok = true;
+                            }
                         }
                     }
+                }
+                if !fallback_ok {
+                    tracing::warn!(
+                        "Volume Control SetMute failed for {:?} '{}' (node_ids={:?}, mute={:?})",
+                        kind,
+                        target_id,
+                        node_ids,
+                        mute
+                    );
                 }
             }
         }
@@ -1741,14 +1820,18 @@ fn execute_pending_cmd(cmd: PendingCmd) {
                 ok = run_quiet("wpctl", &["set-default", &id_s]);
             }
             if !ok && !target_id.is_empty() {
-                match kind {
-                    TargetKind::Sink => {
-                        let _ = run_quiet("pactl", &["set-default-sink", &target_id]);
-                    }
-                    TargetKind::Source => {
-                        let _ = run_quiet("pactl", &["set-default-source", &target_id]);
-                    }
-                    TargetKind::App => {}
+                let fallback_ok = match kind {
+                    TargetKind::Sink => run_quiet("pactl", &["set-default-sink", &target_id]),
+                    TargetKind::Source => run_quiet("pactl", &["set-default-source", &target_id]),
+                    TargetKind::App => false,
+                };
+                if !fallback_ok {
+                    tracing::warn!(
+                        "Volume Control SetDefault failed for {:?} '{}' (node_id={:?})",
+                        kind,
+                        target_id,
+                        node_id
+                    );
                 }
             }
         }

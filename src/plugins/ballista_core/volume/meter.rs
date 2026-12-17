@@ -74,6 +74,16 @@ impl DialVuAnim {
                 self.peak_hold = (self.peak_hold - 0.04).max(0.0);
             }
         }
+
+        // Expire the 2.0s Live-VU white volume-peek window cleanly so `on_tick()` detects the
+        // `Some -> None` transition and emits `DirtyVisual` even when the audio target is silent.
+        if !live_enabled {
+            self.last_adjust_at = None;
+        } else if let Some(t) = self.last_adjust_at {
+            if now.saturating_duration_since(t).as_secs_f32() >= 2.0 {
+                self.last_adjust_at = None;
+            }
+        }
     }
 
     pub fn mark_adjusted(&mut self, now: Instant) {
@@ -82,7 +92,7 @@ impl DialVuAnim {
 
     pub fn is_adjusting(&self, now: Instant) -> bool {
         self.last_adjust_at
-            .map(|t| now.duration_since(t).as_secs_f32() < 2.0)
+            .map(|t| now.saturating_duration_since(t).as_secs_f32() < 2.0)
             .unwrap_or(false)
     }
 
