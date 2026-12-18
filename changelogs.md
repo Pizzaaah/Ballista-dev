@@ -1,5 +1,11 @@
 # Changelogs
 
+## 0.2.14
+- Fixed **Core `Hotkey`** (`ballista.hotkey`) **Print Screen / SysRq** key not being detected either when pressing it physically during **Capture Key** or when typing `Print` into the **Keyboard Key** field:
+  - **Physical Capture Detection**: Added `Key::Print` to `gdk_key_to_token()` so pressing Print Screen during the interactive **Capture Key** recorder now resolves to the `Print` token and commits to the field (previously produced no token and silently did nothing).
+  - **Typed String Parsing**: Added `print`, `printscreen`, `prtsc`, `prtscn`, `prtscr`, and `sysrq` aliases to both `parse_linux_keycode()` (evdev keycode `99` / `KEY_SYSRQ`) and `to_xdotool_keysym()` (`Print` keysym), so typing `Print` (and common abbreviations) into the combo field now correctly fires the Print Screen keypress via `/dev/uinput`, `ydotool`, or `xdotool`.
+  - **Evdev Capture Mapping**: Added evdev keycode `99` → `Some("Print")` to `evdev_keycode_to_token()` and extended the capture roundtrip unit test to cover code 99.
+
 ## 0.2.13
 - Fixed **Core `Volume Control`** (`ballista.volume`) standalone **`Switch Default Device`** and **`Set Volume`** keys ignoring custom **`Slider Color`**:
   - **Consistent Custom Ring Color Across Key Modes**: Aligned `effective_live_meter()` and `render_key_standalone()` with `config_rows()` so standalone `Set Volume` and `Switch Default Device` keys (which do not use Live Peak Meter) immediately render the selected custom `Slider Color` instead of staying stuck on VU green when `live_meter` defaults to `true`.

@@ -530,6 +530,7 @@ fn to_xdotool_keysym(token: &str) -> String {
         "numpad," | "numpadcomma" | "num," | "numcomma" | "kp," | "kpcomma" | "keypad,"
         | "keypadcomma" => "KP_Separator".to_string(),
         "numlock" => "Num_Lock".to_string(),
+        "print" | "printscreen" | "prtsc" | "prtscn" | "prtscr" | "sysrq" => "Print".to_string(),
         _ => token.trim().to_string(),
     }
 }
@@ -846,6 +847,7 @@ pub fn evdev_keycode_to_token(evdev: u16) -> Option<&'static str> {
         82 => Some("Numpad0"), 83 => Some("Numpad."),
         87 => Some("F11"), 88 => Some("F12"),
         96 => Some("NumpadEnter"),
+        99 => Some("Print"),
         98 => Some("Numpad/"),
         102 => Some("Home"), 103 => Some("Up"), 104 => Some("PageUp"),
         105 => Some("Left"), 106 => Some("Right"), 107 => Some("End"),
@@ -974,6 +976,7 @@ fn parse_linux_keycode(token: &str) -> Option<u16> {
         "playpause" | "xf86audioplay" => Some(164),
         "next" | "xf86audionext" => Some(163),
         "prev" | "previous" | "xf86audioprev" => Some(165),
+        "print" | "printscreen" | "prtsc" | "prtscn" | "prtscr" | "sysrq" => Some(99),
         _ => None,
     }
 }
@@ -1061,7 +1064,7 @@ mod tests {
     fn evdev_capture_tokens_roundtrip_back_to_identical_evdev_keycodes() {
         let samples = [
             1u16, 2, 11, 14, 15, 16, 28, 30, 55, 57, 59, 68, 69, 71, 72, 73, 74, 75, 76, 77, 78,
-            79, 80, 81, 82, 83, 87, 88, 96, 98, 102, 111, 117, 121, 183, 190,
+            79, 80, 81, 82, 83, 87, 88, 96, 98, 99, 102, 111, 117, 121, 183, 190,
         ];
         for code in samples {
             let tok = evdev_keycode_to_token(code).expect("expected token for evdev code");

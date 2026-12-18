@@ -146,6 +146,7 @@ fn gdk_key_to_token(key: gtk::gdk::Key) -> Option<&'static str> {
         Key::AudioPlay => Some("PlayPause"),
         Key::AudioNext => Some("Next"),
         Key::AudioPrev => Some("Prev"),
+        Key::Print => Some("Print"),
         _ => None,
     }
 }
