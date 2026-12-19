@@ -258,10 +258,32 @@ fn market_catalog_cache_path() -> PathBuf {
         .join("market_catalog.json")
 }
 
-/// Fetches the latest Ballista Market catalog JSON atomically with a short timeout,
-/// preserving any existing cache file if offline or if the payload is invalid.
+fn market_catalog_etag_path() -> PathBuf {
+    glib::user_cache_dir()
+        .join("ballista")
+        .join("market_catalog.etag")
+}
+
+fn extract_etag_from_headers(headers: &str) -> Option<String> {
+    for line in headers.lines() {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("etag") {
+                let clean = val.trim();
+                if !clean.is_empty() {
+                    return Some(clean.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Fetches the latest Ballista Market catalog JSON atomically with a short timeout
+/// and HTTP `ETag` (`If-None-Match` -> `304 Not Modified`), preserving any existing
+/// cache file if offline, unchanged, or if the payload is invalid.
 pub fn refresh_market_catalog_json(timeout_secs: u64) -> Option<String> {
     let cache_file = market_catalog_cache_path();
+    let etag_file = market_catalog_etag_path();
     if let Some(cache_dir) = cache_file.parent() {
         let _ = std::fs::create_dir_all(cache_dir);
         let nonce = std::time::SystemTime::now()
@@ -273,29 +295,69 @@ pub fn refresh_market_catalog_json(timeout_secs: u64) -> Option<String> {
             std::process::id(),
             nonce
         ));
-        let fetch_ok = std::process::Command::new("curl")
-            .arg("-fsSL")
+        let tmp_headers = cache_dir.join(format!(
+            "market_catalog.{}.{}.hdr",
+            std::process::id(),
+            nonce
+        ));
+
+        let mut cmd = std::process::Command::new("curl");
+        cmd.arg("-sSL")
             .arg("-m")
             .arg(timeout_secs.max(1).to_string())
+            .arg("-H")
+            .arg("Cache-Control: no-cache")
+            .arg("-D")
+            .arg(&tmp_headers)
             .arg("-o")
             .arg(&tmp_cache)
-            .arg(MARKET_CATALOG_URL)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if fetch_ok && tmp_cache.exists() {
-            let valid_json = std::fs::read_to_string(&tmp_cache)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                .and_then(|v| v.get("plugins").and_then(|p| p.as_array()).map(|_| ()))
-                .is_some();
-            if valid_json {
-                let _ = std::fs::rename(&tmp_cache, &cache_file);
-            } else {
-                let _ = std::fs::remove_file(&tmp_cache);
+            .arg("-w")
+            .arg("%{http_code}");
+
+        if cache_file.exists() {
+            if let Ok(etag) = std::fs::read_to_string(&etag_file) {
+                let clean_etag = etag.trim();
+                if !clean_etag.is_empty() {
+                    cmd.arg("-H").arg(format!("If-None-Match: {clean_etag}"));
+                }
             }
-        } else {
-            let _ = std::fs::remove_file(&tmp_cache);
+        }
+        cmd.arg(MARKET_CATALOG_URL);
+
+        let http_code = cmd
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u16>().ok());
+
+        match http_code {
+            Some(304) => {
+                // Unchanged on server — keep existing cached catalog.json without rewriting
+                let _ = std::fs::remove_file(&tmp_cache);
+                let _ = std::fs::remove_file(&tmp_headers);
+            }
+            Some(200) if tmp_cache.exists() => {
+                let valid_json = std::fs::read_to_string(&tmp_cache)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                    .and_then(|v| v.get("plugins").and_then(|p| p.as_array()).map(|_| ()))
+                    .is_some();
+                if valid_json {
+                    let _ = std::fs::rename(&tmp_cache, &cache_file);
+                    if let Ok(hdr_text) = std::fs::read_to_string(&tmp_headers) {
+                        if let Some(new_etag) = extract_etag_from_headers(&hdr_text) {
+                            let _ = std::fs::write(&etag_file, new_etag);
+                        }
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&tmp_cache);
+                }
+                let _ = std::fs::remove_file(&tmp_headers);
+            }
+            _ => {
+                let _ = std::fs::remove_file(&tmp_cache);
+                let _ = std::fs::remove_file(&tmp_headers);
+            }
         }
     }
     std::fs::read_to_string(&cache_file).ok()
@@ -328,21 +390,26 @@ pub fn refresh_plugin_updates_async(
         let _ = tx.send_blocking(refresh_market_catalog_json(5));
     });
     glib::spawn_future_local(async move {
-        if let Ok(Some(data)) = rx.recv().await {
-            let installed = snapshot_installed_plugins(&pm.borrow());
-            let updates = find_plugin_updates_from_catalog_json(&data, &installed);
-            if !updates.is_empty() {
-                tracing::info!(
-                    "Ballista Market check: {} plugin update(s) available ({})",
-                    updates.len(),
-                    updates
-                        .iter()
-                        .map(|u| format!("{} {}->{}", u.id, u.installed_version, u.latest_version))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
+        match rx.recv().await {
+            Ok(Some(data)) => {
+                let installed = snapshot_installed_plugins(&pm.borrow());
+                let updates = find_plugin_updates_from_catalog_json(&data, &installed);
+                if !updates.is_empty() {
+                    tracing::info!(
+                        "Ballista Market check: {} plugin update(s) available ({})",
+                        updates.len(),
+                        updates
+                            .iter()
+                            .map(|u| format!("{} {}->{}", u.id, u.installed_version, u.latest_version))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+                on_updates(updates);
             }
-            on_updates(updates);
+            _ => {
+                on_updates(Vec::new());
+            }
         }
     });
 }
@@ -829,6 +896,7 @@ pub fn create_store_window(
     plugin_manager: Rc<RefCell<PluginManager>>,
     on_plugin_installed: Rc<dyn Fn()>,
     on_open_plugin_settings: Rc<dyn Fn(String, String)>,
+    on_updates_changed: Option<Rc<dyn Fn(Vec<PluginUpdateSummary>)>>,
 ) -> Window {
     let window = Window::builder()
         .title("Plugin Store")
@@ -2891,8 +2959,13 @@ pub fn create_store_window(
         let cur_detail_async = current_detail_plugin.clone();
         let open_detail_async = open_plugin_detail.clone();
         let stack_async = stack.clone();
+        let pm_updates_async = plugin_manager.clone();
+        let on_updates_async = on_updates_changed.clone();
         glib::spawn_future_local(async move {
             if let Ok(Some(fresh)) = rx.recv().await {
+                if let Some(ref cb) = on_updates_async {
+                    cb(check_cached_plugin_updates(&pm_updates_async.borrow()));
+                }
                 if win_weak.upgrade().is_none() {
                     return;
                 }
@@ -4255,5 +4328,20 @@ mod tests {
         assert!(single_tip.contains("1 plugin update available"));
         assert_eq!(format_store_updates_tooltip(&[]), "Plugin Store / Marketplace");
         assert!(find_plugin_updates_from_catalog_json("not json", &installed).is_empty());
+    }
+
+    #[test]
+    fn extract_etag_from_headers_parses_case_insensitively() {
+        let headers = "HTTP/2 200 \r\ncache-control: max-age=300\r\nETag: W/\"abc123\"\r\n";
+        assert_eq!(
+            extract_etag_from_headers(headers).as_deref(),
+            Some("W/\"abc123\"")
+        );
+        let lower = "HTTP/2 200\netag: \"deadbeef\"\n";
+        assert_eq!(
+            extract_etag_from_headers(lower).as_deref(),
+            Some("\"deadbeef\"")
+        );
+        assert_eq!(extract_etag_from_headers("HTTP/2 200\n"), None);
     }
 }

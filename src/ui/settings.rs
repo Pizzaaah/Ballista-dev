@@ -108,6 +108,9 @@ pub fn create_settings_window(
     on_profile_updated: Rc<dyn Fn()>,
     on_devices_refreshed: Option<Rc<dyn Fn()>>,
     external_refresh_slot: Option<Rc<RefCell<Option<Rc<dyn Fn()>>>>>,
+    on_check_plugin_updates: Option<
+        Rc<dyn Fn(std::boxed::Box<dyn Fn(Vec<crate::ui::store::PluginUpdateSummary>)>)>,
+    >,
 ) -> PreferencesWindow {
     let window = PreferencesWindow::builder()
         .title("Preferences")
@@ -1189,7 +1192,7 @@ pub fn create_settings_window(
 
     let autoupdate_row = SwitchRow::builder()
         .title("Automatic update check")
-        .subtitle("Check for new Ballista versions on startup and show a popup when an update is available")
+        .subtitle("Check for Ballista and plugin updates when the window opens")
         .active(WindowState::load_cached().auto_update_check)
         .build();
     autoupdate_row.connect_active_notify(|sw| {
@@ -1317,7 +1320,7 @@ pub fn create_settings_window(
 
     let update_row = ActionRow::builder()
         .title("Software Updates")
-        .subtitle("Check GitHub for newer Ballista releases")
+        .subtitle("Check GitHub for newer Ballista and plugin releases")
         .icon_name("software-update-available-symbolic")
         .build();
     let update_box = Box::new(Orientation::Horizontal, 8);
@@ -1334,35 +1337,88 @@ pub fn create_settings_window(
         let row_upd = update_row.clone();
         let spin_upd = update_spinner.clone();
         let btn_upd = check_updates_btn.clone();
+        let check_plugins_cb = on_check_plugin_updates.clone();
         check_updates_btn.connect_clicked(move |_| {
             btn_upd.set_sensitive(false);
             spin_upd.set_visible(true);
             spin_upd.start();
-            row_upd.set_subtitle("Checking for updates...");
+            row_upd.set_subtitle("Checking for Ballista and plugin updates...");
 
-            let win_toast = win_upd.clone();
-            let row_done = row_upd.clone();
-            let spin_done = spin_upd.clone();
-            let btn_done = btn_upd.clone();
-            crate::ui::updater::check_for_update_interactive(&win_upd, move |status| {
-                spin_done.stop();
-                spin_done.set_visible(false);
-                btn_done.set_sensitive(true);
-                match status {
-                    crate::ui::updater::ManualCheckStatus::UpdateAvailable(ver) => {
-                        row_done.set_subtitle(&format!("Ballista {ver} is available"));
+            let app_result: Rc<RefCell<Option<crate::ui::updater::ManualCheckStatus>>> =
+                Rc::new(RefCell::new(None));
+            let plugin_result: Rc<RefCell<Option<usize>>> =
+                Rc::new(RefCell::new(if check_plugins_cb.is_some() { None } else { Some(0) }));
+
+            let finish_if_ready: Rc<dyn Fn()> = {
+                let app_res = app_result.clone();
+                let plug_res = plugin_result.clone();
+                let win_toast = win_upd.clone();
+                let row_done = row_upd.clone();
+                let spin_done = spin_upd.clone();
+                let btn_done = btn_upd.clone();
+                Rc::new(move || {
+                    let (Some(app_status), Some(plugin_count)) =
+                        (app_res.borrow().clone(), *plug_res.borrow())
+                    else {
+                        return;
+                    };
+                    spin_done.stop();
+                    spin_done.set_visible(false);
+                    btn_done.set_sensitive(true);
+
+                    let plugin_suffix = if plugin_count == 1 {
+                        Some("1 plugin update available in Store".to_string())
+                    } else if plugin_count > 1 {
+                        Some(format!("{plugin_count} plugin updates available in Store"))
+                    } else {
+                        None
+                    };
+
+                    match app_status {
+                        crate::ui::updater::ManualCheckStatus::UpdateAvailable(ver) => {
+                            let msg = match plugin_suffix {
+                                Some(ps) => format!("Ballista {ver} is available · {ps}"),
+                                None => format!("Ballista {ver} is available"),
+                            };
+                            row_done.set_subtitle(&msg);
+                        }
+                        crate::ui::updater::ManualCheckStatus::UpToDate(ver) => {
+                            let msg = match plugin_suffix {
+                                Some(ps) => format!("Ballista {ver} is up to date · {ps}"),
+                                None => format!("Ballista {ver} and all plugins are up to date"),
+                            };
+                            row_done.set_subtitle(&msg);
+                            win_toast.add_toast(adw::Toast::new(&msg));
+                        }
+                        crate::ui::updater::ManualCheckStatus::Error(err) => {
+                            let msg = match plugin_suffix {
+                                Some(ps) => format!("{err} · {ps}"),
+                                None => err,
+                            };
+                            row_done.set_subtitle(&msg);
+                            win_toast.add_toast(adw::Toast::new(&msg));
+                        }
                     }
-                    crate::ui::updater::ManualCheckStatus::UpToDate(ver) => {
-                        let msg = format!("Ballista {ver} is already up to date");
-                        row_done.set_subtitle(&msg);
-                        win_toast.add_toast(adw::Toast::new(&msg));
-                    }
-                    crate::ui::updater::ManualCheckStatus::Error(msg) => {
-                        row_done.set_subtitle(&msg);
-                        win_toast.add_toast(adw::Toast::new(&msg));
-                    }
-                }
-            });
+                })
+            };
+
+            {
+                let app_res = app_result.clone();
+                let finish = finish_if_ready.clone();
+                crate::ui::updater::check_for_update_interactive(&win_upd, move |status| {
+                    *app_res.borrow_mut() = Some(status);
+                    finish();
+                });
+            }
+
+            if let Some(ref run_plugin_check) = check_plugins_cb {
+                let plug_res = plugin_result.clone();
+                let finish = finish_if_ready.clone();
+                run_plugin_check(std::boxed::Box::new(move |updates| {
+                    *plug_res.borrow_mut() = Some(updates.len());
+                    finish();
+                }));
+            }
         });
     }
     details_group.add(&update_row);

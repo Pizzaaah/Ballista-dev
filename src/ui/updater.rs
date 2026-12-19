@@ -2,6 +2,7 @@ use crate::models::WindowState;
 use adw::prelude::*;
 use gtk::{gio, Box as GtkBox, Button, CheckButton, Label, Orientation, ProgressBar, Stack};
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -13,6 +14,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const APP_ID: &str = "io.github.oparada1988.Ballista";
 const DEFAULT_REPO: &str = "oparada1988/Ballista";
+
+thread_local! {
+    static UPDATER_DIALOG_OPEN: Cell<bool> = const { Cell::new(false) };
+    static AUTO_UPDATE_CHECK_IN_FLIGHT: Cell<bool> = const { Cell::new(false) };
+    static DISMISSED_VERSIONS_SESSION: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
 
 /// Result of a user-initiated manual update check (e.g. Settings -> About).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,16 +199,25 @@ pub fn check_for_update_on_startup(parent: &impl IsA<gtk::Widget>) {
 }
 
 /// Runs an update check against a specific local version string (also used by `--fake-version` testing).
+/// Safe to invoke repeatedly (e.g. when restoring from system tray): deduplicates in-flight checks,
+/// avoids stacking multiple updater modals, and skips re-opening a version already dismissed in this session.
 pub fn check_for_update_with_local_version(parent: &impl IsA<gtk::Widget>, local_ver: String) {
+    if UPDATER_DIALOG_OPEN.with(|c| c.get()) || AUTO_UPDATE_CHECK_IN_FLIGHT.with(|c| c.replace(true)) {
+        return;
+    }
+
+    let force_test_check = std::env::var("BALLISTA_FAKE_VERSION")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
     let repo = resolve_repo();
     let parent_widget = parent.as_ref().clone();
 
-    let (tx, rx) = async_channel::bounded::<String>(1);
+    let (tx, rx) = async_channel::bounded::<Option<String>>(1);
     let repo_bg = repo.clone();
     let local_bg = local_ver.clone();
 
     std::thread::spawn(move || {
-        match fetch_remote_version(&repo_bg) {
+        let found = match fetch_remote_version(&repo_bg) {
             Ok(remote_ver) => {
                 if !is_newer_version(&remote_ver, &local_bg) {
                     tracing::info!(
@@ -210,24 +226,38 @@ pub fn check_for_update_with_local_version(parent: &impl IsA<gtk::Widget>, local
                         remote_ver,
                         repo_bg
                     );
-                    return;
+                    None
+                } else {
+                    tracing::info!(
+                        "Ballista update available: {} -> {} (repo={})",
+                        local_bg,
+                        remote_ver,
+                        repo_bg
+                    );
+                    Some(remote_ver)
                 }
-                tracing::info!(
-                    "Ballista update available: {} -> {} (repo={})",
-                    local_bg,
-                    remote_ver,
-                    repo_bg
-                );
-                let _ = tx.send_blocking(remote_ver);
             }
             Err(e) => {
-                tracing::debug!("Startup update check skipped ({repo_bg}): {e}");
+                tracing::debug!("Automatic update check skipped ({repo_bg}): {e}");
+                None
             }
-        }
+        };
+        let _ = tx.send_blocking(found);
     });
 
     glib::spawn_future_local(async move {
-        if let Ok(remote_ver) = rx.recv().await {
+        let result = rx.recv().await.ok().flatten();
+        AUTO_UPDATE_CHECK_IN_FLIGHT.with(|c| c.set(false));
+
+        if let Some(remote_ver) = result {
+            let already_dismissed = !force_test_check
+                && DISMISSED_VERSIONS_SESSION.with(|set| set.borrow().contains(&remote_ver));
+            if already_dismissed || UPDATER_DIALOG_OPEN.with(|c| c.get()) {
+                return;
+            }
+            if !parent_widget.is_visible() {
+                return;
+            }
             show_updater_dialog(&parent_widget, repo, local_ver, remote_ver);
         }
     });
@@ -304,6 +334,10 @@ pub fn show_updater_dialog(
     local_version: String,
     remote_version: String,
 ) {
+    if UPDATER_DIALOG_OPEN.with(|c| c.replace(true)) {
+        return;
+    }
+
     let dialog = adw::Dialog::builder()
         .content_width(360)
         .content_height(216)
@@ -704,6 +738,19 @@ pub fn show_updater_dialog(
         let dlg = dialog.clone();
         err_close_btn.connect_clicked(move |_| {
             dlg.close();
+        });
+    }
+
+    {
+        let stack_closed = stack.clone();
+        let ver_closed = remote_version.clone();
+        dialog.connect_closed(move |_| {
+            UPDATER_DIALOG_OPEN.with(|c| c.set(false));
+            if stack_closed.visible_child_name().as_deref() == Some("available") {
+                DISMISSED_VERSIONS_SESSION.with(|set| {
+                    set.borrow_mut().insert(ver_closed.clone());
+                });
+            }
         });
     }
 

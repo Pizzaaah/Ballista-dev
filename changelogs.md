@@ -1,5 +1,13 @@
 # Changelogs
 
+## 0.2.15
+- **Unified On-Draw Update Checks & Settings Integration**:
+  - Replaced the 4-hour background timer with unified **Ballista + Ballista Market plugin** checks triggered on every window draw (`window.connect_map`, covering cold launches and restores from the system tray) with a 60-second cooldown, strictly gated by the **Automatic update check** toggle (zero polling while hidden in tray).
+  - Added HTTP `ETag` (`If-None-Match` → `304 Not Modified`) support to `refresh_market_catalog_json()`, live headerbar Store badge synchronization as soon as the Store finishes refreshing `catalog.json`, and in-session dismissal guards so closed Ballista update modals never nag on repeated tray restores.
+  - Wired **Settings → About → Check for Updates** to check both Ballista and Ballista Market plugins in parallel, lighting up the headerbar Store badge immediately and reporting a combined status/toast.
+- **Collapsible Appearance & Action Settings Inspector Rail**:
+  - Added a matching horizontal draggable divider rail (`.inspector-divider-rail`) with a centered `v` / `^` collapse toggle, drag-to-resize grips, click-collapsed-rail expand, double-click default height reset (`300 px`), **`Ctrl+Shift+\`** / **`Ctrl+J`** keyboard shortcuts, persisted `inspector_hidden` / `inspector_height` state (with legacy `work_paned_position` migration), and automatic Stream Deck canvas rescaling into freed vertical space.
+
 ## 0.2.14
 - Fixed **Core `Hotkey`** (`ballista.hotkey`) **Print Screen / SysRq** key not being detected either when pressing it physically during **Capture Key** or when typing `Print` into the **Keyboard Key** field:
   - **Physical Capture Detection**: Added `Key::Print` to `gdk_key_to_token()` so pressing Print Screen during the interactive **Capture Key** recorder now resolves to the `Print` token and commits to the field (previously produced no token and silently did nothing).

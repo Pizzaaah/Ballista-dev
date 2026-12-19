@@ -767,6 +767,56 @@ button.sidebar-divider-toggle:active {
     color: @accent_color;
 }
 
+.inspector-divider-rail {
+    min-height: 14px;
+    background-color: @ballista_panel_bg;
+    border-top: 1px solid @ballista_border;
+    border-bottom: 1px solid @ballista_border_subtle;
+    transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.inspector-divider-rail:hover,
+.inspector-divider-rail.dragging {
+    border-top-color: @accent_bg_color;
+    background-color: alpha(@accent_bg_color, 0.06);
+}
+
+.inspector-divider-rail.collapsed {
+    border-bottom: none;
+}
+
+.inspector-divider-rail.collapsed:hover {
+    border-top-color: @accent_bg_color;
+    background-color: alpha(@accent_bg_color, 0.12);
+}
+
+button.inspector-divider-toggle {
+    min-width: 56px;
+    min-height: 14px;
+    padding: 0;
+    margin: 0;
+    border: none;
+    border-radius: 4px;
+    background-color: transparent;
+    color: @ballista_fg_muted;
+    box-shadow: none;
+    transition: background-color 120ms ease, color 120ms ease;
+}
+
+button.inspector-divider-toggle:hover {
+    background-color: alpha(@accent_bg_color, 0.22);
+    color: @accent_color;
+}
+
+button.inspector-divider-toggle:active {
+    background-color: alpha(@accent_bg_color, 0.35);
+    color: @accent_color;
+}
+
+.inspector-divider-rail.collapsed button.inspector-divider-toggle {
+    color: @accent_color;
+}
+
 .action-sidebar {
     background-color: @ballista_panel_bg;
     min-width: 220px;

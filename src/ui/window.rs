@@ -22,7 +22,7 @@ use crate::native_sdk::{
 use adw::prelude::*;
 use adw::{ApplicationWindow, ToolbarView};
 use gtk::gdk::RGBA;
-use gtk::{Orientation, Paned};
+use gtk::Orientation;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -150,7 +150,6 @@ pub struct MainWindow {
     pub active_device_idx: Rc<RefCell<usize>>,
     pub tray: Rc<RefCell<TrayController>>,
     pub power_monitor: Rc<RefCell<Option<Rc<PowerMonitor>>>>,
-    startup_update_checked: Cell<bool>,
 }
 
 impl MainWindow {
@@ -310,20 +309,19 @@ impl MainWindow {
         main_hbox.set_vexpand(true);
         main_hbox.set_hexpand(true);
 
-        let work_paned = Paned::new(Orientation::Vertical);
-        work_paned.set_vexpand(true);
-        work_paned.set_hexpand(true);
+        let work_vbox = gtk::Box::new(Orientation::Vertical, 0);
+        work_vbox.set_vexpand(true);
+        work_vbox.set_hexpand(true);
 
         // 4. Canvas (Guaranteed minimum height to prevent hiding button grid)
         let canvas = Rc::new(Canvas::new(initial_kind));
         canvas.set_native_host(native_host.clone());
         canvas.set_active_device_key(&initial_dev_key);
+        canvas.container.set_vexpand(true);
+        canvas.container.set_hexpand(true);
         canvas.container.set_size_request(-1, 280);
-        work_paned.set_start_child(Some(&canvas.container));
-        work_paned.set_resize_start_child(true);
-        work_paned.set_shrink_start_child(false);
 
-        // 5. Property Inspector in Scrollable Container
+        // 5. Property Inspector in Scrollable Container (with collapsible horizontal divider rail)
         let inspector = Rc::new(PropertyInspector::new());
         inspector.set_active_device_key(&initial_dev_key);
         let active_plugin_settings: super::plugin_settings::ActivePluginSettingsRegistry =
@@ -347,16 +345,94 @@ impl MainWindow {
             open_ps_insp(pid, pname);
         }));
         inspector.set_native_host(native_host.clone());
+
+        let inspector_hidden = Rc::new(Cell::new(state.inspector_hidden));
+        let inspector_height = Rc::new(Cell::new(state.resolved_inspector_height()));
+
         let insp_scroll = gtk::ScrolledWindow::new();
         insp_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
         insp_scroll.set_child(Some(&inspector.container));
+        insp_scroll.set_vexpand(false);
+        insp_scroll.set_hexpand(true);
         insp_scroll.set_min_content_height(160);
-        insp_scroll.set_size_request(-1, 160);
+        insp_scroll.set_size_request(-1, inspector_height.get());
+        if state.inspector_hidden {
+            insp_scroll.set_visible(false);
+        }
 
-        work_paned.set_end_child(Some(&insp_scroll));
-        work_paned.set_resize_end_child(true);
-        work_paned.set_shrink_end_child(false);
-        work_paned.set_position(state.work_paned_position.max(280));
+        // Unified draggable horizontal resize divider with centered `v` / `^` toggle built into the border
+        let inspector_divider = gtk::CenterBox::new();
+        inspector_divider.set_orientation(Orientation::Horizontal);
+        inspector_divider.set_hexpand(true);
+        inspector_divider.set_vexpand(false);
+        inspector_divider.add_css_class("inspector-divider-rail");
+        if state.inspector_hidden {
+            inspector_divider.add_css_class("collapsed");
+        }
+
+        let left_insp_grip = gtk::Box::new(Orientation::Horizontal, 0);
+        left_insp_grip.set_hexpand(true);
+        left_insp_grip.set_vexpand(true);
+        let right_insp_grip = gtk::Box::new(Orientation::Horizontal, 0);
+        right_insp_grip.set_hexpand(true);
+        right_insp_grip.set_vexpand(true);
+
+        let initial_insp_cursor = if state.inspector_hidden {
+            "pointer"
+        } else {
+            "row-resize"
+        };
+        left_insp_grip.set_cursor_from_name(Some(initial_insp_cursor));
+        right_insp_grip.set_cursor_from_name(Some(initial_insp_cursor));
+
+        let inspector_toggle_icon = gtk::Image::from_icon_name(if state.inspector_hidden {
+            "pan-up-symbolic"
+        } else {
+            "pan-down-symbolic"
+        });
+        inspector_toggle_icon.set_pixel_size(12);
+
+        let inspector_toggle_btn = gtk::Button::new();
+        inspector_toggle_btn.set_child(Some(&inspector_toggle_icon));
+        inspector_toggle_btn.add_css_class("inspector-divider-toggle");
+        inspector_toggle_btn.set_halign(gtk::Align::Center);
+        inspector_toggle_btn.set_valign(gtk::Align::Fill);
+        inspector_toggle_btn.set_focus_on_click(false);
+        inspector_toggle_btn.set_cursor_from_name(Some("pointer"));
+        inspector_toggle_btn.set_tooltip_text(Some(if state.inspector_hidden {
+            "Show Appearance & Action Settings (Ctrl+Shift+\\)"
+        } else {
+            "Hide Appearance & Action Settings (Ctrl+Shift+\\)"
+        }));
+
+        inspector_divider.set_start_widget(Some(&left_insp_grip));
+        inspector_divider.set_center_widget(Some(&inspector_toggle_btn));
+        inspector_divider.set_end_widget(Some(&right_insp_grip));
+
+        work_vbox.append(&canvas.container);
+        work_vbox.append(&inspector_divider);
+        work_vbox.append(&insp_scroll);
+
+        let compute_canvas_height: Rc<dyn Fn() -> i32> = {
+            let vbox_h = work_vbox.clone();
+            let win_h = window.clone();
+            let hidden_h = inspector_hidden.clone();
+            let insp_h = inspector_height.clone();
+            let fallback_win_h = state.window_height;
+            Rc::new(move || {
+                let total = vbox_h.height();
+                let avail = if total > 100 {
+                    total
+                } else {
+                    (win_h.height().max(fallback_win_h) - 48).max(320)
+                };
+                if hidden_h.get() {
+                    (avail - 14).max(280)
+                } else {
+                    (avail - insp_h.get() - 14).max(280)
+                }
+            })
+        };
 
         // 6. Sidebar (Full Height) — shares active drag capabilities with Canvas for real-time drop exclusivity
         let mut sidebar_inner = Sidebar::new();
@@ -416,7 +492,7 @@ impl MainWindow {
         sidebar_divider.set_center_widget(Some(&sidebar_toggle_btn));
         sidebar_divider.set_end_widget(Some(&bottom_grip));
 
-        main_hbox.append(&work_paned);
+        main_hbox.append(&work_vbox);
         main_hbox.append(&sidebar_divider);
         main_hbox.append(&sidebar.container);
 
@@ -541,7 +617,9 @@ impl MainWindow {
             let sb_w_e = sidebar_width.clone();
             let div_e = sidebar_divider.clone();
             let win_e = window.clone();
-            let wp_e = work_paned.clone();
+            let calc_h_e = compute_canvas_height.clone();
+            let insp_h_e = inspector_height.clone();
+            let insp_hid_e = inspector_hidden.clone();
             drag.connect_drag_end(move |_, _, _| {
                 div_e.remove_css_class("dragging");
                 if !active_e.replace(false) {
@@ -551,13 +629,17 @@ impl MainWindow {
                 let h = win_e.height().max(400);
                 let sb_w = sb_w_e.get();
                 let sb_pos = (w - sb_w).max(320);
-                let wp_pos = wp_e.position();
+                let wp_pos = calc_h_e();
+                let ih = insp_h_e.get();
+                let ihid = insp_hid_e.get();
                 WindowState::mutate_debounced(move |s| {
                     s.window_width = w;
                     s.window_height = h;
                     s.sidebar_width = sb_w;
                     s.sidebar_position = sb_pos;
                     s.work_paned_position = wp_pos;
+                    s.inspector_height = ih;
+                    s.inspector_hidden = ihid;
                 });
             });
 
@@ -597,31 +679,203 @@ impl MainWindow {
             grip.add_controller(rail_click);
         }
 
-        // Window State Persistence & Dynamic Canvas Scaling:
-        let win_pos1 = window.clone();
-        let sb_w_pos1 = sidebar_width.clone();
-        let canvas_scale_paned = canvas.clone();
-        let prof_scale_paned = profile.clone();
-        work_paned.connect_position_notify(move |p| {
-            let pos = p.position().max(280);
-            if p.position() < 280 {
-                p.set_position(280);
-            }
-            if canvas_scale_paned.update_scale(pos) {
-                canvas_scale_paned.render_profile_page(&prof_scale_paned.borrow());
-            }
-            let w = win_pos1.width().max(600);
-            let h = win_pos1.height().max(400);
-            let sb_w = sb_w_pos1.get();
-            let sb_pos = (w - sb_w).max(320);
-            WindowState::mutate_debounced(move |s| {
-                s.window_width = w;
-                s.window_height = h;
-                s.sidebar_width = sb_w;
-                s.sidebar_position = sb_pos;
-                s.work_paned_position = pos;
+        // Collapsible Bottom Appearance / Action Settings Inspector Toggle, Drag-Resize & Dynamic Canvas Scaling
+        let set_inspector_hidden: Rc<dyn Fn(bool)> = {
+            let hidden_flag = inspector_hidden.clone();
+            let insp_h = inspector_height.clone();
+            let insp_cont = insp_scroll.clone();
+            let divider_ref = inspector_divider.clone();
+            let left_g = left_insp_grip.clone();
+            let right_g = right_insp_grip.clone();
+            let toggle_btn = inspector_toggle_btn.clone();
+            let toggle_ico = inspector_toggle_icon.clone();
+            let vbox_ref = work_vbox.clone();
+            let calc_h = compute_canvas_height.clone();
+            let canvas_sc = canvas.clone();
+            let prof_sc = profile.clone();
+            Rc::new(move |hide: bool| {
+                if hidden_flag.get() == hide {
+                    return;
+                }
+                hidden_flag.set(hide);
+                if hide {
+                    insp_cont.set_visible(false);
+                    divider_ref.add_css_class("collapsed");
+                    left_g.set_cursor_from_name(Some("pointer"));
+                    right_g.set_cursor_from_name(Some("pointer"));
+                    toggle_ico.set_icon_name(Some("pan-up-symbolic"));
+                    toggle_btn.set_tooltip_text(Some(
+                        "Show Appearance & Action Settings (Ctrl+Shift+\\)",
+                    ));
+                } else {
+                    let total_h = vbox_ref.height();
+                    let clamped_h = if total_h > 460 {
+                        insp_h.get().clamp(160, (total_h - 294).clamp(160, 620))
+                    } else {
+                        insp_h.get().clamp(160, 620)
+                    };
+                    insp_h.set(clamped_h);
+                    insp_cont.set_size_request(-1, clamped_h);
+                    insp_cont.set_visible(true);
+                    divider_ref.remove_css_class("collapsed");
+                    left_g.set_cursor_from_name(Some("row-resize"));
+                    right_g.set_cursor_from_name(Some("row-resize"));
+                    toggle_ico.set_icon_name(Some("pan-down-symbolic"));
+                    toggle_btn.set_tooltip_text(Some(
+                        "Hide Appearance & Action Settings (Ctrl+Shift+\\)",
+                    ));
+                }
+                let avail_canvas_h = calc_h();
+                if canvas_sc.update_scale(avail_canvas_h) {
+                    canvas_sc.render_profile_page(&prof_sc.borrow());
+                }
+                let persist_h = insp_h.get();
+                WindowState::mutate_debounced(move |s| {
+                    s.inspector_hidden = hide;
+                    s.inspector_height = persist_h;
+                    s.work_paned_position = avail_canvas_h;
+                });
+            })
+        };
+
+        {
+            let hidden_click = inspector_hidden.clone();
+            let set_hidden_click = set_inspector_hidden.clone();
+            inspector_toggle_btn.connect_clicked(move |_| {
+                set_hidden_click(!hidden_click.get());
             });
-        });
+        }
+
+        for grip in [&left_insp_grip, &right_insp_grip] {
+            let drag = gtk::GestureDrag::new();
+            let drag_active = Rc::new(Cell::new(false));
+            let drag_start_root_y = Rc::new(Cell::new(0.0f64));
+            let drag_start_h = Rc::new(Cell::new(inspector_height.get()));
+
+            let hidden_b = inspector_hidden.clone();
+            let active_b = drag_active.clone();
+            let start_ry_b = drag_start_root_y.clone();
+            let start_h_b = drag_start_h.clone();
+            let insp_h_b = inspector_height.clone();
+            let grip_b = grip.clone();
+            let div_b = inspector_divider.clone();
+            let vbox_b = work_vbox.clone();
+            drag.connect_drag_begin(move |_, start_x, start_y| {
+                if hidden_b.get() {
+                    active_b.set(false);
+                    return;
+                }
+                if let Some(pt) = grip_b.compute_point(
+                    &vbox_b,
+                    &gtk::graphene::Point::new(start_x as f32, start_y as f32),
+                ) {
+                    start_ry_b.set(pt.y() as f64);
+                    start_h_b.set(insp_h_b.get());
+                    active_b.set(true);
+                    div_b.add_css_class("dragging");
+                }
+            });
+
+            let hidden_u = inspector_hidden.clone();
+            let active_u = drag_active.clone();
+            let start_ry_u = drag_start_root_y.clone();
+            let start_h_u = drag_start_h.clone();
+            let insp_h_u = inspector_height.clone();
+            let insp_cont_u = insp_scroll.clone();
+            let grip_u = grip.clone();
+            let vbox_u = work_vbox.clone();
+            let canvas_u = canvas.clone();
+            let prof_u = profile.clone();
+            drag.connect_drag_update(move |gesture, offset_x, offset_y| {
+                if !active_u.get() || hidden_u.get() {
+                    return;
+                }
+                let (sx, sy) = gesture.start_point().unwrap_or((0.0, 0.0));
+                if let Some(pt) = grip_u.compute_point(
+                    &vbox_u,
+                    &gtk::graphene::Point::new((sx + offset_x) as f32, (sy + offset_y) as f32),
+                ) {
+                    let delta_y = pt.y() as f64 - start_ry_u.get();
+                    let total_h = vbox_u.height().max(460);
+                    let max_h = (total_h - 294).clamp(160, 620);
+                    let new_h = (start_h_u.get() - delta_y.round() as i32).clamp(160, max_h);
+                    if new_h != insp_h_u.get() {
+                        insp_h_u.set(new_h);
+                        insp_cont_u.set_size_request(-1, new_h);
+                        let avail_canvas_h = (total_h - new_h - 14).max(280);
+                        if canvas_u.update_scale(avail_canvas_h) {
+                            canvas_u.render_profile_page(&prof_u.borrow());
+                        }
+                    }
+                }
+            });
+
+            let active_e = drag_active.clone();
+            let insp_h_e = inspector_height.clone();
+            let div_e = inspector_divider.clone();
+            let win_e = window.clone();
+            let sb_w_e = sidebar_width.clone();
+            let calc_h_e = compute_canvas_height.clone();
+            drag.connect_drag_end(move |_, _, _| {
+                div_e.remove_css_class("dragging");
+                if !active_e.replace(false) {
+                    return;
+                }
+                let w = win_e.width().max(600);
+                let h = win_e.height().max(400);
+                let sb_w = sb_w_e.get();
+                let sb_pos = (w - sb_w).max(320);
+                let ih = insp_h_e.get();
+                let wp_pos = calc_h_e();
+                WindowState::mutate_debounced(move |s| {
+                    s.window_width = w;
+                    s.window_height = h;
+                    s.sidebar_width = sb_w;
+                    s.sidebar_position = sb_pos;
+                    s.inspector_height = ih;
+                    s.work_paned_position = wp_pos;
+                });
+            });
+
+            let active_c = drag_active.clone();
+            let div_c = inspector_divider.clone();
+            drag.connect_cancel(move |_, _| {
+                div_c.remove_css_class("dragging");
+                active_c.set(false);
+            });
+
+            grip.add_controller(drag);
+
+            // Click anywhere on collapsed rail unhides; double-click open rail resets default height (300px)
+            let rail_click = gtk::GestureClick::new();
+            let hidden_rc = inspector_hidden.clone();
+            let set_hidden_rc = set_inspector_hidden.clone();
+            let insp_h_rc = inspector_height.clone();
+            let insp_cont_rc = insp_scroll.clone();
+            let calc_h_rc = compute_canvas_height.clone();
+            let canvas_rc = canvas.clone();
+            let prof_rc = profile.clone();
+            rail_click.connect_released(move |_, n_press, _, _| {
+                if hidden_rc.get() {
+                    if n_press == 1 {
+                        set_hidden_rc(false);
+                    }
+                } else if n_press == 2 {
+                    let default_h = 300;
+                    insp_h_rc.set(default_h);
+                    insp_cont_rc.set_size_request(-1, default_h);
+                    let wp_pos = calc_h_rc();
+                    if canvas_rc.update_scale(wp_pos) {
+                        canvas_rc.render_profile_page(&prof_rc.borrow());
+                    }
+                    WindowState::mutate_debounced(move |s| {
+                        s.inspector_height = default_h;
+                        s.work_paned_position = wp_pos;
+                    });
+                }
+            });
+            grip.add_controller(rail_click);
+        }
 
         // Unified Atomic Profile Persistence Helper (syncs active profile back into `profiles` & writes profiles.json)
         let persist_profiles: Rc<dyn Fn()> = {
@@ -677,7 +931,9 @@ impl MainWindow {
             let win_q = window.clone();
             let sb_hidden_q = sidebar_hidden.clone();
             let sb_w_q = sidebar_width.clone();
-            let work_paned_q = work_paned.clone();
+            let insp_hidden_q = inspector_hidden.clone();
+            let insp_h_q = inspector_height.clone();
+            let calc_h_q = compute_canvas_height.clone();
             let pm_q = plugin_manager.clone();
             let hw_q = hardware_manager.clone();
             let tray_q = tray.clone();
@@ -703,7 +959,9 @@ impl MainWindow {
                     sidebar_position: (w - sb_w).max(320),
                     sidebar_width: sb_w,
                     sidebar_hidden: sb_hidden_q.get(),
-                    work_paned_position: work_paned_q.position(),
+                    work_paned_position: calc_h_q(),
+                    inspector_height: insp_h_q.get(),
+                    inspector_hidden: insp_hidden_q.get(),
                     ..WindowState::load_cached()
                 };
                 s.save();
@@ -849,6 +1107,18 @@ impl MainWindow {
             app.add_action(&toggle_sidebar_action);
             app.set_accels_for_action("app.toggle-sidebar", &["<Primary>backslash", "F9"]);
 
+            let toggle_inspector_action = gio::SimpleAction::new("toggle-inspector", None);
+            let insp_hidden_accel = inspector_hidden.clone();
+            let set_insp_hidden_accel = set_inspector_hidden.clone();
+            toggle_inspector_action.connect_activate(move |_, _| {
+                set_insp_hidden_accel(!insp_hidden_accel.get());
+            });
+            app.add_action(&toggle_inspector_action);
+            app.set_accels_for_action(
+                "app.toggle-inspector",
+                &["<Primary><Shift>backslash", "<Primary>j"],
+            );
+
             let prefs_action = gio::SimpleAction::new("preferences", None);
             let prefs_btn = header.settings_button.clone();
             prefs_action.connect_activate(move |_, _| {
@@ -874,7 +1144,9 @@ impl MainWindow {
         let win_close = window.clone();
         let sb_hidden_close = sidebar_hidden.clone();
         let sb_w_close = sidebar_width.clone();
-        let work_paned_close = work_paned.clone();
+        let insp_hidden_close = inspector_hidden.clone();
+        let insp_h_close = inspector_height.clone();
+        let calc_h_close = compute_canvas_height.clone();
         let persist_close = persist_profiles.clone();
         let quit_close = perform_full_quit.clone();
         let is_quitting_close = is_quitting.clone();
@@ -891,7 +1163,9 @@ impl MainWindow {
             st.sidebar_width = sb_w;
             st.sidebar_position = (w - sb_w).max(320);
             st.sidebar_hidden = sb_hidden_close.get();
-            st.work_paned_position = work_paned_close.position();
+            st.inspector_height = insp_h_close.get();
+            st.inspector_hidden = insp_hidden_close.get();
+            st.work_paned_position = calc_h_close();
             st.save();
             persist_close();
             ProfileStore::flush_async_saves();
@@ -5170,7 +5444,7 @@ impl MainWindow {
             }
         });
         // Initial Canvas Render (Phase-1 parallel hardware boot already lit all connected decks!)
-        canvas.update_scale(state.work_paned_position);
+        canvas.update_scale(compute_canvas_height());
         canvas.render_profile_page(&profile.borrow());
         canvas.select_key(0);
         let prof_init = profile.borrow();
@@ -5979,7 +6253,7 @@ impl MainWindow {
         let act_by_dev_sw = active_by_device.clone();
         let sync_dev_change = sync_all.clone();
         let persist_dev = persist_profiles.clone();
-        let work_paned_dev = work_paned.clone();
+        let calc_h_dev = compute_canvas_height.clone();
         let syncing_device_dropdown = Rc::new(Cell::new(false));
         let sync_dd_guard = syncing_device_dropdown.clone();
 
@@ -6000,7 +6274,7 @@ impl MainWindow {
 
                 // 1. Rebuild canvas grid, touchscreen, and dials for the selected device
                 canvas_dev.build_hardware_layout(dev.kind);
-                canvas_dev.update_scale(work_paned_dev.position());
+                canvas_dev.update_scale(calc_h_dev());
                 canvas_dev.select_key(0);
                 inspector_dev.set_target(InspectorTarget::Key(0));
                 sync_dev_change();
@@ -6034,7 +6308,7 @@ impl MainWindow {
             let sync_ui_r = sync_all_with_hw.clone();
             let persist_r = persist_profiles.clone();
             let canvas_r = canvas.clone();
-            let work_paned_r = work_paned.clone();
+            let calc_h_r = compute_canvas_height.clone();
             let insp_r = inspector.clone();
             let prof_r = profile.clone();
             let pm_r = plugin_manager.clone();
@@ -6093,7 +6367,7 @@ impl MainWindow {
                         *act_id_r.borrow_mut() = saved_pid;
                     }
                     canvas_r.build_hardware_layout(active_dev.kind);
-                    canvas_r.update_scale(work_paned_r.position());
+                    canvas_r.update_scale(calc_h_r());
                     Self::bind_canvas_events(
                         &canvas_r,
                         &insp_r,
@@ -6211,14 +6485,23 @@ impl MainWindow {
             });
         }
 
-        // Resync GUI canvas & latest resting live frames the instant Ballista is restored from tray
+        // Resync GUI canvas & latest resting live frames the instant Ballista is restored from tray,
+        // and run unified automatic Ballista + Market plugin update checks (when enabled) on every window draw.
         {
             let stale_map = gui_stale_while_hidden.clone();
             let hidden_frames_map = hidden_live_frames.clone();
             let prof_map = profile.clone();
             let canvas_map = canvas.clone();
             let insp_map = inspector.clone();
+            let calc_h_map = compute_canvas_height.clone();
+            let win_upd_map = window.clone();
+            let pm_upd_map = plugin_manager.clone();
+            let hdr_upd_map = header.clone();
+            let last_auto_check: Rc<Cell<Option<std::time::Instant>>> = Rc::new(Cell::new(None));
             window.connect_map(move |_| {
+                if canvas_map.update_scale(calc_h_map()) {
+                    canvas_map.render_profile_page(&prof_map.borrow());
+                }
                 if stale_map.replace(false) {
                     let prof = prof_map.borrow();
                     canvas_map.render_profile_page(&prof);
@@ -6247,6 +6530,41 @@ impl MainWindow {
                                 }
                             }
                         }
+                    }
+                }
+
+                // Automatic update checks on every window draw (cold launch + restore from tray),
+                // gated strictly by `Automatic update check` with a 60s cooldown and zero tray polling.
+                let force_test_check = std::env::var("BALLISTA_FAKE_VERSION")
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false);
+                if force_test_check || WindowState::load_cached().auto_update_check {
+                    let within_cooldown = !force_test_check
+                        && last_auto_check
+                            .get()
+                            .map(|t| t.elapsed() < std::time::Duration::from_secs(60))
+                            .unwrap_or(false);
+                    if !within_cooldown {
+                        last_auto_check.set(Some(std::time::Instant::now()));
+                        let win_u = win_upd_map.clone();
+                        let pm_u = pm_upd_map.clone();
+                        let hdr_u = hdr_upd_map.clone();
+                        glib::timeout_add_local_once(
+                            std::time::Duration::from_millis(600),
+                            move || {
+                                if !win_u.is_visible() {
+                                    return;
+                                }
+                                if !force_test_check && !WindowState::load_cached().auto_update_check
+                                {
+                                    return;
+                                }
+                                crate::ui::updater::check_for_update_on_startup(&win_u);
+                                refresh_plugin_updates_async(pm_u, move |updates| {
+                                    hdr_u.set_store_updates(&updates);
+                                });
+                            },
+                        );
                     }
                 }
             });
@@ -6539,6 +6857,8 @@ impl MainWindow {
         let sync_settings = sync_all.clone();
         let rescan_settings = rescan_and_sync_hardware.clone();
         let settings_hook_open = settings_refresh_hook.clone();
+        let pm_settings_upd = plugin_manager.clone();
+        let hdr_settings_upd = header.clone();
 
         header.settings_button.connect_clicked(move |_| {
             let cur_idx = *active_idx_settings.borrow();
@@ -6546,6 +6866,19 @@ impl MainWindow {
                 let r = rescan_settings.clone();
                 Rc::new(move || {
                     let _ = r("network device refresh", false);
+                })
+            };
+            let plugin_upd_cb: Rc<
+                dyn Fn(std::boxed::Box<dyn Fn(Vec<super::store::PluginUpdateSummary>)>),
+            > = {
+                let pm_cb = pm_settings_upd.clone();
+                let hdr_cb = hdr_settings_upd.clone();
+                Rc::new(move |done_cb| {
+                    let hdr_inner = hdr_cb.clone();
+                    refresh_plugin_updates_async(pm_cb.clone(), move |updates| {
+                        hdr_inner.set_store_updates(&updates);
+                        done_cb(updates);
+                    });
                 })
             };
             let settings_win = create_settings_window(
@@ -6559,6 +6892,7 @@ impl MainWindow {
                 sync_settings.clone(),
                 Some(rescan_cb),
                 Some(settings_hook_open.clone()),
+                Some(plugin_upd_cb),
             );
             let hook_clear = settings_hook_open.clone();
             settings_win.connect_close_request(move |_| {
@@ -6577,13 +6911,20 @@ impl MainWindow {
 
         header.store_button.connect_clicked(move |_| {
             let on_installed = refresh_sidebar_store.clone();
+            let on_updates_cb: Rc<dyn Fn(Vec<super::store::PluginUpdateSummary>)> = {
+                let hdr_live = hdr_store.clone();
+                Rc::new(move |updates| {
+                    hdr_live.set_store_updates(&updates);
+                })
+            };
             let store_win = create_store_window(
                 &win_clone2,
                 pm_store.clone(),
                 on_installed,
                 open_ps_store.clone(),
+                Some(on_updates_cb),
             );
-            // Opening the store refreshes market_catalog.json — immediately sync the header badge
+            // Sync header badge immediately from local cache, then live again when Store finishes fetching
             hdr_store.set_store_updates(&check_cached_plugin_updates(&pm_store.borrow()));
             let hdr_close = hdr_store.clone();
             let pm_close = pm_store.clone();
@@ -8886,48 +9227,12 @@ impl MainWindow {
             active_device_idx,
             tray,
             power_monitor: power_monitor_cell,
-            startup_update_checked: Cell::new(false),
         }
     }
 
     pub fn show_and_present(&self) {
         self.window.set_visible(true);
         self.window.present();
-
-        // Automatic startup update checks: run once on the first visible reveal of MainWindow
-        // (works identically for cold launches and when opening from background `ballista.service`).
-        if !self.startup_update_checked.replace(true) {
-            let force_test_check = std::env::var("BALLISTA_FAKE_VERSION")
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false);
-            if force_test_check || WindowState::load_cached().auto_update_check {
-                let win_upd = self.window.clone();
-                glib::timeout_add_local_once(std::time::Duration::from_millis(800), move || {
-                    if !force_test_check && !WindowState::load_cached().auto_update_check {
-                        return;
-                    }
-                    crate::ui::updater::check_for_update_on_startup(&win_upd);
-                });
-            }
-
-            // Silent background Ballista Market check for plugin update badge + 4-hour periodic refresh
-            let pm_market = self.plugin_manager.clone();
-            let hdr_market = self.header.clone();
-            glib::timeout_add_local_once(std::time::Duration::from_millis(1200), move || {
-                let hdr_cb = hdr_market.clone();
-                refresh_plugin_updates_async(pm_market.clone(), move |updates| {
-                    hdr_cb.set_store_updates(&updates);
-                });
-
-                glib::timeout_add_seconds_local(4 * 3600, move || {
-                    let hdr_tick = hdr_market.clone();
-                    refresh_plugin_updates_async(pm_market.clone(), move |updates| {
-                        hdr_tick.set_store_updates(&updates);
-                    });
-                    glib::ControlFlow::Continue
-                });
-            });
-        }
     }
 
     /// Syncs active profile page to physical hardware keys

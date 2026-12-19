@@ -37,6 +37,13 @@ pub struct WindowState {
     #[serde(default)]
     pub sidebar_hidden: bool,
     pub work_paned_position: i32,
+    /// Persisted height (in pixels) of the bottom Appearance / Action Settings inspector.
+    /// When 0 (legacy configs), derived from `window_height - work_paned_position`.
+    #[serde(default)]
+    pub inspector_height: i32,
+    /// Whether the bottom Appearance / Action Settings inspector is currently collapsed/hidden
+    #[serde(default)]
+    pub inspector_hidden: bool,
     #[serde(default)]
     pub close_behavior: CloseBehavior,
     /// Application visual theme (Midnight Dark vs Follow System)
@@ -72,6 +79,8 @@ impl Default for WindowState {
             sidebar_width: 320,
             sidebar_hidden: false,
             work_paned_position: 440,
+            inspector_height: 300,
+            inspector_hidden: false,
             close_behavior: CloseBehavior::Ask,
             app_theme: AppTheme::MidnightDark,
             device_brightness: HashMap::new(),
@@ -247,6 +256,21 @@ impl WindowState {
             }
         }
     }
+
+    /// Returns the persisted bottom inspector height clamped to safe bounds, gracefully deriving
+    /// from legacy `window_height - work_paned_position` when migrating older `window_state.json`.
+    pub fn resolved_inspector_height(&self) -> i32 {
+        if self.inspector_height >= 160 {
+            self.inspector_height.clamp(160, 620)
+        } else {
+            let derived = self.window_height - self.work_paned_position - 48;
+            if (160..=620).contains(&derived) {
+                derived
+            } else {
+                300
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -299,5 +323,25 @@ mod tests {
         let restored: WindowState = serde_json::from_str(&json).unwrap();
         assert!(restored.sidebar_hidden);
         assert_eq!(restored.resolved_sidebar_width(), 290);
+    }
+
+    #[test]
+    fn inspector_hidden_and_height_persist_and_migrate_legacy() {
+        let mut st = WindowState::default();
+        assert!(!st.inspector_hidden);
+        assert_eq!(st.resolved_inspector_height(), 300);
+
+        st.inspector_hidden = true;
+        st.inspector_height = 240;
+        let json = serde_json::to_string(&st).unwrap();
+        let restored: WindowState = serde_json::from_str(&json).unwrap();
+        assert!(restored.inspector_hidden);
+        assert_eq!(restored.resolved_inspector_height(), 240);
+
+        // Legacy window_state.json without inspector fields derives height from window_height - work_paned_position - 48
+        let legacy = r#"{"window_width":1160,"window_height":780,"sidebar_position":820,"work_paned_position":440}"#;
+        let parsed: WindowState = serde_json::from_str(legacy).unwrap();
+        assert!(!parsed.inspector_hidden);
+        assert_eq!(parsed.resolved_inspector_height(), 292);
     }
 }
