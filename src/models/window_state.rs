@@ -24,6 +24,21 @@ pub enum AppTheme {
     System,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockPlacement {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Floating,
+}
+
+impl DockPlacement {
+    pub fn is_vertical_edge(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct WindowState {
     pub window_width: i32,
@@ -64,10 +79,84 @@ pub struct WindowState {
     /// Whether to show automatic update-check popups on startup
     #[serde(default = "default_auto_update_check")]
     pub auto_update_check: bool,
+    /// When true (default), dock panels cannot be dragged/moved/popped out; resizing & hiding still work.
+    #[serde(default = "default_docks_locked")]
+    pub docks_locked: bool,
+    /// When true (default), Left/Right docks span full window height and Top/Bottom docks sit between them.
+    #[serde(default = "default_full_height_docks")]
+    pub full_height_docks: bool,
+    /// Dock placement of the Actions sidebar (defaults to Right).
+    #[serde(default = "default_sidebar_dock")]
+    pub sidebar_dock: DockPlacement,
+    /// Dock placement of the Button Settings / Property Inspector (defaults to Bottom).
+    #[serde(default = "default_inspector_dock")]
+    pub inspector_dock: DockPlacement,
+    /// Last non-floating dock edge for Actions sidebar (used when re-docking from Floating).
+    #[serde(default = "default_sidebar_dock")]
+    pub sidebar_last_dock: DockPlacement,
+    /// Last non-floating dock edge for Button Settings (used when re-docking from Floating).
+    #[serde(default = "default_inspector_dock")]
+    pub inspector_last_dock: DockPlacement,
+    /// Persisted height (in pixels) when the Actions sidebar is docked Top or Bottom.
+    #[serde(default = "default_sidebar_height")]
+    pub sidebar_height: i32,
+    /// Persisted width (in pixels) when Button Settings is docked Left or Right.
+    #[serde(default = "default_inspector_width")]
+    pub inspector_width: i32,
+    /// Floating window dimensions for popped-out Actions sidebar.
+    #[serde(default = "default_sidebar_floating_width")]
+    pub sidebar_floating_width: i32,
+    #[serde(default = "default_sidebar_floating_height")]
+    pub sidebar_floating_height: i32,
+    /// Floating window dimensions for popped-out Button Settings inspector.
+    #[serde(default = "default_inspector_floating_width")]
+    pub inspector_floating_width: i32,
+    #[serde(default = "default_inspector_floating_height")]
+    pub inspector_floating_height: i32,
 }
 
 fn default_auto_update_check() -> bool {
     true
+}
+
+fn default_docks_locked() -> bool {
+    true
+}
+
+fn default_full_height_docks() -> bool {
+    true
+}
+
+fn default_sidebar_dock() -> DockPlacement {
+    DockPlacement::Right
+}
+
+fn default_inspector_dock() -> DockPlacement {
+    DockPlacement::Bottom
+}
+
+fn default_sidebar_height() -> i32 {
+    240
+}
+
+fn default_inspector_width() -> i32 {
+    400
+}
+
+fn default_sidebar_floating_width() -> i32 {
+    340
+}
+
+fn default_sidebar_floating_height() -> i32 {
+    640
+}
+
+fn default_inspector_floating_width() -> i32 {
+    620
+}
+
+fn default_inspector_floating_height() -> i32 {
+    440
 }
 
 impl Default for WindowState {
@@ -88,6 +177,18 @@ impl Default for WindowState {
             collapsed_sidebar_plugins: HashSet::new(),
             paired_network_decks: Vec::new(),
             auto_update_check: true,
+            docks_locked: true,
+            full_height_docks: true,
+            sidebar_dock: DockPlacement::Right,
+            inspector_dock: DockPlacement::Bottom,
+            sidebar_last_dock: DockPlacement::Right,
+            inspector_last_dock: DockPlacement::Bottom,
+            sidebar_height: 240,
+            inspector_width: 400,
+            sidebar_floating_width: 340,
+            sidebar_floating_height: 640,
+            inspector_floating_width: 620,
+            inspector_floating_height: 440,
         }
     }
 }
@@ -271,6 +372,57 @@ impl WindowState {
             }
         }
     }
+
+    pub fn resolved_sidebar_height(&self) -> i32 {
+        if self.sidebar_height >= 150 {
+            self.sidebar_height.clamp(150, 520)
+        } else {
+            240
+        }
+    }
+
+    pub fn resolved_inspector_width(&self) -> i32 {
+        if self.inspector_width >= 280 {
+            self.inspector_width.clamp(280, 660)
+        } else {
+            400
+        }
+    }
+
+    pub fn resolved_sidebar_last_dock(&self) -> DockPlacement {
+        if self.sidebar_last_dock == DockPlacement::Floating {
+            DockPlacement::Right
+        } else {
+            self.sidebar_last_dock
+        }
+    }
+
+    pub fn resolved_inspector_last_dock(&self) -> DockPlacement {
+        if self.inspector_last_dock == DockPlacement::Floating {
+            DockPlacement::Bottom
+        } else {
+            self.inspector_last_dock
+        }
+    }
+
+    pub fn reset_dock_layout(&mut self) {
+        self.docks_locked = true;
+        self.full_height_docks = true;
+        self.sidebar_dock = DockPlacement::Right;
+        self.inspector_dock = DockPlacement::Bottom;
+        self.sidebar_last_dock = DockPlacement::Right;
+        self.inspector_last_dock = DockPlacement::Bottom;
+        self.sidebar_hidden = false;
+        self.inspector_hidden = false;
+        self.sidebar_width = 320;
+        self.sidebar_height = 240;
+        self.inspector_height = 300;
+        self.inspector_width = 400;
+        self.sidebar_floating_width = 340;
+        self.sidebar_floating_height = 640;
+        self.inspector_floating_width = 620;
+        self.inspector_floating_height = 440;
+    }
 }
 
 #[cfg(test)]
@@ -343,5 +495,46 @@ mod tests {
         let parsed: WindowState = serde_json::from_str(legacy).unwrap();
         assert!(!parsed.inspector_hidden);
         assert_eq!(parsed.resolved_inspector_height(), 292);
+        assert!(parsed.docks_locked);
+        assert!(parsed.full_height_docks);
+        assert_eq!(parsed.sidebar_dock, DockPlacement::Right);
+        assert_eq!(parsed.inspector_dock, DockPlacement::Bottom);
+    }
+
+    #[test]
+    fn dock_layout_persists_and_resets_cleanly() {
+        let mut st = WindowState::default();
+        assert!(st.docks_locked);
+        assert!(st.full_height_docks);
+        assert_eq!(st.sidebar_dock, DockPlacement::Right);
+        assert_eq!(st.inspector_dock, DockPlacement::Bottom);
+
+        st.docks_locked = false;
+        st.full_height_docks = false;
+        st.sidebar_dock = DockPlacement::Floating;
+        st.sidebar_last_dock = DockPlacement::Left;
+        st.inspector_dock = DockPlacement::Left;
+        st.inspector_width = 420;
+        st.sidebar_floating_width = 380;
+        st.sidebar_floating_height = 700;
+
+        let json = serde_json::to_string(&st).unwrap();
+        let mut restored: WindowState = serde_json::from_str(&json).unwrap();
+        assert!(!restored.docks_locked);
+        assert!(!restored.full_height_docks);
+        assert_eq!(restored.sidebar_dock, DockPlacement::Floating);
+        assert_eq!(restored.resolved_sidebar_last_dock(), DockPlacement::Left);
+        assert_eq!(restored.inspector_dock, DockPlacement::Left);
+        assert_eq!(restored.resolved_inspector_width(), 420);
+        assert_eq!(restored.sidebar_floating_width, 380);
+        assert_eq!(restored.sidebar_floating_height, 700);
+
+        restored.reset_dock_layout();
+        assert!(restored.docks_locked);
+        assert!(restored.full_height_docks);
+        assert_eq!(restored.sidebar_dock, DockPlacement::Right);
+        assert_eq!(restored.inspector_dock, DockPlacement::Bottom);
+        assert!(!restored.sidebar_hidden);
+        assert!(!restored.inspector_hidden);
     }
 }

@@ -3776,11 +3776,12 @@ impl Canvas {
         *self.on_dial_pressed.borrow_mut() = Some(std::boxed::Box::new(f));
     }
 
-    /// Proportionally scales the hardware canvas based on available window height while strictly preserving aspect ratios.
+    /// Proportionally scales the hardware canvas to fit within both `available_w` (when > 0) and `available_h`.
+    /// Prevents horizontal overflow when both Left and Right docks are open alongside wide decks (XL / + XL / Studio).
     /// Returns `true` if the button size actually changed (allowing callers to skip redundant page re-renders).
-    pub fn update_scale(&self, available_h: i32) -> bool {
+    pub fn update_scale_in_bounds(&self, available_w: i32, available_h: i32) -> bool {
         let kind = *self.current_kind.borrow();
-        let (rows, _cols) = kind.grid_dimensions();
+        let (rows, cols) = kind.grid_dimensions();
         let row_count = if kind.has_touchscreen() && kind.has_dials() {
             rows as f64 + 1.8
         } else if kind.has_dials() || kind.has_info_screen() {
@@ -3796,7 +3797,19 @@ impl Canvas {
             _ => (74, 115),
         };
 
-        let target_size = (((available_h - 110) as f64 / row_count) as i32).clamp(min_sz, max_sz);
+        let height_target = ((available_h - 110) as f64 / row_count) as i32;
+        let raw_target = if available_w > 120 {
+            let col_count = match kind {
+                DeviceKind::StreamDeckStudio => cols.max(1) as f64 * 1.14 + 2.2,
+                _ => cols.max(1) as f64 * 1.16,
+            };
+            let width_target = ((available_w - 56) as f64 / col_count) as i32;
+            height_target.min(width_target)
+        } else {
+            height_target
+        };
+
+        let target_size = raw_target.clamp(min_sz, max_sz);
         if target_size == self.current_btn_size.get() {
             return false;
         }

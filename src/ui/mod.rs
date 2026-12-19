@@ -1,4 +1,5 @@
 pub mod canvas;
+pub mod dock;
 pub mod header;
 pub mod inspector;
 pub mod plugin_settings;

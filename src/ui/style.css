@@ -817,6 +817,157 @@ button.inspector-divider-toggle:active {
     color: @accent_color;
 }
 
+/* Edge-specific border styling when docks are moved to Left or Top */
+.sidebar-divider-rail.dock-divider-left {
+    border-left: 1px solid @ballista_border_subtle;
+    border-right: 1px solid @ballista_border;
+}
+
+.sidebar-divider-rail.dock-divider-left:hover,
+.sidebar-divider-rail.dock-divider-left.dragging {
+    border-left-color: @ballista_border_subtle;
+    border-right-color: @accent_bg_color;
+}
+
+.sidebar-divider-rail.dock-divider-left.collapsed {
+    border-left: none;
+}
+
+.inspector-divider-rail.dock-divider-top {
+    border-top: 1px solid @ballista_border_subtle;
+    border-bottom: 1px solid @ballista_border;
+}
+
+.inspector-divider-rail.dock-divider-top:hover,
+.inspector-divider-rail.dock-divider-top.dragging {
+    border-top-color: @ballista_border_subtle;
+    border-bottom-color: @accent_bg_color;
+}
+
+.inspector-divider-rail.dock-divider-top.collapsed {
+    border-top: none;
+}
+
+/* OBS-style unlocked dock drag header (hidden when docks are locked) */
+.dock-panel-wrapper {
+    background-color: @ballista_panel_bg;
+}
+
+.dock-panel-wrapper.dock-dragging {
+    opacity: 0.45;
+}
+
+.dock-header-bar {
+    min-height: 28px;
+    padding: 2px 8px;
+    background-color: @ballista_subtle_bg;
+    border-bottom: 1px solid @ballista_border;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.dock-header-bar:hover {
+    background-color: @ballista_elevated_hover;
+    border-bottom-color: alpha(@accent_bg_color, 0.55);
+}
+
+.dock-header-grip {
+    color: @ballista_fg_muted;
+    opacity: 0.8;
+}
+
+.dock-header-title {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    text-transform: uppercase;
+    color: @ballista_fg_muted;
+}
+
+button.dock-header-btn {
+    min-width: 22px;
+    min-height: 22px;
+    padding: 2px;
+    border-radius: 5px;
+    color: @ballista_fg_muted;
+}
+
+button.dock-header-btn:hover {
+    background-color: alpha(@accent_bg_color, 0.2);
+    color: @accent_color;
+}
+
+/* OBS-style expanding dock placeholder gap (slides open to actual panel size on edge hover) */
+.dock-placeholder-gap {
+    background-color: @ballista_subtle_bg;
+    border: 1px solid @ballista_border;
+}
+
+.dock-placeholder-left {
+    border-right: 2px solid alpha(@accent_bg_color, 0.55);
+}
+
+.dock-placeholder-right {
+    border-left: 2px solid alpha(@accent_bg_color, 0.55);
+}
+
+.dock-placeholder-top {
+    border-bottom: 2px solid alpha(@accent_bg_color, 0.55);
+}
+
+.dock-placeholder-bottom {
+    border-top: 2px solid alpha(@accent_bg_color, 0.55);
+}
+
+/* OBS-style right-click Docks context menu */
+.docks-menu-check {
+    padding: 4px 8px;
+    font-size: 13px;
+    font-weight: 500;
+    border-radius: 6px;
+}
+
+.docks-menu-check:hover {
+    background-color: alpha(@accent_bg_color, 0.14);
+}
+
+button.docks-reset-btn {
+    padding: 5px 10px 5px 30px;
+    font-size: 13px;
+    font-weight: 500;
+    border-radius: 6px;
+}
+
+button.docks-reset-btn:hover {
+    background-color: alpha(@accent_bg_color, 0.14);
+}
+
+/* Floating pop-out dock windows */
+window.ballista-floating-dock {
+    background-color: @ballista_panel_bg;
+}
+
+.floating-dock-headerbar {
+    min-height: 40px;
+}
+
+/* Fluid inspector row captions: consistent alignment wide, tighter when docked Left/Right */
+.inspector-caption {
+    min-width: 108px;
+}
+
+.property-inspector.inspector-compact .inspector-caption {
+    min-width: 82px;
+}
+
+.property-inspector.inspector-compact .inspector-header {
+    margin-bottom: 2px;
+}
+
+.property-inspector.inspector-compact .inspector-tab-pill button {
+    padding: 4px 10px;
+    font-size: 12px;
+}
+
 .action-sidebar {
     background-color: @ballista_panel_bg;
     min-width: 220px;

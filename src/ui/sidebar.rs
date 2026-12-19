@@ -448,7 +448,8 @@ impl Sidebar {
             });
 
             let pop_show = popover.clone();
-            right_click.connect_pressed(move |_g, _n, x, y| {
+            right_click.connect_pressed(move |g, _n, x, y| {
+                g.set_state(gtk::EventSequenceState::Claimed);
                 let rect = gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1);
                 pop_show.set_pointing_to(Some(&rect));
                 pop_show.popup();

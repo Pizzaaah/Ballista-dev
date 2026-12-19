@@ -1,5 +1,13 @@
 # Changelogs
 
+## 0.3.0
+- **OBS-Style Dockable Workspace (`Actions` & `Button Settings`)**:
+  - Added a modular GTK4 `DockManager` allowing both the **Actions** sidebar and **Button Settings** inspector to be docked to any window edge (**Left**, **Right**, **Top**, or **Bottom**), stacked side-by-side/vertically when placed on the same edge, or popped out into independent themed floating windows (**`Actions — Ballista`** and **`Button Settings — Ballista`**) with 1-click **Dock**, edge-picker menu, double-click titlebar re-dock, and close-to-re-dock safety.
+  - **Locked by Default (Zero Default Layout Disruption)**: Ships **Locked** in the familiar default arrangement (**Actions** on Right, **Button Settings** on Bottom, **Full-Height Docks** ON) with zero extra chrome. Locking restricts panel moving and undocking only — divider resizing, double-click size reset, and collapse toggles (`Ctrl+\`, `F9`, `Ctrl+Shift+\`, `Ctrl+J`) remain active at all times.
+  - **OBS-Style Right-Click Docks Menu & Live Expanding Drop Gaps**: Right-clicking panel headers, empty dock areas, divider rails, or the headerbar opens a compact Docks menu (`Lock Docks`, `Full-Height Docks`, `Reset Docks`, `Actions`, `Button Settings`). When unlocked, dragging any dock header near an edge smoothly slides open a live shaded placeholder gap sized to that panel's actual saved dimensions and commits only on release.
+  - **Fluid Inspector Scaling & 2D Canvas Fit**: Upgraded `PropertyInspector` to switch automatically into a stacked vertical layout when docked **Left/Right** or floated narrow (`< 540px`) with fluidly scaling captions, dropdowns, sliders, and inputs (`260–660px`, zero horizontal clipping), and updated `Canvas::update_scale_in_bounds` to fit Stream Deck grids cleanly within both available width and height.
+  - **Backwards-Compatible Layout Persistence**: Extended `window_state.json` with lock state, full-height mode, dock placements, per-orientation dock sizes, and floating window dimensions while seamlessly migrating existing configs.
+
 ## 0.2.15
 - **Unified On-Draw Update Checks & Settings Integration**:
   - Replaced the 4-hour background timer with unified **Ballista + Ballista Market plugin** checks triggered on every window draw (`window.connect_map`, covering cold launches and restores from the system tray) with a 60-second cooldown, strictly gated by the **Automatic update check** toggle (zero polling while hidden in tray).

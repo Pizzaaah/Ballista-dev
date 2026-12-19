@@ -404,6 +404,7 @@ fn label_scroll_height_for_lines(lines: i32) -> (i32, gtk::PolicyType) {
 
 pub struct PropertyInspector {
     pub container: Box,
+    pub header_box: CenterBox,
     pub title_label: Label,
     pub has_assigned_action: Rc<Cell<bool>>,
     pub plugin_settings_button: Button,
@@ -466,6 +467,9 @@ pub struct PropertyInspector {
     pub preview_label_da: gtk::DrawingArea,
     pub preview_label_state: Rc<RefCell<Option<(crate::models::KeyAppearance, bool)>>>,
     pub preview_icon: Picture,
+    pub center_content: Box,
+    pub stack_clamp: adw::Clamp,
+    compact_layout: Cell<bool>,
     pub left_preview_col: Box,
     pub state_dots_box: Box,
     pub radio_state_0: CheckButton,
@@ -530,17 +534,17 @@ fn make_row_subtitle_label(text: &str) -> Label {
     sub.add_css_class("dim-label");
     sub.add_css_class("inspector-row-subtitle");
     sub.set_xalign(0.0);
-    sub.set_halign(gtk::Align::Start);
+    sub.set_halign(gtk::Align::Fill);
+    sub.set_hexpand(true);
     sub.set_wrap(true);
     sub.set_wrap_mode(pango::WrapMode::WordChar);
-    sub.set_max_width_chars(48);
     sub.set_visible(!text.is_empty());
     sub
 }
 
 /// Keeps closed `gtk::DropDown` buttons locked to a clean ellipsized width so long server,
-/// channel, or scene names never stretch the centered inspector column horizontally, while
-/// leaving the opened popup list full-width and readable.
+/// channel, or scene names never stretch the inspector column horizontally, while allowing
+/// the control to shrink and expand fluidly with available width.
 fn apply_ellipsized_dropdown_factory(dd: &DropDown, max_chars: i32) {
     let make_factory = |ellipsize_chars: Option<i32>| {
         let factory = gtk::SignalListItemFactory::new();
@@ -549,7 +553,9 @@ fn apply_ellipsized_dropdown_factory(dd: &DropDown, max_chars: i32) {
                 let lbl = Label::new(None);
                 lbl.set_xalign(0.0);
                 if let Some(mc) = ellipsize_chars {
+                    lbl.set_hexpand(true);
                     lbl.set_ellipsize(pango::EllipsizeMode::End);
+                    lbl.set_width_chars(1);
                     lbl.set_max_width_chars(mc);
                 }
                 item.set_child(Some(&lbl));
@@ -787,20 +793,24 @@ impl PropertyInspector {
 
         // ===================== Tab 1: Appearance Page =====================
         let appearance_box = Box::new(Orientation::Vertical, 8);
-        appearance_box.set_halign(gtk::Align::Start);
+        appearance_box.set_halign(gtk::Align::Fill);
+        appearance_box.set_hexpand(true);
 
         // 1. Label row: text entry + per-position visibility eye + Top / Center / Bottom selector
         let title_row = Box::new(Orientation::Horizontal, 10);
+        title_row.set_hexpand(true);
         title_row.set_margin_bottom(4);
         let title_caption = Label::new(Some("Label:"));
-        title_caption.set_size_request(100, -1);
+        title_caption.add_css_class("inspector-caption");
         title_caption.set_xalign(0.0);
         title_caption.set_valign(gtk::Align::Start);
         title_caption.set_margin_top(7);
 
         let label_controls_col = Box::new(Orientation::Vertical, 6);
+        label_controls_col.set_hexpand(true);
 
         let label_input_row = Box::new(Orientation::Horizontal, 8);
+        label_input_row.set_hexpand(true);
         let title_entry = gtk::TextView::new();
         title_entry.add_css_class("inspector-label-textview");
         title_entry.set_wrap_mode(gtk::WrapMode::None);
@@ -817,12 +827,13 @@ impl PropertyInspector {
             .propagate_natural_height(false)
             .min_content_height(34)
             .max_content_height(34)
+            .hexpand(true)
             .vexpand(false)
             .valign(gtk::Align::Start)
             .child(&title_entry)
             .build();
         title_scroll.add_css_class("inspector-label-scroll");
-        title_scroll.set_size_request(240, 34);
+        title_scroll.set_size_request(-1, 34);
         title_scroll.set_tooltip_text(Some(
             "Edit the selected position's label — Top, Center, and Bottom can all be set at the same time",
         ));
@@ -837,7 +848,7 @@ impl PropertyInspector {
                     scroll_resize.set_vscrollbar_policy(vpol);
                     scroll_resize.set_min_content_height(h);
                     scroll_resize.set_max_content_height(h);
-                    scroll_resize.set_size_request(240, h);
+                    scroll_resize.set_size_request(-1, h);
                 }
             });
         }
@@ -885,16 +896,18 @@ impl PropertyInspector {
 
         // 2. Font Row: per-position Font family, Font size, and Text color
         let font_row = Box::new(Orientation::Horizontal, 10);
+        font_row.set_hexpand(true);
         let font_caption = Label::new(Some("Font:"));
-        font_caption.set_size_request(100, -1);
+        font_caption.add_css_class("inspector-caption");
         font_caption.set_xalign(0.0);
 
         let font_controls_box = Box::new(Orientation::Horizontal, 6);
+        font_controls_box.set_hexpand(true);
 
         let font_dialog = FontDialog::builder().title("Select Key Font").build();
         let font_dialog_button = FontDialogButton::new(Some(font_dialog));
         font_dialog_button.set_level(gtk::FontLevel::Face);
-        font_dialog_button.set_size_request(158, -1);
+        font_dialog_button.set_hexpand(true);
 
         let font_size_spin = SpinButton::with_range(6.0, 48.0, 1.0);
         font_size_spin.set_value(11.0);
@@ -915,8 +928,10 @@ impl PropertyInspector {
 
         // 3. Button Color Row (Pre-configured chips removed per user request)
         let btn_color_row = Box::new(Orientation::Horizontal, 10);
+        btn_color_row.set_hexpand(true);
         let btn_color_caption = Label::new(Some("Button Color:"));
-        btn_color_caption.set_size_request(100, -1);
+        btn_color_caption.add_css_class("inspector-caption");
+        btn_color_caption.set_wrap(true);
         btn_color_caption.set_xalign(0.0);
 
         let bg_dialog = ColorDialog::builder().with_alpha(false).build();
@@ -934,8 +949,9 @@ impl PropertyInspector {
 
         // 6. Icon Row
         let icon_row = Box::new(Orientation::Horizontal, 10);
+        icon_row.set_hexpand(true);
         let icon_caption = Label::new(Some("Icon:"));
-        icon_caption.set_size_request(100, -1);
+        icon_caption.add_css_class("inspector-caption");
         icon_caption.set_xalign(0.0);
         let browse_icon_btn = Button::with_label("Browse Icon...");
         let clear_icon_btn = Button::with_label("Remove Icon");
@@ -948,8 +964,10 @@ impl PropertyInspector {
 
         // 7. Icon Scale Row (20% - 100%)
         let scale_row = Box::new(Orientation::Horizontal, 10);
+        scale_row.set_hexpand(true);
         let scale_caption = Label::new(Some("Icon Scale:"));
-        scale_caption.set_size_request(100, -1);
+        scale_caption.add_css_class("inspector-caption");
+        scale_caption.set_wrap(true);
         scale_caption.set_xalign(0.0);
 
         let icon_scale_spin = SpinButton::with_range(20.0, 100.0, 5.0);
@@ -964,9 +982,10 @@ impl PropertyInspector {
 
         // ===================== Tab 2: Action Settings Page =====================
         let action_box = Box::new(Orientation::Vertical, 8);
-        action_box.set_halign(gtk::Align::Start);
+        action_box.set_halign(gtk::Align::Fill);
+        action_box.set_hexpand(true);
 
-        let empty_action_label = Label::new(Some("No action assigned to this key.\nDrag and drop an action from the library on the right to configure it."));
+        let empty_action_label = Label::new(Some("No action assigned to this key.\nDrag and drop an action from the library to configure it."));
         empty_action_label.set_wrap(true);
         empty_action_label.set_wrap_mode(pango::WrapMode::WordChar);
         empty_action_label.set_max_width_chars(46);
@@ -979,14 +998,16 @@ impl PropertyInspector {
 
         // Target Application Dropdown for AppLauncher
         let app_row = Box::new(Orientation::Horizontal, 10);
+        app_row.set_hexpand(true);
         app_row.set_visible(false);
         let app_caption = Label::new(Some("Application:"));
-        app_caption.set_size_request(100, -1);
+        app_caption.add_css_class("inspector-caption");
+        app_caption.set_wrap(true);
         app_caption.set_xalign(0.0);
 
         let dummy_list = StringList::new(&["Loading Applications..."]);
         let app_dropdown = DropDown::new(Some(dummy_list), Option::<gtk::Expression>::None);
-        app_dropdown.set_size_request(280, -1);
+        app_dropdown.set_hexpand(true);
         apply_ellipsized_dropdown_factory(&app_dropdown, 30);
 
         app_row.append(&app_caption);
@@ -995,14 +1016,17 @@ impl PropertyInspector {
 
         // Parameter 2: Extra Launch arguments
         let args_row = Box::new(Orientation::Horizontal, 10);
+        args_row.set_hexpand(true);
         args_row.set_visible(false);
         let args_caption = Label::new(Some("Arguments:"));
-        args_caption.set_size_request(100, -1);
+        args_caption.add_css_class("inspector-caption");
+        args_caption.set_wrap(true);
         args_caption.set_xalign(0.0);
 
         let args_entry = Entry::new();
         args_entry.set_placeholder_text(Some("Optional command line flags..."));
-        args_entry.set_size_request(280, -1);
+        args_entry.set_hexpand(true);
+        args_entry.set_width_chars(8);
 
         args_row.append(&args_caption);
         args_row.append(&args_entry);
@@ -1011,20 +1035,22 @@ impl PropertyInspector {
         // Action info row for actions with no extra settings (unified flat layout matching Appearance)
         let action_info_box = Box::new(Orientation::Vertical, 10);
         action_info_box.set_visible(false);
-        action_info_box.set_halign(gtk::Align::Start);
+        action_info_box.set_halign(gtk::Align::Fill);
+        action_info_box.set_hexpand(true);
 
         let info_name_row = Box::new(Orientation::Horizontal, 10);
+        info_name_row.set_hexpand(true);
         let info_name_caption = Label::new(Some("Action:"));
-        info_name_caption.set_size_request(100, -1);
+        info_name_caption.add_css_class("inspector-caption");
         info_name_caption.set_xalign(0.0);
         info_name_caption.set_valign(gtk::Align::Start);
 
         let action_info_name = Label::new(None);
         action_info_name.set_xalign(0.0);
         action_info_name.set_valign(gtk::Align::Start);
+        action_info_name.set_hexpand(true);
         action_info_name.set_wrap(true);
         action_info_name.set_wrap_mode(pango::WrapMode::WordChar);
-        action_info_name.set_max_width_chars(38);
         action_info_name.add_css_class("heading");
 
         info_name_row.append(&info_name_caption);
@@ -1032,17 +1058,19 @@ impl PropertyInspector {
         action_info_box.append(&info_name_row);
 
         let info_desc_row = Box::new(Orientation::Horizontal, 10);
+        info_desc_row.set_hexpand(true);
         let info_desc_caption = Label::new(Some("Description:"));
-        info_desc_caption.set_size_request(100, -1);
+        info_desc_caption.add_css_class("inspector-caption");
+        info_desc_caption.set_wrap(true);
         info_desc_caption.set_xalign(0.0);
         info_desc_caption.set_valign(gtk::Align::Start);
 
         let action_info_desc = Label::new(None);
         action_info_desc.set_xalign(0.0);
         action_info_desc.set_valign(gtk::Align::Start);
+        action_info_desc.set_hexpand(true);
         action_info_desc.set_wrap(true);
         action_info_desc.set_wrap_mode(pango::WrapMode::WordChar);
-        action_info_desc.set_max_width_chars(40);
         action_info_desc.add_css_class("dim-label");
 
         info_desc_row.append(&info_desc_caption);
@@ -1054,13 +1082,15 @@ impl PropertyInspector {
         // Dynamic Action Settings Container (unified flat layout matching Appearance)
         let dynamic_settings_box = Box::new(Orientation::Vertical, 10);
         dynamic_settings_box.set_visible(false);
-        dynamic_settings_box.set_halign(gtk::Align::Start);
+        dynamic_settings_box.set_halign(gtk::Align::Fill);
+        dynamic_settings_box.set_hexpand(true);
         action_box.append(&dynamic_settings_box);
 
         // Native Multi-Action Step Sequence Editor Container
         let multi_action_box = Box::new(Orientation::Vertical, 8);
         multi_action_box.set_visible(false);
-        multi_action_box.set_halign(gtk::Align::Start);
+        multi_action_box.set_halign(gtk::Align::Fill);
+        multi_action_box.set_hexpand(true);
         multi_action_box.set_margin_top(6);
         action_box.append(&multi_action_box);
 
@@ -1090,8 +1120,10 @@ impl PropertyInspector {
         swipe_row.set_visible(false);
 
         let swipe_header_row = Box::new(Orientation::Horizontal, 10);
+        swipe_header_row.set_hexpand(true);
         let swipe_caption = Label::new(Some("Swipe Action:"));
-        swipe_caption.set_size_request(100, -1);
+        swipe_caption.add_css_class("inspector-caption");
+        swipe_caption.set_wrap(true);
         swipe_caption.set_xalign(0.0);
 
         let swipe_list = StringList::new(&[
@@ -1100,13 +1132,18 @@ impl PropertyInspector {
             "Send to Touch Strip Action",
         ]);
         let swipe_dropdown = DropDown::new(Some(swipe_list), Option::<gtk::Expression>::None);
-        swipe_dropdown.set_size_request(280, -1);
+        swipe_dropdown.set_hexpand(true);
+        apply_ellipsized_dropdown_factory(&swipe_dropdown, 32);
         swipe_header_row.append(&swipe_caption);
         swipe_header_row.append(&swipe_dropdown);
 
         let swipe_info_label = Label::new(Some("Swipe Left / Right to switch pages, or forward swipes to an active Touch Strip action"));
         swipe_info_label.set_xalign(0.0);
-        swipe_info_label.set_margin_start(110);
+        swipe_info_label.set_wrap(true);
+        swipe_info_label.set_wrap_mode(pango::WrapMode::WordChar);
+        swipe_info_label.set_hexpand(true);
+        swipe_info_label.add_css_class("dim-label");
+        swipe_info_label.add_css_class("inspector-row-subtitle");
 
         swipe_row.append(&swipe_header_row);
         swipe_row.append(&swipe_info_label);
@@ -1158,6 +1195,7 @@ impl PropertyInspector {
 
         Self {
             container,
+            header_box,
             title_label,
             has_assigned_action: Rc::new(Cell::new(false)),
             plugin_settings_button,
@@ -1212,6 +1250,9 @@ impl PropertyInspector {
             preview_label_da,
             preview_label_state,
             preview_icon,
+            center_content,
+            stack_clamp,
+            compact_layout: Cell::new(false),
             left_preview_col,
             state_dots_box,
             radio_state_0,
@@ -1237,6 +1278,52 @@ impl PropertyInspector {
             is_live_syncing: Rc::new(Cell::new(false)),
             preview_css_provider,
             last_preview_css: Rc::new(RefCell::new(String::new())),
+        }
+    }
+
+    pub fn cancel_hotkey_capture() {
+        finish_hotkey_capture_session(false);
+    }
+
+    /// Switches between wide horizontal layout (preview beside form, ideal for Bottom/Top docks)
+    /// and compact vertical layout (preview stacked above form, scaling fluidly to available width
+    /// for Left/Right or narrow Floating docks).
+    pub fn set_compact_layout(&self, compact: bool) {
+        if self.compact_layout.replace(compact) == compact {
+            return;
+        }
+        if compact {
+            self.center_content.set_orientation(Orientation::Vertical);
+            self.center_content.set_spacing(12);
+            self.center_content.set_halign(gtk::Align::Fill);
+            self.center_content.set_hexpand(true);
+            self.center_content.set_margin_start(6);
+            self.center_content.set_margin_end(6);
+            self.left_preview_col.set_halign(gtk::Align::Center);
+            self.stack_clamp.set_maximum_size(640);
+            self.stack_clamp.set_tightening_threshold(420);
+            self.stack_clamp.set_halign(gtk::Align::Fill);
+            self.stack_clamp.set_hexpand(true);
+            self.stack.set_size_request(-1, -1);
+            self.stack.set_halign(gtk::Align::Fill);
+            self.stack.set_hexpand(true);
+            self.container.add_css_class("inspector-compact");
+        } else {
+            self.center_content.set_orientation(Orientation::Horizontal);
+            self.center_content.set_spacing(28);
+            self.center_content.set_halign(gtk::Align::Center);
+            self.center_content.set_hexpand(false);
+            self.center_content.set_margin_start(0);
+            self.center_content.set_margin_end(0);
+            self.left_preview_col.set_halign(gtk::Align::Start);
+            self.stack_clamp.set_maximum_size(460);
+            self.stack_clamp.set_tightening_threshold(460);
+            self.stack_clamp.set_halign(gtk::Align::Start);
+            self.stack_clamp.set_hexpand(false);
+            self.stack.set_size_request(440, -1);
+            self.stack.set_halign(gtk::Align::Start);
+            self.stack.set_hexpand(false);
+            self.container.remove_css_class("inspector-compact");
         }
     }
 
@@ -1659,12 +1746,15 @@ impl PropertyInspector {
 
                         for row in &config_rows {
                             let row_box = Box::new(Orientation::Horizontal, 10);
+                            row_box.set_hexpand(true);
                             let mut subtitle_below: Option<Label> = None;
 
                             let caption_text =
                                 crate::core::plugin_bridge::format_inspector_caption(row.title());
                             let caption = Label::new(Some(&caption_text));
-                            caption.set_size_request(100, -1);
+                            caption.add_css_class("inspector-caption");
+                            caption.set_wrap(true);
+                            caption.set_wrap_mode(pango::WrapMode::WordChar);
                             caption.set_xalign(0.0);
                             row_box.append(&caption);
 
@@ -1673,7 +1763,7 @@ impl PropertyInspector {
                                     let str_opts: Vec<&str> = options.iter().map(|s| s.as_str()).collect();
                                     let model = gtk::StringList::new(&str_opts);
                                     let dropdown = DropDown::new(Some(model), Option::<gtk::Expression>::None);
-                                    dropdown.set_size_request(280, -1);
+                                    dropdown.set_hexpand(true);
                                     apply_ellipsized_dropdown_factory(&dropdown, 30);
 
                                     if let Some(saved) = act.parameters.get(&row.key) {
@@ -1726,7 +1816,8 @@ impl PropertyInspector {
                                     let text = act.parameters.get(&row.key).cloned().unwrap_or_else(|| default_text.clone());
                                     let entry = Entry::new();
                                     entry.set_text(&text);
-                                    entry.set_size_request(280, -1);
+                                    entry.set_hexpand(true);
+                                    entry.set_width_chars(8);
 
                                     let on_param = self.on_parameter_changed.clone();
                                     let param_key = row.key.clone();
@@ -2641,6 +2732,7 @@ impl PropertyInspector {
                     .unwrap_or_else(|| Box::new(Orientation::Horizontal, 10))
             } else {
                 let b = Box::new(Orientation::Horizontal, 10);
+                b.set_hexpand(true);
                 if row.depth > 0 {
                     b.set_margin_start((row.depth as i32) * 14);
                 }
@@ -2659,7 +2751,7 @@ impl PropertyInspector {
                 }
             } else {
                 let caption = Label::new(Some(&caption_text));
-                caption.set_size_request(120, -1);
+                caption.add_css_class("inspector-caption");
                 caption.set_xalign(0.0);
                 caption.set_wrap(true);
                 caption.set_wrap_mode(pango::WrapMode::WordChar);
@@ -2679,7 +2771,7 @@ impl PropertyInspector {
                         "string",
                     );
                     let dd = DropDown::new(Some(model), Some(search_expr));
-                    dd.set_size_request(if is_inline { 160 } else { 280 }, -1);
+                    dd.set_hexpand(true);
                     apply_ellipsized_dropdown_factory(&dd, if is_inline { 18 } else { 30 });
                     dd.set_enable_search(row.options.len() > 8);
                     dd.set_sensitive(row.sensitive);
@@ -2737,7 +2829,8 @@ impl PropertyInspector {
                     }
                     entry.set_editable(row.editable);
                     entry.set_sensitive(row.sensitive);
-                    entry.set_size_request(if is_inline { 160 } else { 280 }, -1);
+                    entry.set_hexpand(true);
+                    entry.set_width_chars(8);
 
                     let on_row_changed = self.on_config_row_changed.clone();
                     entry.connect_changed(move |e| {
@@ -2755,6 +2848,7 @@ impl PropertyInspector {
                 }
                 "HotkeyRow" => {
                     let hk_box = Box::new(Orientation::Horizontal, 6);
+                    hk_box.set_hexpand(true);
                     hk_box.set_sensitive(row.sensitive);
 
                     let entry = Entry::new();
@@ -2764,7 +2858,8 @@ impl PropertyInspector {
                         entry.set_tooltip_text(Some(&row.subtitle));
                     }
                     entry.set_editable(row.editable);
-                    entry.set_size_request(if is_inline { 115 } else { 190 }, -1);
+                    entry.set_hexpand(true);
+                    entry.set_width_chars(6);
 
                     let on_row_changed = self.on_config_row_changed.clone();
                     entry.connect_changed(move |e| {
@@ -2794,7 +2889,8 @@ impl PropertyInspector {
                     entry.set_show_peek_icon(true);
                     entry.set_editable(row.editable);
                     entry.set_sensitive(row.sensitive);
-                    entry.set_size_request(if is_inline { 160 } else { 280 }, -1);
+                    entry.set_hexpand(true);
+                    entry.set_width_chars(8);
 
                     let on_row_changed = self.on_config_row_changed.clone();
                     entry.connect_changed(move |e| {
@@ -2842,7 +2938,8 @@ impl PropertyInspector {
                     scale.set_value_pos(gtk::PositionType::Right);
                     scale.set_value(row.value);
                     scale.set_sensitive(row.sensitive);
-                    scale.set_size_request(if is_inline { 160 } else { 280 }, -1);
+                    scale.set_hexpand(true);
+                    scale.set_size_request(80, -1);
                     scale.set_valign(gtk::Align::Center);
 
                     let on_row_changed = self.on_config_row_changed.clone();
@@ -2933,7 +3030,7 @@ impl PropertyInspector {
                     font_btn.set_use_font(false);
                     font_btn.set_use_size(false);
                     font_btn.set_sensitive(row.sensitive);
-                    font_btn.set_size_request(if is_inline { 140 } else { 220 }, -1);
+                    font_btn.set_hexpand(true);
                     if is_inline && !row.subtitle.is_empty() {
                         font_btn.set_tooltip_text(Some(&row.subtitle));
                     }
