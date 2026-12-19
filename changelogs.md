@@ -1,5 +1,11 @@
 # Changelogs
 
+## 0.3.2
+- **Fixed Dock Divider Rail Clicks Breaking Compact Window Size Restoration**:
+  - Guarded open dock divider drag gestures with `drag_did_resize` and explicit primary-button filtering (`set_button(1)`) so clicking an open divider rail without dragging (or with sub-pixel jitter) is a complete no-op and never rescales the canvas, widens the outer window, or clears the pre-expansion restore stack.
+  - Hardened double-click-to-reset (`n_press == 2`) on open divider rails to skip no-op resets, shrink the Stream Deck canvas *before* measuring GTK minimum bounds when growing toward default, clamp strictly within current window dimensions (`compute_double_click_reset_size`), suppress manual-resize detection during the reset, and preserve compact window restoration on collapse.
+  - Added post-settle window-size baseline synchronization (`sync_known_window_size_after_settle`) across dock expand, collapse, drag, and reset transitions so compositor `min_size` auto-expansion is never later misclassified as a manual user resize.
+
 ## 0.3.1
 - **Fixed Dock Resize Expanding the Main Window on KDE Wayland (and Other Wayland/X11 Compositors)**:
   - Snapshotted workspace bounds and opposite-edge dock space at divider drag start so resizing a dock vertically or horizontally can never enter a window-growth feedback loop.
