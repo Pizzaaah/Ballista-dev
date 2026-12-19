@@ -359,17 +359,17 @@ impl MainWindow {
         {
             let dm_w = dock_manager.clone();
             window.connect_default_width_notify(move |_| {
-                dm_w.update_canvas_scale();
+                dm_w.on_main_window_size_changed();
             });
             let dm_h = dock_manager.clone();
             window.connect_default_height_notify(move |_| {
-                dm_h.update_canvas_scale();
+                dm_h.on_main_window_size_changed();
             });
             let dm_max = dock_manager.clone();
             window.connect_maximized_notify(move |_| {
                 let dm_idle = dm_max.clone();
                 glib::idle_add_local_once(move || {
-                    dm_idle.update_canvas_scale();
+                    dm_idle.on_main_window_size_changed();
                 });
             });
         }

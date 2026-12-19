@@ -310,9 +310,87 @@ pub struct DockManager {
     state: Rc<RefCell<DockState>>,
     sidebar_chrome: DockPanelChrome,
     inspector_chrome: DockPanelChrome,
+    divider_grips: RefCell<Vec<(gtk::Widget, bool)>>,
+    expand_w_stack: RefCell<Vec<i32>>,
+    expand_h_stack: RefCell<Vec<i32>>,
+    suppress_resize_until: Cell<Option<std::time::Instant>>,
+    last_known_win_size: Cell<(i32, i32)>,
+    pending_win_size: Cell<Option<(i32, i32)>>,
     floating_sidebar: RefCell<Option<FloatingDockWindow>>,
     floating_inspector: RefCell<Option<FloatingDockWindow>>,
     is_quitting: Cell<bool>,
+}
+
+fn is_window_constrained(win: &adw::ApplicationWindow) -> bool {
+    if win.is_maximized() || win.is_fullscreen() {
+        return true;
+    }
+    if let Some(surface) = win.surface() {
+        if let Ok(tl) = surface.downcast::<gtk::gdk::Toplevel>() {
+            let st = tl.state();
+            if st.intersects(
+                gtk::gdk::ToplevelState::MAXIMIZED
+                    | gtk::gdk::ToplevelState::FULLSCREEN
+                    | gtk::gdk::ToplevelState::TILED
+                    | gtk::gdk::ToplevelState::TOP_TILED
+                    | gtk::gdk::ToplevelState::RIGHT_TILED
+                    | gtk::gdk::ToplevelState::BOTTOM_TILED
+                    | gtk::gdk::ToplevelState::LEFT_TILED,
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Pure per-axis expand/collapse window-size restore tracker (tested independently of GTK).
+fn update_axis_restore_stack(
+    stack: &mut Vec<i32>,
+    prev_visible_edges: usize,
+    new_visible_edges: usize,
+    current_window_dim: i32,
+) -> Option<i32> {
+    if new_visible_edges > prev_visible_edges {
+        for _ in prev_visible_edges..new_visible_edges {
+            stack.push(current_window_dim);
+        }
+        None
+    } else if new_visible_edges < prev_visible_edges {
+        let mut restored = None;
+        for _ in new_visible_edges..prev_visible_edges {
+            if let Some(saved) = stack.pop() {
+                restored = Some(saved);
+            }
+        }
+        restored.filter(|&saved| saved < current_window_dim)
+    } else {
+        None
+    }
+}
+
+fn count_visible_axis_edges(st: &DockState, vertical_edges: bool) -> usize {
+    let edges = if vertical_edges {
+        [DockPlacement::Left, DockPlacement::Right]
+    } else {
+        [DockPlacement::Top, DockPlacement::Bottom]
+    };
+    edges
+        .into_iter()
+        .filter(|&e| st.panels_on_edge(e).iter().any(|p| !st.is_hidden(*p)))
+        .count()
+}
+
+fn compute_max_fitting_dock_size(
+    avail_total: i32,
+    canvas_min: i32,
+    reserved_other: i32,
+    min_sz: i32,
+    max_sz_cap: i32,
+) -> i32 {
+    // 4px safety slack ensures min-size rounding never forces the compositor to grow the outer window
+    let max_fit = avail_total - canvas_min - reserved_other - 4;
+    max_fit.clamp(min_sz, max_sz_cap)
 }
 
 fn detach_from_parent(widget: &impl IsA<gtk::Widget>) {
@@ -467,6 +545,12 @@ impl DockManager {
             state,
             sidebar_chrome,
             inspector_chrome,
+            divider_grips: RefCell::new(Vec::new()),
+            expand_w_stack: RefCell::new(Vec::new()),
+            expand_h_stack: RefCell::new(Vec::new()),
+            suppress_resize_until: Cell::new(None),
+            last_known_win_size: Cell::new((initial_state.window_width, initial_state.window_height)),
+            pending_win_size: Cell::new(None),
             floating_sidebar: RefCell::new(None),
             floating_inspector: RefCell::new(None),
             is_quitting: Cell::new(false),
@@ -537,6 +621,7 @@ impl DockManager {
         header.set_hexpand(true);
         header.set_vexpand(false);
         header.set_cursor_from_name(Some("grab"));
+        header.set_tooltip_text(Some("Drag to move · Right-click to lock"));
 
         let start_box = gtk::Box::new(Orientation::Horizontal, 6);
         start_box.set_valign(gtk::Align::Center);
@@ -836,29 +921,33 @@ impl DockManager {
         }
         self.drop_overlay.set_visible(false);
         self.update_dock_headers_visibility();
+        self.update_divider_tooltips();
         self.persist_state_debounced();
     }
 
     pub fn set_full_height_docks(self: &Rc<Self>, full_height: bool) {
-        {
+        let prev_st = {
             let mut st = self.state.borrow_mut();
             if st.full_height_docks == full_height {
                 return;
             }
+            let prev = *st;
             st.full_height_docks = full_height;
-        }
-        self.rebuild_layout();
+            prev
+        };
+        self.apply_layout_transition(prev_st);
         self.persist_state_debounced();
     }
 
     pub fn set_panel_hidden(self: &Rc<Self>, panel: DockPanelId, hidden: bool) {
-        let placement = {
+        let (prev_st, placement) = {
             let mut st = self.state.borrow_mut();
             if st.is_hidden(panel) == hidden {
                 return;
             }
+            let prev = *st;
             st.set_hidden(panel, hidden);
-            st.placement(panel)
+            (prev, st.placement(panel))
         };
 
         if placement == DockPlacement::Floating {
@@ -878,15 +967,16 @@ impl DockManager {
                 }
             }
         } else {
-            self.rebuild_layout();
+            self.apply_layout_transition(prev_st);
         }
 
         self.persist_state_debounced();
     }
 
     pub fn set_panel_placement(self: &Rc<Self>, panel: DockPanelId, target: DockPlacement) {
-        let prev = {
+        let (prev_st, prev) = {
             let mut st = self.state.borrow_mut();
+            let prev_st = *st;
             let prev = st.placement(panel);
             if prev == target {
                 // If already floating/docked there and hidden, unhide it
@@ -914,28 +1004,141 @@ impl DockManager {
                 }
                 st.set_hidden(panel, false);
             }
-            prev
+            (prev_st, prev)
         };
 
         if prev == DockPlacement::Floating && target != DockPlacement::Floating {
             self.close_floating_window(panel);
         }
 
-        self.rebuild_layout();
+        self.apply_layout_transition(prev_st);
         self.persist_state_debounced();
     }
 
     pub fn reset_layout(self: &Rc<Self>) {
         self.close_floating_window(DockPanelId::Sidebar);
         self.close_floating_window(DockPanelId::Inspector);
-        {
+        self.expand_w_stack.borrow_mut().clear();
+        self.expand_h_stack.borrow_mut().clear();
+        self.pending_win_size.set(None);
+        let prev_st = {
             let mut st = self.state.borrow_mut();
+            let prev = *st;
             let mut tmp = WindowState::default();
             tmp.reset_dock_layout();
             *st = DockState::from_window_state(&tmp);
-        }
-        self.rebuild_layout();
+            prev
+        };
+        self.apply_layout_transition(prev_st);
         self.persist_state_debounced();
+    }
+
+    fn suppress_manual_resize_for_ms(&self, ms: u64) {
+        self.suppress_resize_until
+            .set(Some(std::time::Instant::now() + std::time::Duration::from_millis(ms)));
+    }
+
+    fn is_manual_resize_suppressed(&self) -> bool {
+        self.suppress_resize_until
+            .get()
+            .map(|until| std::time::Instant::now() < until)
+            .unwrap_or(false)
+    }
+
+    /// Called whenever the main window's width/height changes. Respects manual user resizes
+    /// (clearing any pending pre-expansion restore on that axis) and rescales the Canvas.
+    pub fn on_main_window_size_changed(&self) {
+        let cur_w = self.main_window.width().max(self.main_window.default_width());
+        let cur_h = self.main_window.height().max(self.main_window.default_height());
+        let (prev_w, prev_h) = self.last_known_win_size.replace((cur_w, cur_h));
+
+        if !self.is_manual_resize_suppressed() && !is_window_constrained(&self.main_window) {
+            if cur_w > 0 && prev_w > 0 && (cur_w - prev_w).abs() > 2 {
+                self.expand_w_stack.borrow_mut().clear();
+                self.pending_win_size.set(None);
+            }
+            if cur_h > 0 && prev_h > 0 && (cur_h - prev_h).abs() > 2 {
+                self.expand_h_stack.borrow_mut().clear();
+                self.pending_win_size.set(None);
+            }
+        }
+
+        self.update_canvas_scale();
+    }
+
+    /// Unified layout transition handler used on every dock expand, collapse, move, or reset:
+    /// 1. Tracks per-axis pre-expansion window size (skipping maximized/fullscreen/tiled windows).
+    /// 2. Scales the Canvas *before* mounting expanded docks or shrinking the window (stops ratcheting
+    ///    and lets GTK4 shrink back to compact dimensions on collapse).
+    /// 3. Restores pre-expansion window size via `set_default_size` when docks collapse.
+    fn apply_layout_transition(self: &Rc<Self>, prev_st: DockState) {
+        let new_st = *self.state.borrow();
+        let cur_w = self.main_window.width();
+        let cur_h = self.main_window.height();
+
+        let mut target_win_w: Option<i32> = None;
+        let mut target_win_h: Option<i32> = None;
+
+        if self.main_window.is_visible()
+            && cur_w > 200
+            && cur_h > 200
+            && !is_window_constrained(&self.main_window)
+        {
+            let prev_lr = count_visible_axis_edges(&prev_st, true);
+            let new_lr = count_visible_axis_edges(&new_st, true);
+            target_win_w = update_axis_restore_stack(
+                &mut self.expand_w_stack.borrow_mut(),
+                prev_lr,
+                new_lr,
+                cur_w,
+            );
+
+            let prev_tb = count_visible_axis_edges(&prev_st, false);
+            let new_tb = count_visible_axis_edges(&new_st, false);
+            target_win_h = update_axis_restore_stack(
+                &mut self.expand_h_stack.borrow_mut(),
+                prev_tb,
+                new_tb,
+                cur_h,
+            );
+        } else if is_window_constrained(&self.main_window) {
+            self.expand_w_stack.borrow_mut().clear();
+            self.expand_h_stack.borrow_mut().clear();
+        }
+
+        self.suppress_manual_resize_for_ms(400);
+
+        let eff_w = target_win_w.unwrap_or_else(|| cur_w.max(600));
+        let eff_h = target_win_h.unwrap_or_else(|| cur_h.max(400));
+
+        if target_win_w.is_some() || target_win_h.is_some() {
+            let restore_w = target_win_w.unwrap_or(cur_w);
+            let restore_h = target_win_h.unwrap_or(cur_h);
+            self.pending_win_size.set(Some((restore_w, restore_h)));
+            self.last_known_win_size.set((restore_w, restore_h));
+        } else {
+            self.pending_win_size.set(None);
+        }
+
+        // Shrink/fit Canvas FIRST using target window dimensions so expanding a dock never ratchets
+        // the window wider and collapsing a dock allows GTK4 to shrink the window back cleanly.
+        let (avail_w, avail_h) = self.compute_canvas_bounds_for_window(eff_w, eff_h);
+        if self.canvas.update_scale_in_bounds(avail_w, avail_h) {
+            self.canvas.render_profile_page(&self.profile.borrow());
+        }
+
+        self.rebuild_layout();
+
+        if let Some((restore_w, restore_h)) = self.pending_win_size.get() {
+            self.main_window.set_default_size(restore_w, restore_h);
+            let pending_clear = Rc::downgrade(self);
+            glib::timeout_add_local_once(std::time::Duration::from_millis(350), move || {
+                if let Some(m) = pending_clear.upgrade() {
+                    m.pending_win_size.set(None);
+                    m.update_canvas_scale();
+                }
+            });
+        }
     }
 
     /// Presents the Actions sidebar (unhiding or raising its floating window) and focuses its search entry.
@@ -978,8 +1181,12 @@ impl DockManager {
             }
         }
         let st = *self.state.borrow();
-        let w = self.main_window.width().max(600);
-        let h = self.main_window.height().max(400);
+        let (w, h) = self.pending_win_size.get().unwrap_or_else(|| {
+            (
+                self.main_window.width().max(600),
+                self.main_window.height().max(400),
+            )
+        });
         target.window_width = w;
         target.window_height = h;
         target.docks_locked = st.docks_locked;
@@ -1017,9 +1224,13 @@ impl DockManager {
             }
         }
         let st = *self.state.borrow();
-        let w = self.main_window.width().max(600);
-        let h = self.main_window.height().max(400);
-        let (_, avail_h) = self.compute_canvas_bounds();
+        let (w, h) = self.pending_win_size.get().unwrap_or_else(|| {
+            (
+                self.main_window.width().max(600),
+                self.main_window.height().max(400),
+            )
+        });
+        let (_, avail_h) = self.compute_canvas_bounds_for_window(w, h);
         WindowState::mutate_debounced(move |s| {
             s.window_width = w;
             s.window_height = h;
@@ -1267,8 +1478,59 @@ impl DockManager {
         self.inspector_chrome.header.set_visible(!locked);
     }
 
+    fn update_divider_tooltips(&self) {
+        let locked = self.is_locked();
+        for (grip, collapsed) in self.divider_grips.borrow().iter() {
+            let tip = if *collapsed {
+                "Right-click for dock options"
+            } else if locked {
+                "Right-click to unlock docks"
+            } else {
+                "Right-click to lock docks"
+            };
+            grip.set_tooltip_text(Some(tip));
+        }
+    }
+
+    fn edge_reserved_px(st: &DockState, edge: DockPlacement) -> i32 {
+        let panels = st.panels_on_edge(edge);
+        if panels.is_empty() {
+            return 0;
+        }
+        let any_visible = panels.iter().any(|p| !st.is_hidden(*p));
+        if !any_visible {
+            return 14;
+        }
+        let size = panels
+            .iter()
+            .filter(|p| !st.is_hidden(**p))
+            .map(|p| st.edge_size_for(*p, edge))
+            .max()
+            .unwrap_or(240);
+        size + 14
+    }
+
+    fn compute_canvas_bounds_for_window(&self, win_w: i32, win_h: i32) -> (i32, i32) {
+        let st = *self.state.borrow();
+        let total_w = win_w.max(600);
+        let total_h = (win_h.max(400) - 48).max(320);
+
+        let avail_w = (total_w
+            - Self::edge_reserved_px(&st, DockPlacement::Left)
+            - Self::edge_reserved_px(&st, DockPlacement::Right))
+        .max(240);
+        let avail_h = (total_h
+            - Self::edge_reserved_px(&st, DockPlacement::Top)
+            - Self::edge_reserved_px(&st, DockPlacement::Bottom))
+        .max(240);
+        (avail_w, avail_h)
+    }
+
     /// Computes available `(width, height)` for the central Canvas accounting for visible docked panels.
     pub fn compute_canvas_bounds(&self) -> (i32, i32) {
+        if let Some((pw, ph)) = self.pending_win_size.get() {
+            return self.compute_canvas_bounds_for_window(pw, ph);
+        }
         let st = *self.state.borrow();
         let total_w = {
             let lw = self.layout_host.width();
@@ -1287,28 +1549,14 @@ impl DockManager {
             }
         };
 
-        let edge_taken = |edge: DockPlacement| -> i32 {
-            let panels = st.panels_on_edge(edge);
-            if panels.is_empty() {
-                return 0;
-            }
-            let any_visible = panels.iter().any(|p| !st.is_hidden(*p));
-            if !any_visible {
-                return 14;
-            }
-            let size = panels
-                .iter()
-                .filter(|p| !st.is_hidden(**p))
-                .map(|p| st.edge_size_for(*p, edge))
-                .max()
-                .unwrap_or(240);
-            size + 14
-        };
-
-        let avail_w = (total_w - edge_taken(DockPlacement::Left) - edge_taken(DockPlacement::Right))
-            .max(260);
-        let avail_h = (total_h - edge_taken(DockPlacement::Top) - edge_taken(DockPlacement::Bottom))
-            .max(260);
+        let avail_w = (total_w
+            - Self::edge_reserved_px(&st, DockPlacement::Left)
+            - Self::edge_reserved_px(&st, DockPlacement::Right))
+        .max(240);
+        let avail_h = (total_h
+            - Self::edge_reserved_px(&st, DockPlacement::Top)
+            - Self::edge_reserved_px(&st, DockPlacement::Bottom))
+        .max(240);
         (avail_w, avail_h)
     }
 
@@ -1508,13 +1756,15 @@ impl DockManager {
             toggle_btn.connect_clicked(move |_| {
                 if let Some(m) = mgr.upgrade() {
                     let target_hide = !all_hidden;
-                    {
+                    let prev_st = {
                         let mut st = m.state.borrow_mut();
+                        let prev = *st;
                         for &p in &panels_vec {
                             st.set_hidden(p, target_hide);
                         }
-                    }
-                    m.rebuild_layout();
+                        prev
+                    };
+                    m.apply_layout_transition(prev_st);
                     m.persist_state_debounced();
                 }
             });
@@ -1523,21 +1773,37 @@ impl DockManager {
         // Wire resize drag + single-click-to-unhide / double-click-to-reset on both grips
         let live_sz = Rc::new(Cell::new(current_sz));
         let (min_sz, max_sz_cap) = DockState::min_max_for_edge(panels, edge);
+        let opposite_edge = match edge {
+            DockPlacement::Left => DockPlacement::Right,
+            DockPlacement::Right => DockPlacement::Left,
+            DockPlacement::Top => DockPlacement::Bottom,
+            DockPlacement::Bottom => DockPlacement::Top,
+            DockPlacement::Floating => DockPlacement::Floating,
+        };
 
         for grip in [&start_grip, &end_grip] {
+            self.divider_grips
+                .borrow_mut()
+                .push((grip.clone().upcast(), all_hidden));
+
             let drag = gtk::GestureDrag::new();
             let drag_active = Rc::new(Cell::new(false));
             let drag_start_coord = Rc::new(Cell::new(0.0f64));
             let drag_start_sz = Rc::new(Cell::new(current_sz));
+            let drag_start_total = Rc::new(Cell::new(0i32));
+            let drag_start_reserved = Rc::new(Cell::new(14i32));
 
             {
                 let active_b = drag_active.clone();
                 let start_c_b = drag_start_coord.clone();
                 let start_sz_b = drag_start_sz.clone();
+                let start_tot_b = drag_start_total.clone();
+                let start_res_b = drag_start_reserved.clone();
                 let live_b = live_sz.clone();
                 let grip_b = grip.clone();
                 let div_b = divider.clone();
                 let host_b = self.layout_host.clone();
+                let mgr_b = Rc::downgrade(self);
                 drag.connect_drag_begin(move |_, sx, sy| {
                     if all_hidden {
                         active_b.set(false);
@@ -1546,6 +1812,22 @@ impl DockManager {
                     if let Some(pt) = grip_b
                         .compute_point(&host_b, &gtk::graphene::Point::new(sx as f32, sy as f32))
                     {
+                        // Snapshot workspace bounds once at drag start so resizing a dock can never
+                        // trigger a runaway window-growth feedback loop on KDE/Wayland.
+                        let total = if is_vert {
+                            host_b.width().max(480)
+                        } else {
+                            host_b.height().max(360)
+                        };
+                        let reserved_other = mgr_b
+                            .upgrade()
+                            .map(|m| {
+                                let st = m.state.borrow();
+                                14 + Self::edge_reserved_px(&st, opposite_edge)
+                            })
+                            .unwrap_or(14);
+                        start_tot_b.set(total);
+                        start_res_b.set(reserved_other);
                         start_c_b.set(if is_vert { pt.x() as f64 } else { pt.y() as f64 });
                         start_sz_b.set(live_b.get());
                         active_b.set(true);
@@ -1558,6 +1840,8 @@ impl DockManager {
                 let active_u = drag_active.clone();
                 let start_c_u = drag_start_coord.clone();
                 let start_sz_u = drag_start_sz.clone();
+                let start_tot_u = drag_start_total.clone();
+                let start_res_u = drag_start_reserved.clone();
                 let live_u = live_sz.clone();
                 let slot_u = slot_container.clone();
                 let grip_u = grip.clone();
@@ -1573,6 +1857,9 @@ impl DockManager {
                         &host_u,
                         &gtk::graphene::Point::new((sx + ox) as f32, (sy + oy) as f32),
                     ) {
+                        let Some(m) = mgr_u.upgrade() else {
+                            return;
+                        };
                         let cur_coord = if is_vert { pt.x() as f64 } else { pt.y() as f64 };
                         let delta = cur_coord - start_c_u.get();
                         let signed_delta = match edge {
@@ -1580,31 +1867,71 @@ impl DockManager {
                             DockPlacement::Right | DockPlacement::Bottom => -delta,
                             DockPlacement::Floating => 0.0,
                         };
-                        let avail_total = if is_vert {
-                            host_u.width().max(640)
+                        let avail_total = start_tot_u.get();
+                        let reserved_other = start_res_u.get();
+                        let desired_sz = (start_sz_u.get() + signed_delta.round() as i32)
+                            .clamp(min_sz, max_sz_cap);
+
+                        // 1. Shrink Canvas FIRST for prospective size so its minimum size drops
+                        //    before the dock requests more space.
+                        let (prosp_w, prosp_h) = if is_vert {
+                            let avail_w = (avail_total - desired_sz - reserved_other).max(200);
+                            let (_, cur_h) = m.compute_canvas_bounds();
+                            (avail_w, cur_h)
                         } else {
-                            host_u.height().max(460)
+                            let (cur_w, _) = m.compute_canvas_bounds();
+                            let avail_h = (avail_total - desired_sz - reserved_other).max(200);
+                            (cur_w, avail_h)
                         };
-                        let canvas_reserve = if is_vert { 340 } else { 280 };
-                        let dynamic_max = (avail_total - canvas_reserve).clamp(min_sz, max_sz_cap);
-                        let new_sz = (start_sz_u.get() + signed_delta.round() as i32)
-                            .clamp(min_sz, dynamic_max);
+                        let mut scaled = m.canvas.update_scale_in_bounds(prosp_w, prosp_h);
+
+                        // 2. Measure the Canvas's real GTK minimum size on this axis and clamp strictly
+                        //    so dock + canvas_min + dividers never exceed the snapshotted window bounds.
+                        let (canvas_min, _, _, _) = m.canvas.container.measure(
+                            if is_vert {
+                                Orientation::Horizontal
+                            } else {
+                                Orientation::Vertical
+                            },
+                            -1,
+                        );
+                        let dynamic_max = compute_max_fitting_dock_size(
+                            avail_total,
+                            canvas_min,
+                            reserved_other,
+                            min_sz,
+                            max_sz_cap,
+                        );
+                        let new_sz = desired_sz.clamp(min_sz, dynamic_max);
+
                         if new_sz != live_u.get() {
                             live_u.set(new_sz);
+                            {
+                                let mut st = m.state.borrow_mut();
+                                for &p in &panels_u {
+                                    st.set_edge_size_for(p, edge, new_sz);
+                                }
+                            }
+                            let (final_w, final_h) = if is_vert {
+                                let avail_w = (avail_total - new_sz - reserved_other).max(200);
+                                let (_, cur_h) = m.compute_canvas_bounds();
+                                (avail_w, cur_h)
+                            } else {
+                                let (cur_w, _) = m.compute_canvas_bounds();
+                                let avail_h = (avail_total - new_sz - reserved_other).max(200);
+                                (cur_w, avail_h)
+                            };
+                            if m.canvas.update_scale_in_bounds(final_w, final_h) {
+                                scaled = true;
+                            }
                             if is_vert {
                                 slot_u.set_size_request(new_sz, -1);
                             } else {
                                 slot_u.set_size_request(-1, new_sz);
                             }
-                            if let Some(m) = mgr_u.upgrade() {
-                                {
-                                    let mut st = m.state.borrow_mut();
-                                    for &p in &panels_u {
-                                        st.set_edge_size_for(p, edge, new_sz);
-                                    }
-                                }
-                                m.update_canvas_scale();
-                            }
+                        }
+                        if scaled {
+                            m.canvas.render_profile_page(&m.profile.borrow());
                         }
                     }
                 });
@@ -1641,6 +1968,7 @@ impl DockManager {
             let mgr_rc = Rc::downgrade(self);
             let panels_rc = panels.to_vec();
             let slot_rc = slot_container.clone();
+            let host_rc = self.layout_host.clone();
             let live_rc = live_sz.clone();
             rail_click.connect_released(move |_, n_press, _, _| {
                 let Some(m) = mgr_rc.upgrade() else {
@@ -1648,13 +1976,15 @@ impl DockManager {
                 };
                 if all_hidden {
                     if n_press == 1 {
-                        {
+                        let prev_st = {
                             let mut st = m.state.borrow_mut();
+                            let prev = *st;
                             for &p in &panels_rc {
                                 st.set_hidden(p, false);
                             }
-                        }
-                        m.rebuild_layout();
+                            prev
+                        };
+                        m.apply_layout_transition(prev_st);
                         m.persist_state_debounced();
                     }
                 } else if n_press == 2 {
@@ -1663,19 +1993,44 @@ impl DockManager {
                         .map(|p| DockState::default_edge_size_for(*p, edge))
                         .max()
                         .unwrap_or(300);
-                    live_rc.set(default_sz);
-                    if is_vert {
-                        slot_rc.set_size_request(default_sz, -1);
+                    let avail_total = if is_vert {
+                        host_rc.width().max(480)
                     } else {
-                        slot_rc.set_size_request(-1, default_sz);
-                    }
+                        host_rc.height().max(360)
+                    };
+                    let reserved_other = {
+                        let st = m.state.borrow();
+                        14 + Self::edge_reserved_px(&st, opposite_edge)
+                    };
+                    let (canvas_min, _, _, _) = m.canvas.container.measure(
+                        if is_vert {
+                            Orientation::Horizontal
+                        } else {
+                            Orientation::Vertical
+                        },
+                        -1,
+                    );
+                    let max_fit = compute_max_fitting_dock_size(
+                        avail_total,
+                        canvas_min,
+                        reserved_other,
+                        min_sz,
+                        max_sz_cap,
+                    );
+                    let clamped_default = default_sz.clamp(min_sz, max_fit);
+                    live_rc.set(clamped_default);
                     {
                         let mut st = m.state.borrow_mut();
                         for &p in &panels_rc {
-                            st.set_edge_size_for(p, edge, default_sz);
+                            st.set_edge_size_for(p, edge, clamped_default);
                         }
                     }
                     m.update_canvas_scale();
+                    if is_vert {
+                        slot_rc.set_size_request(clamped_default, -1);
+                    } else {
+                        slot_rc.set_size_request(-1, clamped_default);
+                    }
                     m.persist_state_debounced();
                 }
             });
@@ -1693,6 +2048,7 @@ impl DockManager {
     pub fn rebuild_layout(self: &Rc<Self>) {
         // Safely detach persistent widgets before clearing transient layout containers
         PropertyInspector::cancel_hotkey_capture();
+        self.divider_grips.borrow_mut().clear();
         self.placeholders.detach_all();
         detach_from_parent(&self.canvas.container);
         detach_from_parent(&self.sidebar_chrome.wrapper);
@@ -1804,6 +2160,7 @@ impl DockManager {
         }
 
         self.update_dock_headers_visibility();
+        self.update_divider_tooltips();
         self.update_canvas_scale();
     }
 
@@ -1988,5 +2345,37 @@ mod tests {
             ),
             Some(DockPlacement::Left)
         );
+    }
+
+    #[test]
+    fn axis_restore_stack_restores_compact_window_size_across_multi_panel_toggles() {
+        let mut w_stack = Vec::new();
+        // Compact 700px window -> expand Right dock (grows to 960px) -> collapse -> restores 700px
+        assert_eq!(update_axis_restore_stack(&mut w_stack, 0, 1, 700), None);
+        assert_eq!(w_stack, vec![700]);
+        assert_eq!(update_axis_restore_stack(&mut w_stack, 1, 0, 960), Some(700));
+        assert!(w_stack.is_empty());
+
+        // Multi-panel sequence (open Left, open Right, close Right, close Left)
+        assert_eq!(update_axis_restore_stack(&mut w_stack, 0, 1, 700), None);
+        assert_eq!(update_axis_restore_stack(&mut w_stack, 1, 2, 980), None);
+        assert_eq!(update_axis_restore_stack(&mut w_stack, 2, 1, 1300), Some(980));
+        assert_eq!(update_axis_restore_stack(&mut w_stack, 1, 0, 980), Some(700));
+
+        // Wide window (1400px) that never needed to grow stays at 1400px on collapse
+        assert_eq!(update_axis_restore_stack(&mut w_stack, 0, 1, 1400), None);
+        assert_eq!(update_axis_restore_stack(&mut w_stack, 1, 0, 1400), None);
+    }
+
+    #[test]
+    fn max_fitting_dock_size_never_exceeds_window_minus_real_canvas_min() {
+        // 690px workspace height, 360px real Canvas min height, 14px divider -> max dock 312px
+        let max_h = compute_max_fitting_dock_size(690, 360, 14, 160, 620);
+        assert_eq!(max_h, 312);
+        assert!(max_h + 360 + 14 < 690);
+
+        // Very tight workspace clamps cleanly to min_sz without underflow
+        let tight = compute_max_fitting_dock_size(450, 360, 14, 160, 620);
+        assert_eq!(tight, 160);
     }
 }

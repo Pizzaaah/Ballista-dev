@@ -3794,6 +3794,7 @@ impl Canvas {
             DeviceKind::StreamDeckStudio => (38, 56),
             DeviceKind::StreamDeckPlusXL => (52, 78),
             DeviceKind::StreamDeckXL => (58, 88),
+            DeviceKind::StreamDeckPlus => (58, 115),
             _ => (74, 115),
         };
 

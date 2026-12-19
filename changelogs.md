@@ -1,5 +1,16 @@
 # Changelogs
 
+## 0.3.1
+- **Fixed Dock Resize Expanding the Main Window on KDE Wayland (and Other Wayland/X11 Compositors)**:
+  - Snapshotted workspace bounds and opposite-edge dock space at divider drag start so resizing a dock vertically or horizontally can never enter a window-growth feedback loop.
+  - Updated divider drag and double-click reset paths to scale the Stream Deck canvas *before* growing the dock and strictly clamp dock dimensions against GTK's measured `canvas.container.measure(...)` minimum size so `xdg_toplevel.set_min_size` never forces the outer window larger.
+  - Lowered `Stream Deck +` minimum key scale (`74 px` → `58 px`) to provide comfortable vertical resizing headroom for Top/Bottom docks on 1080p displays.
+- **Fixed Window Size Ratcheting & Compact Size Restoration When Expanding/Collapsing Docks**:
+  - Updated dock layout transitions to rescale the Stream Deck canvas to the target window bounds *before* mounting expanded docks or shrinking the window, eliminating repeated open/close width ratcheting.
+  - Added per-axis pre-expansion window size restoration (`set_default_size`) when collapsing docks back down (handling single- and multi-panel toggle orders cleanly), while automatically skipping maximized, fullscreen, or tiled windows and honoring manual user resizes performed while a dock is open.
+- **Added Short Dock Discovery Tooltips**:
+  - Added concise live-updating tooltips on dock divider rails (`"Right-click to unlock docks"` / `"Right-click to lock docks"` / `"Right-click for dock options"`) and unlocked dock drag headers (`"Drag to move · Right-click to lock"`).
+
 ## 0.3.0
 - **OBS-Style Dockable Workspace (`Actions` & `Button Settings`)**:
   - Added a modular GTK4 `DockManager` allowing both the **Actions** sidebar and **Button Settings** inspector to be docked to any window edge (**Left**, **Right**, **Top**, or **Bottom**), stacked side-by-side/vertically when placed on the same edge, or popped out into independent themed floating windows (**`Actions — Ballista`** and **`Button Settings — Ballista`**) with 1-click **Dock**, edge-picker menu, double-click titlebar re-dock, and close-to-re-dock safety.
