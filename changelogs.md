@@ -1,5 +1,15 @@
 # Changelogs
 
+## 0.3.3
+- **Fixed Window Widening & Compact Restore Breakage When Moving Window on KDE Wayland**:
+  - Added `classify_window_size_change()` so no-op compositor configure events (such as KWin's titlebar window-move configure with unchanged dimensions within `±2 px`) return early without rescaling the canvas or clearing the pre-expansion restore stack.
+  - Replaced static edge reservation with `actual_edge_reserved_px()`, accounting for each visible docked panel's real GTK minimum size so panels with wide controls (e.g. Button Settings docked Left) never cause the canvas to overestimate available space and ratchet the window wider.
+  - Added a `canvas.container.measure()` verification loop inside `Canvas::update_scale_in_bounds()` so key scaling can never exceed `(available_w, available_h)` and force the compositor to resize the outer window.
+- **Hardened Core `Volume Control` `Switch Default Device` & Diagnostics**:
+  - Updated `PendingCmd::SetDefault` to execute both `wpctl set-default <node_id>` and `pactl set-default-sink/source <node_name>` with captured stderr warnings on failure for reliable default switching across WirePlumber `0.4`/`0.5` and `pipewire-pulse`.
+  - Added `INFO`/`WARN` diagnostic logging in `set_default_device()` for target resolution and guarded skips (`@DEFAULT_AUDIO_*@`, unavailable, or WaveController virtual nodes), plus `default.configured.audio.sink`/`source` fallback tracking in `PwGraphParser`.
+  - Fixed `Dual-Device Switch` on `Switch Default Device` keys so toggling Device 1 / Device 2 always switches the OS default device cleanly.
+
 ## 0.3.2
 - **Fixed Dock Divider Rail Clicks Breaking Compact Window Size Restoration**:
   - Guarded open dock divider drag gestures with `drag_did_resize` and explicit primary-button filtering (`set_button(1)`) so clicking an open divider rail without dragging (or with sub-pixel jitter) is a complete no-op and never rescales the canvas, widens the outer window, or clears the pre-expansion restore stack.

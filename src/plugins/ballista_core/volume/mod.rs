@@ -997,7 +997,9 @@ impl VolumeControlAction {
     fn switch_dual_device(&mut self, ctx: &mut ActionContext) {
         self.active_slot = if self.active_slot == 1 { 2 } else { 1 };
         let (kind, tid, _, _) = self.effective_target();
-        if self.dual_set_default && kind != TargetKind::App && !self.service.is_target_excluded(kind, &tid) {
+        let should_set_default = self.dual_set_default
+            || (self.surface == SlotSurface::Key && self.key_mode == KeyMode::SwitchDevice);
+        if should_set_default && kind != TargetKind::App && !self.service.is_target_excluded(kind, &tid) {
             self.service.set_default_device(kind, &tid);
             self.flash_text = Some((
                 format!("Default · Dev {}", self.active_slot),
@@ -1446,14 +1448,14 @@ impl BallistaAction for VolumeControlAction {
         r9.active = dual_on;
         r9.visible = is_dial || (is_key && !is_stitched && key_mode == KeyMode::SwitchDevice);
 
-        // Row 10: Switch Behavior
+        // Row 10: Switch Behavior (only relevant on dials; Switch Default Device keys always switch OS default)
         let mut r10 = make_row(ROW_DUAL_BEHAVIOR, "ComboRow", "Switch Behavior");
         r10.options = vec![
             "Switch Controlled Device Only".into(),
             "Also Set System Default (wpctl)".into(),
         ];
         r10.selected = if dual_set_def { 1 } else { 0 };
-        r10.visible = show_dual_rows;
+        r10.visible = is_dial && dual_on;
 
         // Row 11..14: Device 2 Target
         let mut r11 = make_row(ROW_TARGET_KIND_2, "ComboRow", "Device 2 Type");
@@ -3217,5 +3219,73 @@ mod tests {
             (mr as i16 - 61).abs() <= 2 && (mg as i16 - 179).abs() <= 2 && (mb as i16 - 86).abs() <= 2,
             "MuteToggle with live_meter=true must preserve VU green accent, got ({mr}, {mg}, {mb})"
         );
+    }
+
+    #[test]
+    fn pw_graph_parser_uses_configured_default_sink_fallback_and_prefers_live_default() {
+        let mut parser = PwGraphParser::default();
+        let batch = vec![
+            json!({
+                "id": 10,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "media.class": "Audio/Sink",
+                        "node.name": "alsa_output.pci-monitor",
+                        "node.description": "Main Monitor"
+                    }
+                }
+            }),
+            json!({
+                "id": 11,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "media.class": "Audio/Sink",
+                        "node.name": "alsa_output.usb-thinksmart",
+                        "node.description": "ThinkSmart Bar XL Pro"
+                    }
+                }
+            }),
+            json!({
+                "id": 30,
+                "type": "PipeWire:Interface:Metadata",
+                "props": { "metadata.name": "default" },
+                "metadata": [
+                    {
+                        "key": "default.configured.audio.sink",
+                        "value": { "name": "alsa_output.usb-thinksmart" }
+                    }
+                ]
+            }),
+        ];
+        assert!(parser.apply_batch(&batch));
+        let snap = parser.snapshot(1);
+        assert_eq!(
+            snap.default_sink.as_deref(),
+            Some("alsa_output.usb-thinksmart")
+        );
+        assert!(snap
+            .sinks
+            .iter()
+            .any(|s| s.node_name == "alsa_output.usb-thinksmart" && s.is_default));
+
+        // When live `default.audio.sink` is emitted, it takes precedence over configured default
+        let live_update = vec![json!({
+            "id": 30,
+            "metadata": [
+                {
+                    "key": "default.audio.sink",
+                    "value": { "name": "alsa_output.pci-monitor" }
+                }
+            ]
+        })];
+        assert!(parser.apply_batch(&live_update));
+        let snap2 = parser.snapshot(2);
+        assert_eq!(snap2.default_sink.as_deref(), Some("alsa_output.pci-monitor"));
+        assert!(snap2
+            .sinks
+            .iter()
+            .any(|s| s.node_name == "alsa_output.pci-monitor" && s.is_default));
     }
 }

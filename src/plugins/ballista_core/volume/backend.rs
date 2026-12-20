@@ -263,7 +263,9 @@ pub(crate) struct PwGraphParser {
     device_routes: HashMap<(u32, u32, bool), RouteVol>,
     default_metadata_ids: HashSet<u32>,
     default_sink: Option<String>,
+    configured_default_sink: Option<String>,
     default_source: Option<String>,
+    configured_default_source: Option<String>,
 }
 
 fn is_internal_plumbing_node(node_name: &str, app_name: &str) -> bool {
@@ -409,8 +411,18 @@ impl PwGraphParser {
                         if key == "default.audio.sink" && self.default_sink != name_val {
                             self.default_sink = name_val;
                             changed = true;
+                        } else if key == "default.configured.audio.sink"
+                            && self.configured_default_sink != name_val
+                        {
+                            self.configured_default_sink = name_val;
+                            changed = true;
                         } else if key == "default.audio.source" && self.default_source != name_val {
                             self.default_source = name_val;
+                            changed = true;
+                        } else if key == "default.configured.audio.source"
+                            && self.configured_default_source != name_val
+                        {
+                            self.configured_default_source = name_val;
                             changed = true;
                         }
                     }
@@ -587,6 +599,15 @@ impl PwGraphParser {
         let mut sources = Vec::new();
         let mut apps = Vec::new();
 
+        let effective_default_sink = self
+            .default_sink
+            .as_deref()
+            .or(self.configured_default_sink.as_deref());
+        let effective_default_source = self
+            .default_source
+            .as_deref()
+            .or(self.configured_default_source.as_deref());
+
         for node in self.nodes.values() {
             if is_internal_plumbing_node(&node.node_name, &node.app_name) {
                 continue;
@@ -602,10 +623,7 @@ impl PwGraphParser {
                     } else {
                         node.node_name.clone()
                     };
-                    let is_default = self
-                        .default_sink
-                        .as_deref()
-                        .is_some_and(|d| d == node.node_name);
+                    let is_default = effective_default_sink.is_some_and(|d| d == node.node_name);
                     sinks.push(AudioDeviceEntry {
                         id: node.id,
                         node_name: node.node_name.clone(),
@@ -625,10 +643,7 @@ impl PwGraphParser {
                     } else {
                         node.node_name.clone()
                     };
-                    let is_default = self
-                        .default_source
-                        .as_deref()
-                        .is_some_and(|d| d == node.node_name);
+                    let is_default = effective_default_source.is_some_and(|d| d == node.node_name);
                     sources.push(AudioDeviceEntry {
                         id: node.id,
                         node_name: node.node_name.clone(),
@@ -683,8 +698,8 @@ impl PwGraphParser {
             sinks,
             sources,
             apps,
-            default_sink: self.default_sink.clone(),
-            default_source: self.default_source.clone(),
+            default_sink: effective_default_sink.map(|s| s.to_string()),
+            default_source: effective_default_source.map(|s| s.to_string()),
             version,
         }
     }
@@ -1291,7 +1306,23 @@ impl PipeWireAudioService {
     }
 
     pub fn set_default_device(&self, kind: TargetKind, target_id: &str) {
-        if kind == TargetKind::App || self.is_target_excluded(kind, target_id) {
+        if kind == TargetKind::App {
+            return;
+        }
+        if is_default_token(kind, target_id) {
+            tracing::warn!(
+                "Volume Control SwitchDevice ignored: target {:?} is System Default token '{}' (select a specific device)",
+                kind,
+                target_id
+            );
+            return;
+        }
+        if self.is_target_excluded(kind, target_id) {
+            tracing::warn!(
+                "Volume Control SwitchDevice ignored: target {:?} '{}' is excluded (WaveController virtual node)",
+                kind,
+                target_id
+            );
             return;
         }
         let status = self.resolve_target(kind, target_id);
@@ -1299,9 +1330,24 @@ impl PipeWireAudioService {
             || status.node_name.is_empty()
             || is_wavecontroller_virtual_node(&status.node_name, &status.display_name)
         {
+            tracing::warn!(
+                "Volume Control SwitchDevice skipped: target {:?} '{}' unavailable or virtual (available={}, resolved_name='{}', node_ids={:?})",
+                kind,
+                target_id,
+                status.available,
+                status.node_name,
+                status.node_ids
+            );
             return;
         }
         let node_id = status.node_ids.first().copied();
+        tracing::info!(
+            "Volume Control SwitchDevice: setting default {:?} -> '{}' ('{}', node_id={:?})",
+            kind,
+            status.node_name,
+            status.display_name,
+            node_id
+        );
 
         {
             let mut g = self.state.lock().unwrap();
@@ -1654,6 +1700,23 @@ fn run_quiet(program: &str, args: &[&str]) -> bool {
     }
 }
 
+fn run_cmd_capture(program: &str, args: &[&str]) -> Result<(), String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    match cmd.output() {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(format!("status={:?} stderr={:?}", out.status.code(), stderr))
+        }
+        Err(e) => Err(format!("spawn error: {e}")),
+    }
+}
+
 fn execute_pending_cmd(cmd: PendingCmd) {
     match cmd {
         PendingCmd::SetVolume {
@@ -1814,25 +1877,51 @@ fn execute_pending_cmd(cmd: PendingCmd) {
             if is_wavecontroller_virtual_node(&target_id, "") {
                 return;
             }
-            let mut ok = false;
-            if let Some(id) = node_id {
+            // Execute BOTH `wpctl set-default <node_id>` (WirePlumber native) and
+            // `pactl set-default-sink/source <node_name>` (PulseAudio/pipewire-pulse)
+            // so switching succeeds even when WirePlumber 0.4.x ignores a stale ID or
+            // when pipewire-pulse needs an explicit sink-name update to move streams.
+            let wp_res = if let Some(id) = node_id {
                 let id_s = id.to_string();
-                ok = run_quiet("wpctl", &["set-default", &id_s]);
-            }
-            if !ok && !target_id.is_empty() {
-                let fallback_ok = match kind {
-                    TargetKind::Sink => run_quiet("pactl", &["set-default-sink", &target_id]),
-                    TargetKind::Source => run_quiet("pactl", &["set-default-source", &target_id]),
-                    TargetKind::App => false,
-                };
-                if !fallback_ok {
-                    tracing::warn!(
-                        "Volume Control SetDefault failed for {:?} '{}' (node_id={:?})",
-                        kind,
-                        target_id,
-                        node_id
-                    );
+                Some(run_cmd_capture("wpctl", &["set-default", &id_s]))
+            } else {
+                None
+            };
+            let pa_res = if !target_id.is_empty() {
+                match kind {
+                    TargetKind::Sink => {
+                        Some(run_cmd_capture("pactl", &["set-default-sink", &target_id]))
+                    }
+                    TargetKind::Source => {
+                        Some(run_cmd_capture("pactl", &["set-default-source", &target_id]))
+                    }
+                    TargetKind::App => None,
                 }
+            } else {
+                None
+            };
+
+            let wp_ok = wp_res.as_ref().is_some_and(|r| r.is_ok());
+            let pa_ok = pa_res.as_ref().is_some_and(|r| r.is_ok());
+
+            if !wp_ok && !pa_ok {
+                tracing::warn!(
+                    "Volume Control SetDefault failed for {:?} '{}' (node_id={:?}, wpctl={:?}, pactl={:?})",
+                    kind,
+                    target_id,
+                    node_id,
+                    wp_res,
+                    pa_res
+                );
+            } else if !wp_ok || !pa_ok {
+                tracing::debug!(
+                    "Volume Control SetDefault partial success for {:?} '{}' (node_id={:?}, wpctl={:?}, pactl={:?})",
+                    kind,
+                    target_id,
+                    node_id,
+                    wp_res,
+                    pa_res
+                );
             }
         }
     }

@@ -977,6 +977,39 @@ fn should_preserve_live_frame(
         && prev_guard == Some(cur_guard)
 }
 
+fn compute_target_button_size(kind: DeviceKind, available_w: i32, available_h: i32) -> (i32, i32) {
+    let (rows, cols) = kind.grid_dimensions();
+    let row_count = if kind.has_touchscreen() && kind.has_dials() {
+        rows as f64 + 1.8
+    } else if kind.has_dials() || kind.has_info_screen() {
+        rows as f64 + 1.0
+    } else {
+        rows as f64 + 0.6
+    };
+
+    let (min_sz, max_sz) = match kind {
+        DeviceKind::StreamDeckStudio => (38, 56),
+        DeviceKind::StreamDeckPlusXL => (52, 78),
+        DeviceKind::StreamDeckXL => (58, 88),
+        DeviceKind::StreamDeckPlus => (58, 115),
+        _ => (74, 115),
+    };
+
+    let height_target = ((available_h - 110) as f64 / row_count) as i32;
+    let raw_target = if available_w > 120 {
+        let col_count = match kind {
+            DeviceKind::StreamDeckStudio => cols.max(1) as f64 * 1.14 + 2.2,
+            _ => cols.max(1) as f64 * 1.16,
+        };
+        let width_target = ((available_w - 56) as f64 / col_count) as i32;
+        height_target.min(width_target)
+    } else {
+        height_target
+    };
+
+    (raw_target.clamp(min_sz, max_sz), min_sz)
+}
+
 pub struct Canvas {
     pub container: Box,
     pub folder_bar_box: Box,
@@ -3777,45 +3810,7 @@ impl Canvas {
     }
 
     /// Proportionally scales the hardware canvas to fit within both `available_w` (when > 0) and `available_h`.
-    /// Prevents horizontal overflow when both Left and Right docks are open alongside wide decks (XL / + XL / Studio).
-    /// Returns `true` if the button size actually changed (allowing callers to skip redundant page re-renders).
-    pub fn update_scale_in_bounds(&self, available_w: i32, available_h: i32) -> bool {
-        let kind = *self.current_kind.borrow();
-        let (rows, cols) = kind.grid_dimensions();
-        let row_count = if kind.has_touchscreen() && kind.has_dials() {
-            rows as f64 + 1.8
-        } else if kind.has_dials() || kind.has_info_screen() {
-            rows as f64 + 1.0
-        } else {
-            rows as f64 + 0.6
-        };
-
-        let (min_sz, max_sz) = match kind {
-            DeviceKind::StreamDeckStudio => (38, 56),
-            DeviceKind::StreamDeckPlusXL => (52, 78),
-            DeviceKind::StreamDeckXL => (58, 88),
-            DeviceKind::StreamDeckPlus => (58, 115),
-            _ => (74, 115),
-        };
-
-        let height_target = ((available_h - 110) as f64 / row_count) as i32;
-        let raw_target = if available_w > 120 {
-            let col_count = match kind {
-                DeviceKind::StreamDeckStudio => cols.max(1) as f64 * 1.14 + 2.2,
-                _ => cols.max(1) as f64 * 1.16,
-            };
-            let width_target = ((available_w - 56) as f64 / col_count) as i32;
-            height_target.min(width_target)
-        } else {
-            height_target
-        };
-
-        let target_size = raw_target.clamp(min_sz, max_sz);
-        if target_size == self.current_btn_size.get() {
-            return false;
-        }
-        self.current_btn_size.set(target_size);
-
+    fn apply_scale_geometry(&self, kind: DeviceKind, target_size: i32) {
         let target_h = if kind == DeviceKind::StreamDeckStudio {
             (target_size as f64 * 1.45) as i32
         } else {
@@ -3864,7 +3859,54 @@ impl Canvas {
             da.set_content_height(dial_size);
             da.queue_draw();
         }
-        true
+    }
+
+    /// Prevents horizontal overflow when both Left and Right docks are open alongside wide decks (XL / + XL / Studio).
+    /// Returns `true` if the button size actually changed (allowing callers to skip redundant page re-renders).
+    pub fn update_scale_in_bounds(&self, available_w: i32, available_h: i32) -> bool {
+        let kind = *self.current_kind.borrow();
+        let (rows, cols) = kind.grid_dimensions();
+        let (mut target_size, min_sz) = compute_target_button_size(kind, available_w, available_h);
+        let prev_size = self.current_btn_size.get();
+        if target_size == prev_size {
+            return false;
+        }
+
+        self.apply_scale_geometry(kind, target_size);
+
+        // Verify against GTK's true measured minimum size (including CSS padding, borders,
+        // page bar, and touch strip) so scaling up can NEVER exceed `(available_w, available_h)`
+        // and force the compositor (e.g. KWin) to widen or heighten the outer window.
+        if target_size > min_sz && available_w > 120 && available_h > 120 {
+            let cols_i = cols.max(1) as i32;
+            let rows_i = rows.max(1) as i32;
+            for _ in 0..4 {
+                let (min_w, _, _, _) = self.container.measure(gtk::Orientation::Horizontal, -1);
+                let (min_h, _, _, _) = self.container.measure(gtk::Orientation::Vertical, -1);
+                if min_w <= available_w && min_h <= available_h {
+                    break;
+                }
+                let step_w = if min_w > available_w {
+                    ((min_w - available_w + cols_i - 1) / cols_i).max(1)
+                } else {
+                    0
+                };
+                let step_h = if min_h > available_h {
+                    ((min_h - available_h + rows_i - 1) / rows_i).max(1)
+                } else {
+                    0
+                };
+                let next_size = (target_size - step_w.max(step_h)).max(min_sz);
+                if next_size == target_size {
+                    break;
+                }
+                target_size = next_size;
+                self.apply_scale_geometry(kind, target_size);
+            }
+        }
+
+        self.current_btn_size.set(target_size);
+        target_size != prev_size
     }
 
     pub fn set_touch_capsule_click_callback<F: Fn() + 'static>(&self, f: F) {
@@ -5471,5 +5513,18 @@ mod tests {
             Some(&base),
             &swapped,
         ));
+    }
+
+    #[test]
+    fn compute_target_button_size_clamps_within_device_bounds() {
+        let (tight_xl, min_xl) = compute_target_button_size(DeviceKind::StreamDeckXL, 420, 460);
+        assert_eq!(min_xl, 58);
+        assert_eq!(tight_xl, 58);
+
+        let (wide_xl, _) = compute_target_button_size(DeviceKind::StreamDeckXL, 1200, 900);
+        assert_eq!(wide_xl, 88);
+
+        let (mid_xl, _) = compute_target_button_size(DeviceKind::StreamDeckXL, 680, 480);
+        assert!(mid_xl >= 58 && mid_xl <= 88);
     }
 }

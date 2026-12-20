@@ -423,6 +423,22 @@ fn compute_double_click_reset_size(
     }
 }
 
+/// Classifies a main-window size notification into `(should_rescale, w_changed, h_changed)`.
+/// Compositors such as KWin on Wayland emit `xdg_toplevel.configure` when starting/finishing
+/// a titlebar window move even though `(cur_w, cur_h)` did not change; returning
+/// `should_rescale = false` prevents spurious canvas reflows and feedback window widening.
+fn classify_window_size_change(
+    prev_w: i32,
+    prev_h: i32,
+    cur_w: i32,
+    cur_h: i32,
+) -> (bool, bool, bool) {
+    let w_changed = cur_w > 0 && prev_w > 0 && (cur_w - prev_w).abs() > 2;
+    let h_changed = cur_h > 0 && prev_h > 0 && (cur_h - prev_h).abs() > 2;
+    let should_rescale = prev_w <= 0 || prev_h <= 0 || w_changed || h_changed;
+    (should_rescale, w_changed, h_changed)
+}
+
 fn detach_from_parent(widget: &impl IsA<gtk::Widget>) {
     if let Some(parent) = widget.parent() {
         if let Ok(b) = parent.clone().downcast::<gtk::Box>() {
@@ -1099,12 +1115,18 @@ impl DockManager {
         let cur_h = self.main_window.height().max(self.main_window.default_height());
         let (prev_w, prev_h) = self.last_known_win_size.replace((cur_w, cur_h));
 
+        let (should_rescale, w_changed, h_changed) =
+            classify_window_size_change(prev_w, prev_h, cur_w, cur_h);
+        if !should_rescale {
+            return;
+        }
+
         if !self.is_manual_resize_suppressed() && !is_window_constrained(&self.main_window) {
-            if cur_w > 0 && prev_w > 0 && (cur_w - prev_w).abs() > 2 {
+            if w_changed {
                 self.expand_w_stack.borrow_mut().clear();
                 self.pending_win_size.set(None);
             }
-            if cur_h > 0 && prev_h > 0 && (cur_h - prev_h).abs() > 2 {
+            if h_changed {
                 self.expand_h_stack.borrow_mut().clear();
                 self.pending_win_size.set(None);
             }
@@ -1544,7 +1566,12 @@ impl DockManager {
         }
     }
 
-    fn edge_reserved_px(st: &DockState, edge: DockPlacement) -> i32 {
+    /// Computes the true pixels reserved by an edge, taking the maximum of the saved
+    /// dock size and each visible panel wrapper's real GTK minimum size on that axis.
+    /// This prevents overestimating available canvas space when a docked panel (e.g.
+    /// Button Settings with wide action controls) has a content minimum wider than the
+    /// saved `inspector_width`.
+    fn actual_edge_reserved_px(&self, st: &DockState, edge: DockPlacement) -> i32 {
         let panels = st.panels_on_edge(edge);
         if panels.is_empty() {
             return 0;
@@ -1553,10 +1580,24 @@ impl DockManager {
         if !any_visible {
             return 14;
         }
+        let orient = if edge.is_vertical_edge() {
+            Orientation::Horizontal
+        } else {
+            Orientation::Vertical
+        };
         let size = panels
             .iter()
             .filter(|p| !st.is_hidden(**p))
-            .map(|p| st.edge_size_for(*p, edge))
+            .map(|p| {
+                let saved = st.edge_size_for(*p, edge);
+                let wrapper = &self.chrome(*p).wrapper;
+                let content_min = if wrapper.is_visible() {
+                    wrapper.measure(orient, -1).0
+                } else {
+                    0
+                };
+                saved.max(content_min)
+            })
             .max()
             .unwrap_or(240);
         size + 14
@@ -1568,12 +1609,12 @@ impl DockManager {
         let total_h = (win_h.max(400) - 48).max(320);
 
         let avail_w = (total_w
-            - Self::edge_reserved_px(&st, DockPlacement::Left)
-            - Self::edge_reserved_px(&st, DockPlacement::Right))
+            - self.actual_edge_reserved_px(&st, DockPlacement::Left)
+            - self.actual_edge_reserved_px(&st, DockPlacement::Right))
         .max(240);
         let avail_h = (total_h
-            - Self::edge_reserved_px(&st, DockPlacement::Top)
-            - Self::edge_reserved_px(&st, DockPlacement::Bottom))
+            - self.actual_edge_reserved_px(&st, DockPlacement::Top)
+            - self.actual_edge_reserved_px(&st, DockPlacement::Bottom))
         .max(240);
         (avail_w, avail_h)
     }
@@ -1602,12 +1643,12 @@ impl DockManager {
         };
 
         let avail_w = (total_w
-            - Self::edge_reserved_px(&st, DockPlacement::Left)
-            - Self::edge_reserved_px(&st, DockPlacement::Right))
+            - self.actual_edge_reserved_px(&st, DockPlacement::Left)
+            - self.actual_edge_reserved_px(&st, DockPlacement::Right))
         .max(240);
         let avail_h = (total_h
-            - Self::edge_reserved_px(&st, DockPlacement::Top)
-            - Self::edge_reserved_px(&st, DockPlacement::Bottom))
+            - self.actual_edge_reserved_px(&st, DockPlacement::Top)
+            - self.actual_edge_reserved_px(&st, DockPlacement::Bottom))
         .max(240);
         (avail_w, avail_h)
     }
@@ -1879,7 +1920,7 @@ impl DockManager {
                             .upgrade()
                             .map(|m| {
                                 let st = m.state.borrow();
-                                14 + Self::edge_reserved_px(&st, opposite_edge)
+                                14 + m.actual_edge_reserved_px(&st, opposite_edge)
                             })
                             .unwrap_or(14);
                         start_tot_b.set(total);
@@ -2091,7 +2132,7 @@ impl DockManager {
                     };
                     let reserved_other = {
                         let st = m.state.borrow();
-                        14 + Self::edge_reserved_px(&st, opposite_edge)
+                        14 + m.actual_edge_reserved_px(&st, opposite_edge)
                     };
 
                     // When growing back toward default, shrink Canvas first before measuring its real
@@ -2537,5 +2578,29 @@ mod tests {
         assert_eq!(compute_double_click_reset_size(280, 400, 350, 280, 660), Some(350));
         // Oversized dock (520) shrinks cleanly back to default (400)
         assert_eq!(compute_double_click_reset_size(520, 400, 520, 280, 660), Some(400));
+    }
+
+    #[test]
+    fn classify_window_size_change_ignores_noop_move_configures() {
+        // KWin titlebar move emits configure with identical dimensions -> no rescale, no stack clear
+        assert_eq!(
+            classify_window_size_change(1010, 540, 1010, 540),
+            (false, false, false)
+        );
+        // Sub-2px compositor jitter also ignored
+        assert_eq!(
+            classify_window_size_change(1010, 540, 1011, 539),
+            (false, false, false)
+        );
+        // Real manual width resize -> rescale + clear width restore stack
+        assert_eq!(
+            classify_window_size_change(1010, 540, 1120, 540),
+            (true, true, false)
+        );
+        // Initial uninitialized size -> rescale allowed without claiming manual resize
+        assert_eq!(
+            classify_window_size_change(0, 0, 1010, 540),
+            (true, false, false)
+        );
     }
 }
