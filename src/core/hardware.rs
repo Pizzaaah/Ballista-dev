@@ -2632,6 +2632,9 @@ impl HardwareManager {
                     );
                     let _ = cr.restore();
                     if painted {
+                        if allow_custom_title {
+                            draw_dial_appearance_labels(cr, slot_x, slot_w, app, true);
+                        }
                         return;
                     }
                 }

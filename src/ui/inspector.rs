@@ -2914,6 +2914,9 @@ impl PropertyInspector {
                     spin.set_value(row.value);
                     spin.set_sensitive(row.sensitive);
                     spin.set_size_request(110, -1);
+                    if is_inline && !row.subtitle.is_empty() {
+                        spin.set_tooltip_text(Some(&row.subtitle));
+                    }
 
                     let on_row_changed = self.on_config_row_changed.clone();
                     spin.connect_value_changed(move |s| {
@@ -3021,8 +3024,20 @@ impl PropertyInspector {
                 "FontRow" => {
                     let fd_dialog = FontDialog::builder().title("Select Font").build();
                     let font_btn = FontDialogButton::new(Some(fd_dialog));
+                    let has_inline_size = visible_rows
+                        .get(vis_idx + 1)
+                        .zip(inline_flags.get(vis_idx + 1))
+                        .map(|(next_row, &next_inline)| next_inline && next_row.row_type == "SpinRow")
+                        .unwrap_or(false);
+                    if has_inline_size {
+                        font_btn.set_level(gtk::FontLevel::Face);
+                    }
                     let init_desc = if row.text.trim().is_empty() {
-                        pango::FontDescription::from_string("Cantarell Bold 14")
+                        pango::FontDescription::from_string(if has_inline_size {
+                            "Cantarell Bold"
+                        } else {
+                            "Cantarell Bold 14"
+                        })
                     } else {
                         pango::FontDescription::from_string(&row.text)
                     };

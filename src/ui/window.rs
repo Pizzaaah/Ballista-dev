@@ -2870,8 +2870,14 @@ impl MainWindow {
                 if is_native {
                     if let Some(desc) = nh_assign.find_descriptor(&sel.plugin_id, &sel.action_id) {
                         if desc.title_editable.supports(target_surface) {
-                            action.appearance.title = desc.default_title.clone();
-                            action.appearance.show_title = !desc.default_title.is_empty();
+                            if target_surface == crate::native_sdk::SlotSurface::Dial && sel.action_id == "ballista.hotkey" {
+                                action.appearance.title = "Hotkey & Text".to_string();
+                                action.appearance.show_title = true;
+                                action.appearance.vertical_align = crate::models::TextVerticalAlign::Top;
+                            } else {
+                                action.appearance.title = desc.default_title.clone();
+                                action.appearance.show_title = !desc.default_title.is_empty();
+                            }
                         } else {
                             action.appearance.title.clear();
                             action.appearance.show_title = false;
@@ -2879,6 +2885,7 @@ impl MainWindow {
                         if let Some(st) = action.states.first_mut() {
                             st.title = action.appearance.title.clone();
                             st.show_title = action.appearance.show_title;
+                            st.vertical_align = action.appearance.vertical_align;
                         }
                     }
                 } else {
@@ -7218,8 +7225,12 @@ impl MainWindow {
                 let mut prof = prof_title.borrow_mut();
                 if let Some(page) = prof.current_page_mut() {
                     mutate_target_appearance(page, target, st, |app| {
+                        let was_empty = app.raw_slot_text(pos).is_none();
                         app.vertical_align = pos;
                         app.set_slot_text(pos, text.clone(), true);
+                        if was_empty && !text.is_empty() && !app.resolved_slot(pos).visible {
+                            app.set_slot_visible(pos, true);
+                        }
                         updated_app = Some(app.clone());
                     });
                     if let Some(act) = match target {

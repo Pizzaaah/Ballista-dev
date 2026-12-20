@@ -93,23 +93,12 @@ impl HotkeyAction {
         let (ar, ag, ab) = parse_hex(&self.accent_color).unwrap_or((0.569, 0.275, 1.0));
         let flash = self.active_jog_flash();
 
-        draw_cairo_text(
-            cr,
-            "HOTKEY JOG",
-            8.0,
-            h * 0.08,
-            (h * 0.11).clamp(8.0, 11.0),
-            (ar, ag, ab),
-            true,
-            pango::Alignment::Center,
-            w - 16.0,
-        );
-
+        // Centered 3-keycap band leaving clean headroom at top and bottom for custom Appearance labels
         let pad_x = 7.0;
         let gap = 5.0;
         let cap_w = ((w - pad_x * 2.0 - gap * 2.0) / 3.0).max(20.0);
-        let cap_h = (h * 0.56).clamp(32.0, 60.0);
-        let cap_y = h * 0.28;
+        let cap_h = (h * 0.52).clamp(30.0, 56.0);
+        let cap_y = h * 0.25;
 
         let slots = [
             (JogFlash::Ccw, "◀ CCW", self.dial_ccw.as_str()),

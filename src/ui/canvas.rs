@@ -5138,25 +5138,19 @@ impl Canvas {
                             })
                             .unwrap_or(true);
                         if let Some(label_da) = touch_labels.get(idx) {
-                            if show_native_touch {
-                                if let Some(st_rc) = touch_label_states.get(idx) {
-                                    *st_rc.borrow_mut() = None;
-                                }
-                                label_da.set_visible(false);
-                            } else {
-                                let show_lbl = (dial_title_editable || app.has_plugin_labels())
-                                    && app.has_any_visible_label();
-                                if let Some(st_rc) = touch_label_states.get(idx) {
-                                    *st_rc.borrow_mut() = if show_lbl {
-                                        Some((app.clone(), dial_title_editable))
-                                    } else {
-                                        None
-                                    };
-                                }
-                                label_da.set_visible(show_lbl);
-                                if show_lbl {
-                                    label_da.queue_draw();
-                                }
+                            let show_lbl = (dial_title_editable || app.has_plugin_labels())
+                                && app.has_any_visible_label()
+                                && (!show_native_touch || dial_title_editable);
+                            if let Some(st_rc) = touch_label_states.get(idx) {
+                                *st_rc.borrow_mut() = if show_lbl {
+                                    Some((app.clone(), dial_title_editable))
+                                } else {
+                                    None
+                                };
+                            }
+                            label_da.set_visible(show_lbl);
+                            if show_lbl {
+                                label_da.queue_draw();
                             }
                         }
 

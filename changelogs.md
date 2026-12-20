@@ -1,5 +1,16 @@
 # Changelogs
 
+## 0.4.0
+- **Core `Hotkey & Text` Dial Label Support**:
+  - Enabled full Appearance label customization (**Label**, **Top / Center / Bottom**, **Font**, **Size**, **Color**, and visibility toggle) on **Hotkey & Text** Stream Deck + dials, defaulting newly dropped dials to **`Hotkey & Text`** at **Top** above balanced 3-keycap jog pills.
+  - Enabled label compositing over native editable dial cards on both the main Touch Strip canvas and the physical Stream Deck + LCD, and auto-unhides empty hidden label slots when typing new text.
+- **Core `System Metrics` Custom Typography, Storage `Usage` Style & Multi-Disk Support**:
+  - Added dynamic per-metric **Label** and **Value / Percentage / Usage** font family & inline size controls in Action Settings (scoped cleanly to **`Percentage`**, **`Usage`**, and **`System Uptime`** so `Live Graph` and `Radial Gauge` stay crisp without clipping).
+  - Added a new **`Usage`** display style for **RAM Usage** and **Disk Usage** with **`Used / Total`** and **`Used / Free`** formats (stacked 2-line layout on keys; widescreen readout on dials) and `df -h`-accurate Used/Free GB reporting.
+  - Added automatic **Multi-Disk Drive** discovery (`/proc/mounts`) so each **Disk Usage** key or dial can independently monitor any mounted drive (e.g., `/`, `/mnt/Games`, `/mnt/Stuff`) with automatic drive labels.
+- **Automated Discord Release Announcements**:
+  - Added `.github/workflows/discord_release_announce.yml` and `assets/ballista-icon.png` to automatically publish formatted release changelogs to Discord on every version tag push.
+
 ## 0.3.6
 - **Fixed Two-Press Requirement on `Switch Default Device` Stream Migration (WirePlumber 0.4.x / Linux Mint & Ubuntu LTS)**:
   - Removed the transient `target_dev_idx` skip in `parse_pactl_movable_stream_ids()` so eligible non-WaveController hardware streams always receive an idempotent `pactl move-sink-input` / `move-source-output` commit on the first press.

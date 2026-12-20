@@ -140,7 +140,7 @@ impl BallistaPlugin for BallistaCorePlugin {
                 icon_name: "input-keyboard-symbolic".into(),
                 caps: TargetCaps::KEYS_AND_DIALS,
                 default_title: "Hotkey".into(),
-                title_editable: TargetCaps::KEYS_ONLY,
+                title_editable: TargetCaps::KEYS_AND_DIALS,
                 show_in_sidebar: true,
             },
             ActionDescriptor {
@@ -599,7 +599,6 @@ mod tests {
             "ballista.run_command",
             "ballista.folder",
             "ballista.folder_back",
-            "ballista.hotkey",
             "ballista.deck_control",
             "ballista.soundboard",
         ] {
@@ -612,6 +611,16 @@ mod tests {
                 "{id} must NOT expose editable title on Dials"
             );
         }
+
+        // Hotkey & Text exposes editable labels on both Keys and Dials
+        assert!(
+            host.is_title_editable(BALLISTA_CORE_PLUGIN_ID, "ballista.hotkey", SlotSurface::Key),
+            "ballista.hotkey must have an editable title on Keys"
+        );
+        assert!(
+            host.is_title_editable(BALLISTA_CORE_PLUGIN_ID, "ballista.hotkey", SlotSurface::Dial),
+            "ballista.hotkey must have an editable title on Dials"
+        );
 
         // Group B: Self-rendered live widgets (never editable on Keys or Dials)
         for id in [

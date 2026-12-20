@@ -15,7 +15,7 @@ const ALL_METRIC_OPTIONS: &[&str] = &[
     "CPU Usage",
     "RAM Usage",
     "CPU Temperature",
-    "Disk Usage (/)",
+    "Disk Usage",
     "GPU Usage",
     "GPU VRAM",
     "GPU Temperature",
@@ -25,8 +25,14 @@ const BASE_METRIC_IDS: &[usize] = &[0, 1, 2, 3, 7];
 const ALL_METRIC_IDS: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7];
 const UPTIME_METRIC_ID: usize = 7;
 const STYLE_OPTIONS: &[&str] = &["Percentage", "Live Graph", "Radial Gauge"];
+const STORAGE_STYLE_OPTIONS: &[&str] = &["Percentage", "Live Graph", "Radial Gauge", "Usage"];
+const USAGE_FORMAT_OPTIONS: &[&str] = &["Used / Total", "Used / Free"];
 const REFRESH_OPTIONS: &[&str] = &["0.5s", "1s", "2s", "5s"];
 const MAX_HISTORY: usize = 64;
+
+fn is_storage_metric(metric_idx: usize) -> bool {
+    metric_idx == 1 || metric_idx == 3
+}
 
 fn is_gpu_metric(metric_idx: usize) -> bool {
     (4..=6).contains(&metric_idx)
@@ -46,6 +52,266 @@ fn available_metric_ids(has_gpu: bool) -> &'static [usize] {
 
 fn metric_label_for_id(metric_id: usize) -> &'static str {
     ALL_METRIC_OPTIONS.get(metric_id).copied().unwrap_or("CPU Usage")
+}
+
+fn metric_font_row_captions(metric_id: usize) -> (&'static str, &'static str) {
+    match metric_id {
+        0 => ("CPU Label", "Percentage"),
+        1 => ("RAM Label", "Percentage"),
+        2 => ("Temp Label", "Temperature"),
+        3 => ("Disk Label", "Percentage"),
+        4 => ("GPU Label", "Percentage"),
+        5 => ("VRAM Label", "Percentage"),
+        6 => ("GPU Temp Label", "Temperature"),
+        _ => ("Uptime Label", "Uptime Value"),
+    }
+}
+
+fn default_label_font_size(surface: SlotSurface, style_idx: usize, is_uptime: bool) -> f64 {
+    if is_uptime {
+        return if surface == SlotSurface::Dial { 14.0 } else { 15.0 };
+    }
+    match (surface, style_idx) {
+        (SlotSurface::Dial, _) => 15.0,
+        (_, 2) => 13.0,
+        _ => 15.0,
+    }
+}
+
+fn default_value_font_size(surface: SlotSurface, style_idx: usize, is_uptime: bool) -> f64 {
+    if is_uptime {
+        return if surface == SlotSurface::Dial { 30.0 } else { 25.0 };
+    }
+    match (surface, style_idx) {
+        (SlotSurface::Dial, 1) => 18.0,
+        (SlotSurface::Dial, 2) => 18.0,
+        (SlotSurface::Dial, 3) => 22.0,
+        (SlotSurface::Dial, _) => 30.0,
+        (_, 1) => 17.0,
+        (_, 2) => 21.0,
+        (_, 3) => 23.0,
+        _ => 28.0,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MountedDisk {
+    pub mount_point: String,
+    pub short_label: String,
+    pub dropdown_label: String,
+    pub total_gb: f64,
+}
+
+fn unescape_mount_path(raw: &str) -> String {
+    raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+pub(crate) fn disk_short_label(mount_point: &str) -> String {
+    let trimmed = mount_point.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return "DISK".to_string();
+    }
+    let name = Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("DISK")
+        .trim();
+    if name.is_empty() {
+        return "DISK".to_string();
+    }
+    let upper = name.to_uppercase();
+    if upper.chars().count() > 10 {
+        upper.chars().take(10).collect()
+    } else {
+        upper
+    }
+}
+
+fn format_gb_value(gb: f64, decimals_under_100: bool) -> String {
+    let v = gb.max(0.0);
+    if v >= 1000.0 {
+        let tb = v / 1024.0;
+        if tb >= 10.0 {
+            format!("{tb:.1} TB")
+        } else {
+            format!("{tb:.2} TB")
+        }
+    } else if v >= 100.0 {
+        format!("{v:.0} GB")
+    } else if decimals_under_100 {
+        format!("{v:.1} GB")
+    } else {
+        format!("{v:.0} GB")
+    }
+}
+
+fn format_storage_usage(
+    used_gb: f64,
+    free_gb: f64,
+    total_gb: f64,
+    usage_format: usize,
+    is_ram: bool,
+) -> (String, String, String) {
+    let primary = format_gb_value(used_gb, is_ram || used_gb < 10.0);
+    if usage_format == 1 {
+        // Used / Free
+        let free_s = format_gb_value(free_gb, is_ram || free_gb < 10.0);
+        let secondary = format!("{free_s} Free");
+        let dial_line = format!("{primary} · {free_s} Free");
+        (primary, secondary, dial_line)
+    } else {
+        // Used / Total
+        let total_s = format_gb_value(total_gb, false);
+        let secondary = format!("/ {total_s}");
+        let dial_line = if used_gb >= 1000.0 && total_gb >= 1000.0 {
+            format!("{:.1} / {:.1} TB", used_gb / 1024.0, total_gb / 1024.0)
+        } else if used_gb < 1000.0 && total_gb < 1000.0 {
+            if is_ram {
+                format!("{used_gb:.1} / {total_gb:.0} GB")
+            } else {
+                format!("{used_gb:.0} / {total_gb:.0} GB")
+            }
+        } else {
+            format!("{primary} / {total_s}")
+        };
+        (primary, secondary, dial_line)
+    }
+}
+
+fn is_supported_disk_fstype(fstype: &str) -> bool {
+    matches!(
+        fstype,
+        "ext2"
+            | "ext3"
+            | "ext4"
+            | "btrfs"
+            | "xfs"
+            | "zfs"
+            | "ntfs"
+            | "ntfs3"
+            | "fuseblk"
+            | "exfat"
+            | "vfat"
+            | "f2fs"
+            | "jfs"
+            | "reiserfs"
+            | "nfs"
+            | "nfs4"
+            | "cifs"
+            | "smb3"
+            | "fuse.sshfs"
+    )
+}
+
+fn is_excluded_mount_point(mp: &str) -> bool {
+    mp == "/boot"
+        || mp.starts_with("/boot/")
+        || mp == "/efi"
+        || mp.starts_with("/efi/")
+        || mp == "/snap"
+        || mp.starts_with("/snap/")
+        || mp == "/run"
+        || mp.starts_with("/run/")
+        || mp == "/sys"
+        || mp.starts_with("/sys/")
+        || mp == "/proc"
+        || mp.starts_with("/proc/")
+        || mp == "/dev"
+        || mp.starts_with("/dev/")
+        || mp == "/tmp"
+        || mp.starts_with("/tmp/")
+        || mp.starts_with("/var/lib/docker")
+        || mp.starts_with("/var/lib/containers")
+        || mp.starts_with("/var/lib/flatpak")
+}
+
+pub(crate) fn parse_proc_mounts_with_probe<F>(mounts_text: &str, mut probe_total_gb: F) -> Vec<MountedDisk>
+where
+    F: FnMut(&str) -> Option<f64>,
+{
+    let mut disks: Vec<MountedDisk> = Vec::new();
+    let mut seen_mounts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_devs: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // First pass: prioritize root ("/") so btrfs subvolume dedup always anchors to "/"
+    let mut entries: Vec<(String, String, String)> = Vec::new();
+    for line in mounts_text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(dev) = parts.next() else { continue };
+        let Some(raw_mp) = parts.next() else { continue };
+        let Some(fstype) = parts.next() else { continue };
+        if !is_supported_disk_fstype(fstype) {
+            continue;
+        }
+        let mp = unescape_mount_path(raw_mp);
+        if is_excluded_mount_point(&mp) {
+            continue;
+        }
+        entries.push((dev.to_string(), mp, fstype.to_string()));
+    }
+    entries.sort_by(|a, b| {
+        let a_root = a.1 == "/";
+        let b_root = b.1 == "/";
+        b_root.cmp(&a_root).then_with(|| a.1.cmp(&b.1))
+    });
+
+    for (dev, mp, _fstype) in entries {
+        if !seen_mounts.insert(mp.clone()) {
+            continue;
+        }
+        // Skip duplicate btrfs/bind mounts of the same block device (keep first, e.g. "/")
+        if dev.starts_with("/dev/") && !seen_devs.insert(dev.clone()) {
+            continue;
+        }
+        let Some(total_gb) = probe_total_gb(&mp) else {
+            continue;
+        };
+        if total_gb < 0.5 {
+            continue;
+        }
+        let short_label = disk_short_label(&mp);
+        let cap_str = format_gb_value(total_gb, false);
+        let dropdown_label = if mp == "/" {
+            format!("/ ({cap_str})")
+        } else {
+            let pretty = Path::new(&mp)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&mp);
+            format!("{pretty} — {mp} ({cap_str})")
+        };
+        disks.push(MountedDisk {
+            mount_point: mp,
+            short_label,
+            dropdown_label,
+            total_gb,
+        });
+    }
+
+    if disks.is_empty() {
+        let total_gb = probe_total_gb("/").unwrap_or(0.0);
+        let dropdown_label = if total_gb > 0.0 {
+            format!("/ ({})", format_gb_value(total_gb, false))
+        } else {
+            "/".to_string()
+        };
+        disks.push(MountedDisk {
+            mount_point: "/".to_string(),
+            short_label: "DISK".to_string(),
+            dropdown_label,
+            total_gb,
+        });
+    }
+
+    disks
+}
+
+fn discover_mounted_disks() -> Vec<MountedDisk> {
+    let text = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    parse_proc_mounts_with_probe(&text, |mp| read_disk_usage(mp).map(|(_, _, total, _)| total))
 }
 
 #[derive(Debug, Clone)]
@@ -292,16 +558,25 @@ pub struct SystemMetricsAction {
     configured_metric_idx: usize,
     metric_idx: usize,
     gpu_id: String,
+    disk_mount: String,
     style_idx: usize,
+    usage_format: usize,
     refresh_idx: usize,
     auto_heat: bool,
     accent_color: String,
+    label_font: String,
+    label_font_size: Option<f64>,
+    value_font: String,
+    value_font_size: Option<f64>,
     prev_cpu_total: u64,
     prev_cpu_idle: u64,
     current_pct: f64,
     display_value: String,
     sub_label: String,
     detail_label: String,
+    usage_primary: String,
+    usage_secondary: String,
+    usage_dial_line: String,
     history: VecDeque<f64>,
     last_rotate_switch: Option<Instant>,
     last_gpu_count: usize,
@@ -314,16 +589,25 @@ impl SystemMetricsAction {
             configured_metric_idx: 0,
             metric_idx: 0,
             gpu_id: String::new(),
+            disk_mount: "/".to_string(),
             style_idx: 0,
+            usage_format: 0,
             refresh_idx: 1,
             auto_heat: true,
             accent_color: "#9146ff".to_string(),
+            label_font: String::new(),
+            label_font_size: None,
+            value_font: String::new(),
+            value_font_size: None,
             prev_cpu_total: 0,
             prev_cpu_idle: 0,
             current_pct: 0.0,
             display_value: "--%".to_string(),
             sub_label: "CPU".to_string(),
             detail_label: String::new(),
+            usage_primary: "--".to_string(),
+            usage_secondary: String::new(),
+            usage_dial_line: "--".to_string(),
             history: VecDeque::with_capacity(MAX_HISTORY),
             last_rotate_switch: None,
             last_gpu_count: 0,
@@ -357,17 +641,62 @@ impl SystemMetricsAction {
         self.surface = ctx.surface;
         let prev_metric = self.metric_idx;
         let prev_gpu = self.gpu_id.clone();
+        let prev_disk = self.disk_mount.clone();
         self.configured_metric_idx = ctx.get_usize("metric", 0).min(ALL_METRIC_OPTIONS.len() - 1);
         self.metric_idx = self.resolve_effective_metric(self.configured_metric_idx);
         self.gpu_id = ctx.get_str("gpu_id", "");
+        let dm = ctx.get_str("disk_mount", "/");
+        self.disk_mount = if dm.trim().is_empty() {
+            "/".to_string()
+        } else {
+            dm
+        };
         self.style_idx = ctx
             .get_usize("style", Self::default_style_for(ctx.surface))
-            .min(STYLE_OPTIONS.len() - 1);
+            .min(STORAGE_STYLE_OPTIONS.len() - 1);
+        self.usage_format = ctx
+            .get_usize("usage_format", 0)
+            .min(USAGE_FORMAT_OPTIONS.len() - 1);
         self.refresh_idx = ctx.get_usize("refresh", 1).min(REFRESH_OPTIONS.len() - 1);
         self.auto_heat = ctx.get_bool("auto_heat", true);
         self.accent_color = ctx.get_str("accent_color", "#9146ff");
-        if prev_metric != self.metric_idx || prev_gpu != self.gpu_id {
+        self.label_font = ctx.get_str("label_font", "");
+        let lsz = ctx.get_f64("label_font_size", 0.0);
+        self.label_font_size = (lsz >= 6.0).then_some(lsz.clamp(6.0, 48.0));
+        self.value_font = ctx.get_str("value_font", "");
+        let vsz = ctx.get_f64("value_font_size", 0.0);
+        self.value_font_size = (vsz >= 6.0).then_some(vsz.clamp(6.0, 56.0));
+        if prev_metric != self.metric_idx
+            || prev_gpu != self.gpu_id
+            || prev_disk != self.disk_mount
+        {
             self.history.clear();
+        }
+    }
+
+    fn effective_style_idx(&self) -> usize {
+        if self.style_idx == 3 && !is_storage_metric(self.metric_idx) {
+            0
+        } else {
+            self.style_idx.min(if is_storage_metric(self.metric_idx) {
+                STORAGE_STYLE_OPTIONS.len() - 1
+            } else {
+                STYLE_OPTIONS.len() - 1
+            })
+        }
+    }
+
+    fn resolve_label_px(&self, default_px: f64, ref_dim: f64) -> f64 {
+        match self.label_font_size {
+            Some(sz) => (sz * (ref_dim / 100.0)).clamp(6.0, (ref_dim * 0.55).max(10.0)),
+            None => default_px,
+        }
+    }
+
+    fn resolve_value_px(&self, default_px: f64, ref_dim: f64) -> f64 {
+        match self.value_font_size {
+            Some(sz) => (sz * (ref_dim / 100.0)).clamp(6.0, (ref_dim * 0.72).max(12.0)),
+            None => default_px,
         }
     }
 
@@ -399,12 +728,22 @@ impl SystemMetricsAction {
             1 => {
                 // RAM Usage from /proc/meminfo
                 self.sub_label = "RAM".to_string();
-                if let Some((used_gb, total_gb, pct)) = read_proc_mem() {
+                if let Some((used_gb, free_gb, total_gb, pct)) = read_proc_mem() {
                     self.current_pct = pct;
                     self.display_value = format!("{}%", pct.round() as u32);
                     if total_gb > 0.0 {
                         self.sub_label = format!("RAM {:.1}G", used_gb);
                         self.detail_label = format!("{:.1} / {:.0} GB", used_gb, total_gb);
+                        let (up, us, ud) = format_storage_usage(
+                            used_gb,
+                            free_gb,
+                            total_gb,
+                            self.usage_format,
+                            true,
+                        );
+                        self.usage_primary = up;
+                        self.usage_secondary = us;
+                        self.usage_dial_line = ud;
                     }
                 }
             }
@@ -421,12 +760,34 @@ impl SystemMetricsAction {
                 }
             }
             3 => {
-                // Root Disk Usage via libc::statvfs
-                self.sub_label = "DISK".to_string();
-                if let Some((used_gb, total_gb, pct)) = read_disk_usage("/") {
+                // Disk Usage for selected mount point via libc::statvfs
+                let mount = if self.disk_mount.trim().is_empty() {
+                    "/"
+                } else {
+                    self.disk_mount.as_str()
+                };
+                self.sub_label = disk_short_label(mount);
+                if let Some((used_gb, free_gb, total_gb, pct)) = read_disk_usage(mount) {
                     self.current_pct = pct;
                     self.display_value = format!("{}%", pct.round() as u32);
                     self.detail_label = format!("{:.0} / {:.0} GB", used_gb, total_gb);
+                    let (up, us, ud) = format_storage_usage(
+                        used_gb,
+                        free_gb,
+                        total_gb,
+                        self.usage_format,
+                        false,
+                    );
+                    self.usage_primary = up;
+                    self.usage_secondary = us;
+                    self.usage_dial_line = ud;
+                } else {
+                    self.current_pct = 0.0;
+                    self.display_value = "N/A".to_string();
+                    self.detail_label = "Unmounted".to_string();
+                    self.usage_primary = "N/A".to_string();
+                    self.usage_secondary = "Unmounted".to_string();
+                    self.usage_dial_line = "Unmounted".to_string();
                 }
             }
             4 => {
@@ -517,16 +878,16 @@ impl SystemMetricsAction {
         self.history.push_back(self.current_pct);
     }
 
-    fn metric_short_label(&self) -> &'static str {
+    fn metric_short_label(&self) -> String {
         match self.metric_idx {
-            0 => "CPU",
-            1 => "RAM",
-            2 => "TEMP",
-            3 => "DISK",
-            4 => "GPU",
-            5 => "VRAM",
-            6 => "GPU °C",
-            _ => "UPTIME",
+            0 => "CPU".to_string(),
+            1 => "RAM".to_string(),
+            2 => "TEMP".to_string(),
+            3 => disk_short_label(&self.disk_mount),
+            4 => "GPU".to_string(),
+            5 => "VRAM".to_string(),
+            6 => "GPU °C".to_string(),
+            _ => "UPTIME".to_string(),
         }
     }
 
@@ -548,7 +909,9 @@ impl SystemMetricsAction {
 
     fn render_dial_card(&self, cr: &cairo::Context, w: f64, h: f64) {
         let (ar, ag, ab) = self.active_rgb();
-        let metric_short = self.metric_short_label();
+        let metric_short_owned = self.metric_short_label();
+        let metric_short = metric_short_owned.as_str();
+        let eff_style = self.effective_style_idx();
 
         let pad_x = 10.0;
         let dot_y = h - 7.5;
@@ -562,23 +925,26 @@ impl SystemMetricsAction {
 
             let tx = pad_x + 12.0;
             let tw = (w - tx - pad_x).max(40.0);
-            draw_cairo_text(
+            let lbl_sz = self.resolve_label_px((h * 0.135).clamp(9.5, 13.5), h);
+            draw_cairo_text_with_font(
                 cr,
                 "UPTIME",
                 tx,
                 11.0,
-                (h * 0.135).clamp(9.5, 13.5),
+                lbl_sz,
                 (ar, ag, ab),
                 true,
                 pango::Alignment::Left,
                 tw,
+                &self.label_font,
             );
-            let val_sz = if self.display_value.chars().count() > 7 {
+            let def_val_sz = if self.display_value.chars().count() > 7 {
                 (h * 0.27).clamp(16.0, 26.0)
             } else {
                 (h * 0.32).clamp(18.0, 30.0)
             };
-            draw_cairo_text(
+            let val_sz = self.resolve_value_px(def_val_sz, h);
+            draw_cairo_text_with_font(
                 cr,
                 &self.display_value,
                 tx,
@@ -588,6 +954,7 @@ impl SystemMetricsAction {
                 true,
                 pango::Alignment::Left,
                 tw,
+                &self.value_font,
             );
             if !self.detail_label.is_empty() {
                 draw_cairo_text(
@@ -603,9 +970,9 @@ impl SystemMetricsAction {
                 );
             }
         } else {
-        match self.style_idx {
+        match eff_style {
             2 => {
-                // Widescreen Radial Gauge Left + Rich Telemetry Right
+                // Widescreen Radial Gauge Left + Rich Telemetry Right (auto-sized to fit cleanly)
                 let r = (h * 0.34).clamp(16.0, 36.0);
                 let cx = pad_x + r + 8.0;
                 let cy = h * 0.48;
@@ -683,16 +1050,18 @@ impl SystemMetricsAction {
             }
             0 => {
                 // Widescreen Percentage + Big Bar + Detail Telemetry
-                draw_cairo_text(
+                let lbl_sz = self.resolve_label_px((h * 0.145).clamp(10.0, 14.5), h);
+                draw_cairo_text_with_font(
                     cr,
                     metric_short,
                     pad_x,
                     h * 0.10,
-                    (h * 0.145).clamp(10.0, 14.5),
+                    lbl_sz,
                     (ar, ag, ab),
                     true,
                     pango::Alignment::Left,
                     w * 0.40,
+                    &self.label_font,
                 );
                 if !self.detail_label.is_empty() {
                     draw_cairo_text(
@@ -707,8 +1076,8 @@ impl SystemMetricsAction {
                         w * 0.65 - pad_x,
                     );
                 }
-                let val_sz = (h * 0.30).clamp(16.0, 30.0);
-                draw_cairo_text(
+                let val_sz = self.resolve_value_px((h * 0.30).clamp(16.0, 30.0), h);
+                draw_cairo_text_with_font(
                     cr,
                     &self.display_value,
                     pad_x,
@@ -718,6 +1087,66 @@ impl SystemMetricsAction {
                     true,
                     pango::Alignment::Center,
                     w - pad_x * 2.0,
+                    &self.value_font,
+                );
+
+                let bar_h = (h * 0.085).clamp(5.0, 9.0);
+                let bar_y = h - bar_h - 16.0;
+                let bar_w = (w - pad_x * 2.0).max(20.0);
+                let r = bar_h / 2.0;
+                draw_pill(cr, pad_x, bar_y, bar_w, bar_h, r);
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
+                let _ = cr.fill();
+
+                let fill_w = (bar_w * (self.current_pct / 100.0).clamp(0.0, 1.0)).max(bar_h);
+                draw_pill(cr, pad_x, bar_y, fill_w.min(bar_w), bar_h, r);
+                cr.set_source_rgba(ar, ag, ab, 0.98);
+                let _ = cr.fill();
+            }
+            3 => {
+                // Widescreen Usage (Used / Total or Used / Free) + Progress Bar for RAM & Disk
+                let lbl_sz = self.resolve_label_px((h * 0.145).clamp(10.0, 14.5), h);
+                draw_cairo_text_with_font(
+                    cr,
+                    metric_short,
+                    pad_x,
+                    h * 0.10,
+                    lbl_sz,
+                    (ar, ag, ab),
+                    true,
+                    pango::Alignment::Left,
+                    w * 0.55,
+                    &self.label_font,
+                );
+                draw_cairo_text(
+                    cr,
+                    &self.display_value,
+                    w * 0.55,
+                    h * 0.10,
+                    (h * 0.135).clamp(9.5, 13.5),
+                    (0.75, 0.75, 0.85),
+                    true,
+                    pango::Alignment::Right,
+                    w * 0.45 - pad_x,
+                );
+
+                let def_val_sz = if self.usage_dial_line.chars().count() > 14 {
+                    (h * 0.185).clamp(11.0, 19.0)
+                } else {
+                    (h * 0.225).clamp(12.0, 23.0)
+                };
+                let val_sz = self.resolve_value_px(def_val_sz, h);
+                draw_cairo_text_with_font(
+                    cr,
+                    &self.usage_dial_line,
+                    pad_x,
+                    h * 0.47 - val_sz * 0.56,
+                    val_sz,
+                    (1.0, 1.0, 1.0),
+                    true,
+                    pango::Alignment::Center,
+                    w - pad_x * 2.0,
+                    &self.value_font,
                 );
 
                 let bar_h = (h * 0.085).clamp(5.0, 9.0);
@@ -734,7 +1163,7 @@ impl SystemMetricsAction {
                 let _ = cr.fill();
             }
             _ => {
-                // Widescreen 64-Sample Live Sparkline Graph (Flagship Dial View)
+                // Widescreen 64-Sample Live Sparkline Graph (auto-sized header to prevent clipping)
                 let header_h = (h * 0.28).max(22.0);
                 let graph_y = header_h + 2.0;
                 let graph_h = (h - graph_y - 14.0).max(18.0);
@@ -882,7 +1311,12 @@ impl BallistaAction for SystemMetricsAction {
             ctx.mark_dirty();
             return;
         }
-        self.style_idx = (self.style_idx + 1) % STYLE_OPTIONS.len();
+        let max_styles = if is_storage_metric(self.metric_idx) {
+            STORAGE_STYLE_OPTIONS.len()
+        } else {
+            STYLE_OPTIONS.len()
+        };
+        self.style_idx = (self.effective_style_idx() + 1) % max_styles;
         ctx.set_setting("style", json!(self.style_idx));
         ctx.push(HostCommand::RefreshConfigRows);
         ctx.mark_dirty();
@@ -953,17 +1387,21 @@ impl BallistaAction for SystemMetricsAction {
         let prev_val = self.display_value.clone();
         let prev_sub = self.sub_label.clone();
         let prev_detail = self.detail_label.clone();
+        let prev_usage_p = self.usage_primary.clone();
+        let prev_usage_s = self.usage_secondary.clone();
         let prev_pct_q = self.current_pct.round() as i32;
 
         self.sample();
 
-        // Live Graph mode (style_idx == 1) scrolls history on every tick; Percentage, Radial Gauge,
-        // and Uptime modes skip redundant Cairo renders + USB writes when the visible readout hasn't changed.
+        // Live Graph mode (style_idx == 1) scrolls history on every tick; Percentage, Usage,
+        // Radial Gauge, and Uptime modes skip redundant Cairo renders when readouts are unchanged.
         let visual_changed = forced_dirty
-            || (self.style_idx == 1 && !is_uptime_metric(self.metric_idx))
+            || (self.effective_style_idx() == 1 && !is_uptime_metric(self.metric_idx))
             || self.display_value != prev_val
             || self.sub_label != prev_sub
             || self.detail_label != prev_detail
+            || self.usage_primary != prev_usage_p
+            || self.usage_secondary != prev_usage_s
             || (self.current_pct.round() as i32) != prev_pct_q;
         if visual_changed {
             ctx.mark_dirty();
@@ -1014,6 +1452,39 @@ impl BallistaAction for SystemMetricsAction {
                     }
                 }
             }
+            7 => {
+                if let Some(font) = change.text {
+                    ctx.set_setting("label_font", json!(font.trim()));
+                }
+            }
+            8 => {
+                if let Some(val) = change.value {
+                    ctx.set_setting("label_font_size", json!(val.clamp(6.0, 48.0)));
+                }
+            }
+            9 => {
+                if let Some(font) = change.text {
+                    ctx.set_setting("value_font", json!(font.trim()));
+                }
+            }
+            10 => {
+                if let Some(val) = change.value {
+                    ctx.set_setting("value_font_size", json!(val.clamp(6.0, 56.0)));
+                }
+            }
+            11 => {
+                if let Some(sel) = change.selected {
+                    let disks = discover_mounted_disks();
+                    if let Some(d) = disks.get(sel) {
+                        ctx.set_setting("disk_mount", json!(d.mount_point));
+                    }
+                }
+            }
+            12 => {
+                if let Some(sel) = change.selected {
+                    ctx.set_setting("usage_format", json!(sel.min(USAGE_FORMAT_OPTIONS.len() - 1)));
+                }
+            }
             _ => {}
         }
         self.sync_from_settings(ctx);
@@ -1046,12 +1517,14 @@ impl BallistaAction for SystemMetricsAction {
         let (ar, ag, ab) = self.active_rgb();
         let min_d = w.min(h).max(24.0);
 
-        let metric_short = self.metric_short_label();
+        let metric_short_owned = self.metric_short_label();
+        let metric_short = metric_short_owned.as_str();
+        let eff_style = self.effective_style_idx();
 
         if is_uptime_metric(self.metric_idx) {
             let pad_x = (w * 0.10).max(6.0);
-            let tag_sz = (min_d * 0.145).clamp(9.0, 15.0);
-            draw_cairo_text(
+            let tag_sz = self.resolve_label_px((min_d * 0.145).clamp(9.0, 15.0), min_d);
+            draw_cairo_text_with_font(
                 cr,
                 "UPTIME",
                 4.0,
@@ -1061,14 +1534,16 @@ impl BallistaAction for SystemMetricsAction {
                 true,
                 pango::Alignment::Center,
                 w - 8.0,
+                &self.label_font,
             );
 
-            let val_sz = if self.display_value.chars().count() > 6 {
+            let def_val_sz = if self.display_value.chars().count() > 6 {
                 (min_d * 0.21).clamp(11.0, 24.0)
             } else {
                 (min_d * 0.25).clamp(12.0, 28.0)
             };
-            draw_cairo_text(
+            let val_sz = self.resolve_value_px(def_val_sz, min_d);
+            draw_cairo_text_with_font(
                 cr,
                 &self.display_value,
                 4.0,
@@ -1078,6 +1553,7 @@ impl BallistaAction for SystemMetricsAction {
                 true,
                 pango::Alignment::Center,
                 w - 8.0,
+                &self.value_font,
             );
 
             let bar_h = (min_d * 0.065).clamp(4.0, 7.0);
@@ -1107,9 +1583,9 @@ impl BallistaAction for SystemMetricsAction {
             return true;
         }
 
-        match self.style_idx {
+        match eff_style {
             1 => {
-                // LIVE SPARKLINE GRAPH (last 32 samples on square key)
+                // LIVE SPARKLINE GRAPH (last 32 samples on square key — auto-sized header)
                 let pad_x = (w * 0.07).max(5.0);
                 let top_h = (h * 0.28).max(18.0);
                 let graph_y = top_h + 2.0;
@@ -1189,7 +1665,7 @@ impl BallistaAction for SystemMetricsAction {
                 );
             }
             2 => {
-                // RADIAL GAUGE
+                // RADIAL GAUGE (auto-sized to fit cleanly inside/below ring)
                 let cx = w / 2.0;
                 let cy = h * 0.47;
                 let radius = (min_d * 0.34).max(12.0);
@@ -1236,11 +1712,77 @@ impl BallistaAction for SystemMetricsAction {
                     w - 8.0,
                 );
             }
+            3 => {
+                // USAGE (RAM & DISK): Stacked Used + Total/Free + Progress Bar
+                let pad_x = (w * 0.10).max(6.0);
+                let tag_sz = self.resolve_label_px((min_d * 0.145).clamp(9.0, 15.0), min_d);
+                draw_cairo_text_with_font(
+                    cr,
+                    metric_short,
+                    4.0,
+                    (h * 0.08).max(4.0),
+                    tag_sz,
+                    (ar, ag, ab),
+                    true,
+                    pango::Alignment::Center,
+                    w - 8.0,
+                    &self.label_font,
+                );
+
+                let def_val_sz = if self.usage_primary.chars().count() > 6 {
+                    (min_d * 0.20).clamp(10.5, 22.0)
+                } else {
+                    (min_d * 0.23).clamp(11.5, 25.0)
+                };
+                let val_sz = self.resolve_value_px(def_val_sz, min_d);
+                draw_cairo_text_with_font(
+                    cr,
+                    &self.usage_primary,
+                    4.0,
+                    (h * 0.42) - val_sz * 0.58,
+                    val_sz,
+                    (1.0, 1.0, 1.0),
+                    true,
+                    pango::Alignment::Center,
+                    w - 8.0,
+                    &self.value_font,
+                );
+
+                let bar_h = (min_d * 0.075).clamp(4.0, 8.0);
+                let bar_y = h - bar_h - (h * 0.10).max(5.0);
+                let bar_w = (w - pad_x * 2.0).max(16.0);
+
+                if !self.usage_secondary.is_empty() {
+                    let sub_sz = (min_d * 0.12).clamp(8.0, 13.0);
+                    let sub_y = (bar_y - sub_sz - (h * 0.085).max(5.0)).max(h * 0.56);
+                    draw_cairo_text(
+                        cr,
+                        &self.usage_secondary,
+                        4.0,
+                        sub_y,
+                        sub_sz,
+                        (0.76, 0.78, 0.86),
+                        false,
+                        pango::Alignment::Center,
+                        w - 8.0,
+                    );
+                }
+
+                let r = bar_h / 2.0;
+                draw_pill(cr, pad_x, bar_y, bar_w, bar_h, r);
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.12);
+                let _ = cr.fill();
+
+                let fill_w = (bar_w * (self.current_pct / 100.0).clamp(0.0, 1.0)).max(bar_h);
+                draw_pill(cr, pad_x, bar_y, fill_w.min(bar_w), bar_h, r);
+                cr.set_source_rgba(ar, ag, ab, 0.96);
+                let _ = cr.fill();
+            }
             _ => {
                 // PERCENTAGE + SLEEK PROGRESS BAR
                 let pad_x = (w * 0.10).max(6.0);
-                let tag_sz = (min_d * 0.145).clamp(9.0, 15.0);
-                draw_cairo_text(
+                let tag_sz = self.resolve_label_px((min_d * 0.145).clamp(9.0, 15.0), min_d);
+                draw_cairo_text_with_font(
                     cr,
                     &self.sub_label,
                     4.0,
@@ -1250,10 +1792,11 @@ impl BallistaAction for SystemMetricsAction {
                     true,
                     pango::Alignment::Center,
                     w - 8.0,
+                    &self.label_font,
                 );
 
-                let val_sz = (min_d * 0.28).clamp(13.0, 32.0);
-                draw_cairo_text(
+                let val_sz = self.resolve_value_px((min_d * 0.28).clamp(13.0, 32.0), min_d);
+                draw_cairo_text_with_font(
                     cr,
                     &self.display_value,
                     4.0,
@@ -1263,6 +1806,7 @@ impl BallistaAction for SystemMetricsAction {
                     true,
                     pango::Alignment::Center,
                     w - 8.0,
+                    &self.value_font,
                 );
 
                 let bar_h = (min_d * 0.085).clamp(4.0, 9.0);
@@ -1306,15 +1850,39 @@ pub fn draw_cairo_text(
     align: pango::Alignment,
     width: f64,
 ) {
+    draw_cairo_text_with_font(cr, text, x, y, px_size, rgb, bold, align, width, "");
+}
+
+pub fn draw_cairo_text_with_font(
+    cr: &cairo::Context,
+    text: &str,
+    x: f64,
+    y: f64,
+    px_size: f64,
+    rgb: (f64, f64, f64),
+    bold: bool,
+    align: pango::Alignment,
+    width: f64,
+    font_desc: &str,
+) {
     let layout = pc::create_layout(cr);
-    let mut fd = pango::FontDescription::new();
-    fd.set_family("Cantarell");
-    fd.set_absolute_size(px_size * pango::SCALE as f64);
-    fd.set_weight(if bold {
-        pango::Weight::Bold
+    let mut fd = if font_desc.trim().is_empty() {
+        let mut d = pango::FontDescription::new();
+        d.set_family("Cantarell");
+        d.set_weight(if bold {
+            pango::Weight::Bold
+        } else {
+            pango::Weight::Semibold
+        });
+        d
     } else {
-        pango::Weight::Semibold
-    });
+        let mut d = pango::FontDescription::from_string(font_desc.trim());
+        if d.family().is_none() {
+            d.set_family("Cantarell");
+        }
+        d
+    };
+    fd.set_absolute_size(px_size * pango::SCALE as f64);
     layout.set_font_description(Some(&fd));
     layout.set_single_paragraph_mode(true);
     layout.set_ellipsize(pango::EllipsizeMode::End);
@@ -1359,7 +1927,7 @@ fn read_proc_cpu() -> Option<(u64, u64)> {
     Some((total, idle))
 }
 
-fn read_proc_mem() -> Option<(f64, f64, f64)> {
+fn read_proc_mem() -> Option<(f64, f64, f64, f64)> {
     let content = fs::read_to_string("/proc/meminfo").ok()?;
     let mut total_kb: u64 = 0;
     let mut avail_kb: u64 = 0;
@@ -1376,8 +1944,9 @@ fn read_proc_mem() -> Option<(f64, f64, f64)> {
     let used_kb = total_kb.saturating_sub(avail_kb);
     let pct = (used_kb as f64 / total_kb as f64 * 100.0).clamp(0.0, 100.0);
     let used_gb = used_kb as f64 / (1024.0 * 1024.0);
+    let free_gb = avail_kb as f64 / (1024.0 * 1024.0);
     let total_gb = total_kb as f64 / (1024.0 * 1024.0);
-    Some((used_gb, total_gb, pct))
+    Some((used_gb, free_gb, total_gb, pct))
 }
 
 static CPU_TEMP_SENSOR_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -1438,7 +2007,7 @@ fn read_cpu_temp_c() -> Option<f64> {
     }
 }
 
-fn read_disk_usage(path: &str) -> Option<(f64, f64, f64)> {
+fn read_disk_usage(path: &str) -> Option<(f64, f64, f64, f64)> {
     let c_path = std::ffi::CString::new(path).ok()?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
@@ -1447,11 +2016,17 @@ fn read_disk_usage(path: &str) -> Option<(f64, f64, f64)> {
     }
     let frsize = stat.f_frsize as f64;
     let total_bytes = stat.f_blocks as f64 * frsize;
-    let avail_bytes = stat.f_bavail as f64 * frsize;
-    let used_bytes = (total_bytes - avail_bytes).max(0.0);
-    let pct = (used_bytes / total_bytes * 100.0).clamp(0.0, 100.0);
+    let free_bytes = stat.f_bavail as f64 * frsize;
+    // Match `df -h` / GNOME Disks: actual used space excludes ext4 root-reserved blocks
+    let used_bytes = (stat.f_blocks.saturating_sub(stat.f_bfree) as f64 * frsize).max(0.0);
+    let usable_total = used_bytes + free_bytes;
+    let pct = if usable_total > 0.0 {
+        (used_bytes / usable_total * 100.0).clamp(0.0, 100.0)
+    } else {
+        (used_bytes / total_bytes * 100.0).clamp(0.0, 100.0)
+    };
     let gb = 1024.0 * 1024.0 * 1024.0;
-    Some((used_bytes / gb, total_bytes / gb, pct))
+    Some((used_bytes / gb, free_bytes / gb, total_bytes / gb, pct))
 }
 
 fn read_system_uptime_secs() -> Option<u64> {
@@ -1555,10 +2130,55 @@ pub(crate) fn build_config_rows_with_gpus(
         rows.push(r_gpu);
     }
 
+    let is_storage = is_storage_metric(active_metric_id);
+    let is_disk = active_metric_id == 3;
+    let style_opts = if is_storage {
+        STORAGE_STYLE_OPTIONS
+    } else {
+        STYLE_OPTIONS
+    };
+    let saved_style = ctx.get_usize("style", def_style);
+    let active_style = if saved_style == 3 && !is_storage {
+        0
+    } else {
+        saved_style.min(style_opts.len() - 1)
+    };
+
+    // Multi-Disk selector: shown whenever Disk Usage is selected
+    let disks = discover_mounted_disks();
+    let saved_mount = {
+        let m = ctx.get_str("disk_mount", "/");
+        if m.trim().is_empty() { "/".to_string() } else { m }
+    };
+    let mut disk_opts: Vec<String> = disks.iter().map(|d| d.dropdown_label.clone()).collect();
+    let disk_sel = disks
+        .iter()
+        .position(|d| d.mount_point == saved_mount)
+        .unwrap_or_else(|| {
+            if !saved_mount.is_empty() && saved_mount != "/" {
+                disk_opts.push(format!("{saved_mount} (Unmounted)"));
+                disk_opts.len() - 1
+            } else {
+                0
+            }
+        });
+    let mut r_disk = make_row(11, "ComboRow", "Disk Drive");
+    r_disk.options = disk_opts;
+    r_disk.selected = disk_sel;
+    r_disk.visible = is_disk;
+    rows.push(r_disk);
+
     let mut r1 = make_row(1, "ComboRow", "Display Style");
-    r1.options = STYLE_OPTIONS.iter().map(|s| s.to_string()).collect();
-    r1.selected = ctx.get_usize("style", def_style).min(r1.options.len() - 1);
+    r1.options = style_opts.iter().map(|s| s.to_string()).collect();
+    r1.selected = active_style;
     r1.visible = !is_uptime;
+
+    let mut r_usage_fmt = make_row(12, "ComboRow", "Usage Format");
+    r_usage_fmt.options = USAGE_FORMAT_OPTIONS.iter().map(|s| s.to_string()).collect();
+    r_usage_fmt.selected = ctx
+        .get_usize("usage_format", 0)
+        .min(USAGE_FORMAT_OPTIONS.len() - 1);
+    r_usage_fmt.visible = is_storage && active_style == 3;
 
     let mut r2 = make_row(2, "ComboRow", "Refresh Interval");
     r2.options = REFRESH_OPTIONS.iter().map(|s| s.to_string()).collect();
@@ -1572,10 +2192,77 @@ pub(crate) fn build_config_rows_with_gpus(
     r4.color = ctx.get_str("accent_color", "#9146ff");
     r4.visible = !is_uptime && !r3.active;
 
+    let show_font_rows = is_uptime || active_style == 0 || (is_storage && active_style == 3);
+    let (label_caption, base_value_caption) = metric_font_row_captions(active_metric_id);
+    let value_caption = if is_storage && active_style == 3 {
+        "Usage"
+    } else {
+        base_value_caption
+    };
+    let def_lbl_sz = default_label_font_size(ctx.surface, active_style, is_uptime);
+    let def_val_sz = default_value_font_size(ctx.surface, active_style, is_uptime);
+    let saved_lbl_sz = ctx.get_f64("label_font_size", 0.0);
+    let saved_val_sz = ctx.get_f64("value_font_size", 0.0);
+
+    let mut r7 = make_row(7, "FontRow", label_caption);
+    r7.text = {
+        let s = ctx.get_str("label_font", "");
+        if s.trim().is_empty() {
+            "Cantarell Bold".to_string()
+        } else {
+            s
+        }
+    };
+    r7.visible = show_font_rows;
+
+    let mut r8 = make_row(8, "SpinRow", "");
+    r8.inline = true;
+    r8.min = 6.0;
+    r8.max = 48.0;
+    r8.step = 1.0;
+    r8.digits = 0;
+    r8.value = if saved_lbl_sz >= 6.0 {
+        saved_lbl_sz.clamp(6.0, 48.0)
+    } else {
+        def_lbl_sz
+    };
+    r8.subtitle = format!("{label_caption} font size");
+    r8.visible = show_font_rows;
+
+    let mut r9 = make_row(9, "FontRow", value_caption);
+    r9.text = {
+        let s = ctx.get_str("value_font", "");
+        if s.trim().is_empty() {
+            "Cantarell Bold".to_string()
+        } else {
+            s
+        }
+    };
+    r9.visible = show_font_rows;
+
+    let mut r10 = make_row(10, "SpinRow", "");
+    r10.inline = true;
+    r10.min = 6.0;
+    r10.max = 56.0;
+    r10.step = 1.0;
+    r10.digits = 0;
+    r10.value = if saved_val_sz >= 6.0 {
+        saved_val_sz.clamp(6.0, 56.0)
+    } else {
+        def_val_sz
+    };
+    r10.subtitle = format!("{value_caption} font size");
+    r10.visible = show_font_rows;
+
     rows.push(r1);
+    rows.push(r_usage_fmt);
     rows.push(r2);
     rows.push(r3);
     rows.push(r4);
+    rows.push(r7);
+    rows.push(r8);
+    rows.push(r9);
+    rows.push(r10);
 
     if ctx.surface == SlotSurface::Dial {
         let mut r_info = make_row(6, "ActionRow", "Dial Controls");
@@ -2389,5 +3076,223 @@ mod tests {
         assert_eq!(format_uptime_readout(6 * 3600 + 7 * 60).0, "6h 07m");
         assert_eq!(format_uptime_readout(4 * 86_400 + 12 * 3600 + 30 * 60).0, "4d 12h");
         assert!(read_system_uptime_secs().is_some());
+    }
+
+    #[test]
+    fn dynamic_metric_font_rows_pair_inline_and_render_custom_typography() {
+        use std::collections::HashMap;
+        let profiles = vec!["Default".to_string()];
+        fn make_ctx<'a>(
+            settings: &'a HashMap<String, Value>,
+            profiles: &'a [String],
+            surface: SlotSurface,
+        ) -> ConfigContext<'a> {
+            ConfigContext {
+                slot: "key:0",
+                surface,
+                settings,
+                available_profiles: profiles,
+                active_profile_name: "Default",
+                current_page_idx: 0,
+                total_pages: 1,
+                current_brightness: 80,
+                device_key: "",
+                available_decks: &[],
+            }
+        }
+
+        // Dynamic captions adapt per selected metric (CPU -> Percentage, Temp -> Temperature, Uptime -> Uptime Value)
+        for (metric_id, want_lbl, want_val) in [
+            (0usize, "CPU Label", "Percentage"),
+            (1, "RAM Label", "Percentage"),
+            (2, "Temp Label", "Temperature"),
+            (7, "Uptime Label", "Uptime Value"),
+        ] {
+            let mut s = HashMap::new();
+            s.insert("metric".into(), json!(metric_id));
+            let rows = build_config_rows_with_gpus(&make_ctx(&s, &profiles, SlotSurface::Key), &[]);
+            let r7 = rows.iter().find(|r| r.index == 7).expect("label font row");
+            let r8 = rows.iter().find(|r| r.index == 8).expect("label size row");
+            let r9 = rows.iter().find(|r| r.index == 9).expect("value font row");
+            let r10 = rows.iter().find(|r| r.index == 10).expect("value size row");
+            assert_eq!(r7.row_type, "FontRow");
+            assert_eq!(r7.title, want_lbl);
+            assert_eq!(r8.row_type, "SpinRow");
+            assert!(r8.inline);
+            assert_eq!(r9.row_type, "FontRow");
+            assert_eq!(r9.title, want_val);
+            assert_eq!(r10.row_type, "SpinRow");
+            assert!(r10.inline);
+        }
+
+        // Persist custom fonts/sizes via on_config_changed and verify rendering on Keys & Dials
+        let mut settings = HashMap::new();
+        let mut act = SystemMetricsAction::new();
+        let mut ctx = ActionContext::new("key:0", &mut settings, &profiles, "Default", 0, 1, 80);
+        act.on_config_changed(
+            &mut ctx,
+            7,
+            ConfigChange {
+                text: Some("DejaVu Sans Bold".into()),
+                ..Default::default()
+            },
+        );
+        act.on_config_changed(
+            &mut ctx,
+            8,
+            ConfigChange {
+                value: Some(18.0),
+                ..Default::default()
+            },
+        );
+        act.on_config_changed(
+            &mut ctx,
+            9,
+            ConfigChange {
+                text: Some("DejaVu Sans Mono Bold".into()),
+                ..Default::default()
+            },
+        );
+        act.on_config_changed(
+            &mut ctx,
+            10,
+            ConfigChange {
+                value: Some(32.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(act.label_font, "DejaVu Sans Bold");
+        assert_eq!(act.label_font_size, Some(18.0));
+        assert_eq!(act.value_font, "DejaVu Sans Mono Bold");
+        assert_eq!(act.value_font_size, Some(32.0));
+        assert!((act.resolve_label_px(14.0, 100.0) - 18.0).abs() < 0.01);
+        assert!((act.resolve_value_px(24.0, 100.0) - 32.0).abs() < 0.01);
+
+        let key_surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 120, 120).unwrap();
+        let key_cr = cairo::Context::new(&key_surface).unwrap();
+        let dial_surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 200, 100).unwrap();
+        let dial_cr = cairo::Context::new(&dial_surface).unwrap();
+        for style in 0..=2 {
+            act.style_idx = style;
+            assert!(act.render_visual_for_surface(&key_cr, 120.0, 120.0, SlotSurface::Key));
+            assert!(act.render_visual_for_surface(&dial_cr, 200.0, 100.0, SlotSurface::Dial));
+        }
+
+        // Font rows are hidden on Live Graph (1) and Radial Gauge (2), visible on Percentage (0) and Usage (3)
+        let mut graph_s = HashMap::new();
+        graph_s.insert("metric".into(), json!(0));
+        graph_s.insert("style".into(), json!(1));
+        let graph_rows = build_config_rows_with_gpus(&make_ctx(&graph_s, &profiles, SlotSurface::Key), &[]);
+        assert!(!graph_rows.iter().find(|r| r.index == 7).unwrap().visible);
+        assert!(!graph_rows.iter().find(|r| r.index == 9).unwrap().visible);
+
+        let mut gauge_s = HashMap::new();
+        gauge_s.insert("metric".into(), json!(0));
+        gauge_s.insert("style".into(), json!(2));
+        let gauge_rows = build_config_rows_with_gpus(&make_ctx(&gauge_s, &profiles, SlotSurface::Key), &[]);
+        assert!(!gauge_rows.iter().find(|r| r.index == 7).unwrap().visible);
+        assert!(!gauge_rows.iter().find(|r| r.index == 9).unwrap().visible);
+    }
+
+    #[test]
+    fn ram_and_disk_usage_style_and_multi_disk_discovery_work_cleanly() {
+        use std::collections::HashMap;
+        let profiles = vec!["Default".to_string()];
+        let make_ctx = |settings: &'static HashMap<String, Value>| settings;
+        let _ = make_ctx;
+
+        // Parse realistic /proc/mounts including multiple drives, boot/efi, tmpfs, snap, and btrfs subvol dupes
+        let fake_mounts = "\
+/dev/nvme0n1p2 / ext4 rw,relatime 0 0\n\
+/dev/nvme0n1p1 /boot/efi vfat rw,relatime 0 0\n\
+tmpfs /run tmpfs rw,nosuid 0 0\n\
+/dev/loop0 /snap/core22 squashfs ro 0 0\n\
+/dev/nvme1n1p1 /mnt/Games ext4 rw,relatime 0 0\n\
+/dev/sda1 /mnt/Stuff ext4 rw,relatime 0 0\n\
+/dev/nvme0n1p2 /var/log btrfs rw,subvol=/@log 0 0\n";
+        let disks = parse_proc_mounts_with_probe(fake_mounts, |mp| match mp {
+            "/" => Some(457.0),
+            "/mnt/Games" => Some(469.0),
+            "/mnt/Stuff" => Some(916.0),
+            _ => Some(10.0),
+        });
+        assert_eq!(disks.len(), 3);
+        assert_eq!(disks[0].mount_point, "/");
+        assert_eq!(disks[0].short_label, "DISK");
+        assert_eq!(disks[1].mount_point, "/mnt/Games");
+        assert_eq!(disks[1].short_label, "GAMES");
+        assert_eq!(disks[2].mount_point, "/mnt/Stuff");
+        assert_eq!(disks[2].short_label, "STUFF");
+
+        // Usage style (4th option) only appears on RAM (1) and Disk (3), not CPU (0)
+        let mut cpu_s = HashMap::new();
+        cpu_s.insert("metric".into(), json!(0));
+        let cpu_ctx = ConfigContext {
+            slot: "key:0",
+            surface: SlotSurface::Key,
+            settings: &cpu_s,
+            available_profiles: &profiles,
+            active_profile_name: "Default",
+            current_page_idx: 0,
+            total_pages: 1,
+            current_brightness: 80,
+            device_key: "",
+            available_decks: &[],
+        };
+        let cpu_rows = build_config_rows_with_gpus(&cpu_ctx, &[]);
+        assert_eq!(cpu_rows.iter().find(|r| r.index == 1).unwrap().options.len(), 3);
+        assert!(!cpu_rows.iter().find(|r| r.index == 11).unwrap().visible);
+        assert!(!cpu_rows.iter().find(|r| r.index == 12).unwrap().visible);
+
+        let mut disk_s = HashMap::new();
+        disk_s.insert("metric".into(), json!(3));
+        disk_s.insert("style".into(), json!(3));
+        disk_s.insert("usage_format".into(), json!(1));
+        let disk_ctx = ConfigContext {
+            slot: "key:0",
+            surface: SlotSurface::Key,
+            settings: &disk_s,
+            available_profiles: &profiles,
+            active_profile_name: "Default",
+            current_page_idx: 0,
+            total_pages: 1,
+            current_brightness: 80,
+            device_key: "",
+            available_decks: &[],
+        };
+        let disk_rows = build_config_rows_with_gpus(&disk_ctx, &[]);
+        assert_eq!(disk_rows.iter().find(|r| r.index == 1).unwrap().options.len(), 4);
+        assert_eq!(disk_rows.iter().find(|r| r.index == 1).unwrap().options[3], "Usage");
+        assert!(disk_rows.iter().find(|r| r.index == 11).unwrap().visible); // Disk Drive
+        assert!(disk_rows.iter().find(|r| r.index == 12).unwrap().visible); // Usage Format
+        assert!(disk_rows.iter().find(|r| r.index == 7).unwrap().visible); // Font rows visible in Usage mode
+        assert_eq!(disk_rows.iter().find(|r| r.index == 9).unwrap().title, "Usage");
+
+        // Formatters & Cairo rendering for Used/Total and Used/Free on both RAM and Disk
+        let (p_tot, s_tot, d_tot) = format_storage_usage(374.0, 496.0, 916.0, 0, false);
+        assert_eq!(p_tot, "374 GB");
+        assert_eq!(s_tot, "/ 916 GB");
+        assert_eq!(d_tot, "374 / 916 GB");
+
+        let (p_free, s_free, d_free) = format_storage_usage(374.0, 496.0, 916.0, 1, false);
+        assert_eq!(p_free, "374 GB");
+        assert_eq!(s_free, "496 GB Free");
+        assert_eq!(d_free, "374 GB · 496 GB Free");
+
+        let key_surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 120, 120).unwrap();
+        let key_cr = cairo::Context::new(&key_surface).unwrap();
+        let dial_surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 200, 100).unwrap();
+        let dial_cr = cairo::Context::new(&dial_surface).unwrap();
+        for metric in [1usize, 3] {
+            for ufmt in [0usize, 1] {
+                let mut act = SystemMetricsAction::new();
+                act.metric_idx = metric;
+                act.style_idx = 3;
+                act.usage_format = ufmt;
+                act.sample();
+                assert!(act.render_visual_for_surface(&key_cr, 120.0, 120.0, SlotSurface::Key));
+                assert!(act.render_visual_for_surface(&dial_cr, 200.0, 100.0, SlotSurface::Dial));
+            }
+        }
     }
 }
