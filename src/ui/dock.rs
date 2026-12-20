@@ -439,6 +439,30 @@ fn classify_window_size_change(
     (should_rescale, w_changed, h_changed)
 }
 
+/// Resolves effective `(host_w, host_h)` for `compute_canvas_bounds()`, falling back
+/// to the window's configured `default_width`/`default_height` when GTK4 has not yet
+/// allocated `layout_host` (e.g. during `--background` tray boot or early `connect_map`).
+fn resolve_canvas_host_bounds(
+    host_w: i32,
+    host_h: i32,
+    win_w: i32,
+    win_h: i32,
+    def_w: i32,
+    def_h: i32,
+) -> (i32, i32) {
+    let total_w = if host_w > 200 {
+        host_w
+    } else {
+        win_w.max(def_w).max(600)
+    };
+    let total_h = if host_h > 160 {
+        host_h
+    } else {
+        (win_h.max(def_h).max(400) - 48).max(320)
+    };
+    (total_w, total_h)
+}
+
 fn detach_from_parent(widget: &impl IsA<gtk::Widget>) {
     if let Some(parent) = widget.parent() {
         if let Ok(b) = parent.clone().downcast::<gtk::Box>() {
@@ -1625,22 +1649,14 @@ impl DockManager {
             return self.compute_canvas_bounds_for_window(pw, ph);
         }
         let st = *self.state.borrow();
-        let total_w = {
-            let lw = self.layout_host.width();
-            if lw > 200 {
-                lw
-            } else {
-                self.main_window.width().max(600)
-            }
-        };
-        let total_h = {
-            let lh = self.layout_host.height();
-            if lh > 160 {
-                lh
-            } else {
-                (self.main_window.height().max(400) - 48).max(320)
-            }
-        };
+        let (total_w, total_h) = resolve_canvas_host_bounds(
+            self.layout_host.width(),
+            self.layout_host.height(),
+            self.main_window.width(),
+            self.main_window.height(),
+            self.main_window.default_width(),
+            self.main_window.default_height(),
+        );
 
         let avail_w = (total_w
             - self.actual_edge_reserved_px(&st, DockPlacement::Left)
@@ -1658,6 +1674,20 @@ impl DockManager {
         if self.canvas.update_scale_in_bounds(avail_w, avail_h) {
             self.canvas.render_profile_page(&self.profile.borrow());
         }
+    }
+
+    /// Rescales the canvas immediately on window map (using saved default bounds if
+    /// unallocated) and once more on idle after GTK4 completes layout allocation,
+    /// without disturbing `expand_*_stack`.
+    pub fn on_window_mapped(self: &Rc<Self>) {
+        self.update_canvas_scale();
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(m) = weak.upgrade() {
+                m.sync_known_window_size();
+                m.update_canvas_scale();
+            }
+        });
     }
 
     fn attach_panel_into_wrapper(&self, panel: DockPanelId, edge: DockPlacement) {
@@ -2602,5 +2632,21 @@ mod tests {
             classify_window_size_change(0, 0, 1010, 540),
             (true, false, false)
         );
+    }
+
+    #[test]
+    fn resolve_canvas_host_bounds_uses_default_size_before_gtk_allocation() {
+        // Background tray boot before first map: host=0x0, win=0x0, default=1100x980
+        assert_eq!(
+            resolve_canvas_host_bounds(0, 0, 0, 0, 1100, 980),
+            (1100, 932)
+        );
+        // Live allocated layout_host wins over window/default sizes
+        assert_eq!(
+            resolve_canvas_host_bounds(1080, 910, 1100, 980, 1100, 980),
+            (1080, 910)
+        );
+        // Zero defaults still clamp safely to minimum floor
+        assert_eq!(resolve_canvas_host_bounds(0, 0, 0, 0, 0, 0), (600, 352));
     }
 }

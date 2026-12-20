@@ -5970,7 +5970,7 @@ impl MainWindow {
             let hdr_upd_map = header.clone();
             let last_auto_check: Rc<Cell<Option<std::time::Instant>>> = Rc::new(Cell::new(None));
             window.connect_map(move |_| {
-                dm_map.update_canvas_scale();
+                dm_map.on_window_mapped();
                 dm_map.set_floating_windows_visible(true);
                 if stale_map.replace(false) {
                     let prof = prof_map.borrow();

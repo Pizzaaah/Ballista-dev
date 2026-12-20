@@ -1,5 +1,10 @@
 # Changelogs
 
+## 0.3.4
+- **Fixed Shrunk Stream Deck Keys When Opening From Background Tray**:
+  - Updated `DockManager::compute_canvas_bounds()` (`resolve_canvas_host_bounds()`) to fall back to `default_width()` / `default_height()` before GTK4 completes initial layout allocation during `--background` startup and early `connect_map`.
+  - Added `DockManager::on_window_mapped()` to perform an immediate scale pass plus an idle post-allocation resync when the window opens from the system tray without disturbing `expand_*_stack` or KWin window-move stability.
+
 ## 0.3.3
 - **Fixed Window Widening & Compact Restore Breakage When Moving Window on KDE Wayland**:
   - Added `classify_window_size_change()` so no-op compositor configure events (such as KWin's titlebar window-move configure with unchanged dimensions within `±2 px`) return early without rescaling the canvas or clearing the pre-expansion restore stack.
