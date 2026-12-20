@@ -55,6 +55,7 @@ const ROW_CUSTOM_ICON_1: usize = 24;
 const ROW_CLEAR_ICON_1: usize = 25;
 const ROW_CUSTOM_ICON_2: usize = 26;
 const ROW_CLEAR_ICON_2: usize = 27;
+const ROW_MOVE_STREAMS: usize = 28;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoldBehavior {
@@ -524,6 +525,7 @@ pub struct VolumeControlAction {
     // Secondary (Dual-Device Switch) config
     dual_enabled: bool,
     dual_set_default: bool,
+    move_active_streams: bool,
     active_slot: u8, // 1 or 2
     target_kind_2: TargetKind,
     target_id_2: String,
@@ -597,6 +599,7 @@ impl VolumeControlAction {
 
             dual_enabled: false,
             dual_set_default: false,
+            move_active_streams: true,
             active_slot: 1,
             target_kind_2: TargetKind::Sink,
             target_id_2: DEFAULT_SINK_TOKEN.to_string(),
@@ -829,6 +832,7 @@ impl VolumeControlAction {
 
         self.dual_enabled = ctx.get_bool("dual_enabled", false);
         self.dual_set_default = ctx.get_bool("dual_set_default", false);
+        self.move_active_streams = ctx.get_bool("move_active_streams", true);
         self.target_kind_2 = TargetKind::from_str(&ctx.get_str("target_kind_2", "sink"));
         let def_tid_2 = if self.target_kind_2 == TargetKind::Source {
             DEFAULT_SOURCE_TOKEN
@@ -1000,7 +1004,8 @@ impl VolumeControlAction {
         let should_set_default = self.dual_set_default
             || (self.surface == SlotSurface::Key && self.key_mode == KeyMode::SwitchDevice);
         if should_set_default && kind != TargetKind::App && !self.service.is_target_excluded(kind, &tid) {
-            self.service.set_default_device(kind, &tid);
+            self.service
+                .set_default_device(kind, &tid, self.move_active_streams);
             self.flash_text = Some((
                 format!("Default · Dev {}", self.active_slot),
                 Instant::now(),
@@ -1126,7 +1131,8 @@ impl BallistaAction for VolumeControlAction {
                     if self.service.is_target_excluded(kind, &tid) {
                         return;
                     }
-                    self.service.set_default_device(kind, &tid);
+                    self.service
+                        .set_default_device(kind, &tid, self.move_active_streams);
                     self.refresh_status_and_meter();
                     ctx.mark_dirty();
                 }
@@ -1311,6 +1317,7 @@ impl BallistaAction for VolumeControlAction {
         let kind_2 = TargetKind::from_str(&ctx.get_str("target_kind_2", "sink"));
         let dual_on = ctx.get_bool("dual_enabled", false);
         let dual_set_def = ctx.get_bool("dual_set_default", false);
+        let move_streams = ctx.get_bool("move_active_streams", true);
         let live_meter = ctx.get_bool("live_meter", true);
         let step_pct = ctx.get_usize("step_pct", 5) as i32;
         let max_pct = ctx.get_usize("max_pct", 100);
@@ -1456,6 +1463,13 @@ impl BallistaAction for VolumeControlAction {
         ];
         r10.selected = if dual_set_def { 1 } else { 0 };
         r10.visible = is_dial && dual_on;
+
+        // Row 28: Move Active Audio Streams on Default Switch
+        let mut r28 = make_row(ROW_MOVE_STREAMS, "SwitchRow", "Move Active Streams");
+        r28.subtitle = "Move currently playing audio to the selected device".into();
+        r28.active = move_streams;
+        r28.visible = (is_key && !is_stitched && key_mode == KeyMode::SwitchDevice)
+            || (is_dial && dual_on && dual_set_def);
 
         // Row 11..14: Device 2 Target
         let mut r11 = make_row(ROW_TARGET_KIND_2, "ComboRow", "Device 2 Type");
@@ -1615,8 +1629,8 @@ impl BallistaAction for VolumeControlAction {
         r27.visible = show_dual_rows && !is_stitched && !icon_2.trim().is_empty();
 
         vec![
-            r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, r16, r17, r18,
-            r19, r20, r21, r22, r23, r24, r25, r26, r27,
+            r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r28, r11, r12, r13, r14, r15, r16, r17,
+            r18, r19, r20, r21, r22, r23, r24, r25, r26, r27,
         ]
     }
 
@@ -1706,6 +1720,12 @@ impl BallistaAction for VolumeControlAction {
             ROW_DUAL_BEHAVIOR => {
                 if let Some(sel) = change.selected {
                     ctx.set_setting("dual_set_default", json!(sel == 1));
+                    refresh_rows = true;
+                }
+            }
+            ROW_MOVE_STREAMS => {
+                if let Some(active) = change.active {
+                    ctx.set_setting("move_active_streams", json!(active));
                 }
             }
             ROW_TARGET_KIND_2 => {
@@ -3287,5 +3307,63 @@ mod tests {
             .sinks
             .iter()
             .any(|s| s.node_name == "alsa_output.pci-monitor" && s.is_default));
+    }
+
+    #[test]
+    fn pactl_stream_migration_moves_hardware_streams_and_protects_wavecontroller_and_plumbing() {
+        let short_sinks = "\
+56\talsa_output.pci-0000_01_00.1.hdmi-stereo\tPipeWire\ts32le 2ch 48000Hz\tRUNNING
+53\talsa_output.pci-0000_00_1f.3.analog-stereo\tPipeWire\ts32le 2ch 48000Hz\tSUSPENDED
+109\talsa_output.usb-XMOS_ThinkSmart_Bar_XL_0093-00.pro-output-0\tPipeWire\tfloat32le 2ch 48000Hz\tIDLE
+200\tWaveController_personal_mix_Sink\tPipeWire\tfloat32le 2ch 48000Hz\tRUNNING
+";
+        let (target_idx, excluded) = backend::parse_pactl_short_devices(
+            short_sinks,
+            "alsa_output.pci-0000_00_1f.3.analog-stereo",
+        );
+        assert_eq!(target_idx, Some(53));
+        assert!(excluded.contains(&200));
+        assert!(!excluded.contains(&56));
+        assert!(!excluded.contains(&53));
+
+        let sink_inputs = "\
+Sink Input #101
+\tSink: 56
+\tProperties:
+\t\tapplication.name = \"Videos\"
+\t\tnode.name = \"Videos\"
+\t\tmedia.name = \"Playback\"
+Sink Input #102
+\tSink: 53
+\tProperties:
+\t\tapplication.name = \"AlreadyOnTarget\"
+\t\tnode.name = \"AlreadyOnTarget\"
+Sink Input #103
+\tSink: 200
+\tProperties:
+\t\tapplication.name = \"Spotify\"
+\t\tnode.name = \"spotify\"
+Sink Input #104
+\tSink: 56
+\tProperties:
+\t\tapplication.name = \"wave_sink_monitor\"
+\t\tnode.name = \"output.wave_sink_monitor\"
+Sink Input #105
+\tSink: 56
+\tProperties:
+\t\tapplication.name = \"ballista_vu_56\"
+\t\tnode.name = \"ballista_vu_56\"
+Sink Input #106
+\tSink: 109
+\tProperties:
+\t\tapplication.name = \"Firefox\"
+\t\tnode.name = \"Firefox\"
+";
+        let movable =
+            backend::parse_pactl_movable_stream_ids(sink_inputs, target_idx, &excluded, false);
+        // Only #101 (Videos on HDMI) and #106 (Firefox on ThinkSmart) move;
+        // #102 (already on target), #103 (routed into WaveController sink),
+        // #104 (wave_sink_monitor), and #105 (ballista_vu) are strictly untouched.
+        assert_eq!(movable, vec![101, 106]);
     }
 }

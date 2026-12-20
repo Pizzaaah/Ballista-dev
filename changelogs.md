@@ -1,5 +1,13 @@
 # Changelogs
 
+## 0.3.5
+- **Fixed Multi-Dock Open/Move/Close Compact Window Restoration on KDE Wayland**:
+  - Added `force_default_size()` in `DockManager` to bounce through `(-1, -1)` before committing `(restore_w, restore_h)` whenever GTK4's stored `default_size` already matches the restore target after compositor `min_size` auto-expansion (preventing GTK4's silent no-op when closing both Left and Right docks).
+  - Added `transition_gen` generation guards to supersede stale settle timers during rapid multi-dock toggles, guarded `on_main_window_size_changed()` while `pending_win_size` is active, and ordered canvas scaling by transition direction (shrink before mounting on expand; unmount before forcing resize on collapse).
+- **Core `Volume Control` `Switch Default Device` Active Stream Migration**:
+  - Added automatic active stream migration (`pactl move-sink-input` / `pactl move-source-output`) when switching default devices so already-playing apps on Linux Mint XFCE / WirePlumber `0.4.x` move immediately to the selected hardware device, while strictly exempting WaveController virtual sinks/sources and internal plumbing/meter streams.
+  - Added a **"Move Active Streams"** switch (default ON) in the `Switch Default Device` Inspector (and for dials with Dual-Device `Also Set System Default`).
+
 ## 0.3.4
 - **Fixed Shrunk Stream Deck Keys When Opening From Background Tray**:
   - Updated `DockManager::compute_canvas_bounds()` (`resolve_canvas_host_bounds()`) to fall back to `default_width()` / `default_height()` before GTK4 completes initial layout allocation during `--background` startup and early `connect_map`.

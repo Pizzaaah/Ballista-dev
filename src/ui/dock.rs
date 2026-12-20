@@ -316,6 +316,7 @@ pub struct DockManager {
     suppress_resize_until: Cell<Option<std::time::Instant>>,
     last_known_win_size: Cell<(i32, i32)>,
     pending_win_size: Cell<Option<(i32, i32)>>,
+    transition_gen: Cell<u64>,
     floating_sidebar: RefCell<Option<FloatingDockWindow>>,
     floating_inspector: RefCell<Option<FloatingDockWindow>>,
     is_quitting: Cell<bool>,
@@ -621,6 +622,7 @@ impl DockManager {
             suppress_resize_until: Cell::new(None),
             last_known_win_size: Cell::new((initial_state.window_width, initial_state.window_height)),
             pending_win_size: Cell::new(None),
+            transition_gen: Cell::new(0),
             floating_sidebar: RefCell::new(None),
             floating_inspector: RefCell::new(None),
             is_quitting: Cell::new(false),
@@ -1124,17 +1126,46 @@ impl DockManager {
     }
 
     fn sync_known_window_size_after_settle(self: &Rc<Self>) {
+        let tx_gen = self.transition_gen.get();
+        let weak_idle = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(m) = weak_idle.upgrade() {
+                if m.transition_gen.get() == tx_gen && m.pending_win_size.get().is_none() {
+                    m.sync_known_window_size();
+                }
+            }
+        });
         let weak = Rc::downgrade(self);
         glib::timeout_add_local_once(std::time::Duration::from_millis(350), move || {
             if let Some(m) = weak.upgrade() {
-                m.sync_known_window_size();
+                if m.transition_gen.get() == tx_gen && m.pending_win_size.get().is_none() {
+                    m.sync_known_window_size();
+                }
             }
         });
+    }
+
+    /// Forces GTK4 to commit a resize to `(restore_w, restore_h)` even when `default_width` /
+    /// `default_height` already equal the target values (e.g. after KWin auto-expanded the live
+    /// surface via `xdg_toplevel.set_min_size` without updating GTK4's stored `default_size`).
+    fn force_default_size(&self, restore_w: i32, restore_h: i32) {
+        if self.main_window.default_width() == restore_w
+            && self.main_window.default_height() == restore_h
+        {
+            self.main_window.set_default_size(-1, -1);
+        }
+        self.main_window.set_default_size(restore_w, restore_h);
     }
 
     /// Called whenever the main window's width/height changes. Respects manual user resizes
     /// (clearing any pending pre-expansion restore on that axis) and rescales the Canvas.
     pub fn on_main_window_size_changed(&self) {
+        // Ignore synchronous `notify::default-width/height` emitted while a programmatic
+        // shrink restore is in flight and `width()/height()` still hold the old expanded size.
+        if self.pending_win_size.get().is_some() {
+            return;
+        }
+
         let cur_w = self.main_window.width().max(self.main_window.default_width());
         let cur_h = self.main_window.height().max(self.main_window.default_height());
         let (prev_w, prev_h) = self.last_known_win_size.replace((cur_w, cur_h));
@@ -1161,13 +1192,21 @@ impl DockManager {
 
     /// Unified layout transition handler used on every dock expand, collapse, move, or reset:
     /// 1. Tracks per-axis pre-expansion window size (skipping maximized/fullscreen/tiled windows).
-    /// 2. Scales the Canvas *before* mounting expanded docks or shrinking the window (stops ratcheting
-    ///    and lets GTK4 shrink back to compact dimensions on collapse).
-    /// 3. Restores pre-expansion window size via `set_default_size` when docks collapse.
+    /// 2. Scales the Canvas *before* mounting expanded docks (stops ratcheting) and unmounts
+    ///    collapsed docks *before* forcing the window resize back to compact dimensions.
+    /// 3. Restores pre-expansion window size via `force_default_size` with generation-guarded settle timers.
     fn apply_layout_transition(self: &Rc<Self>, prev_st: DockState) {
+        let tx_gen = self.transition_gen.get().wrapping_add(1);
+        self.transition_gen.set(tx_gen);
+
         let new_st = *self.state.borrow();
         let cur_w = self.main_window.width();
         let cur_h = self.main_window.height();
+
+        let prev_lr = count_visible_axis_edges(&prev_st, true);
+        let new_lr = count_visible_axis_edges(&new_st, true);
+        let prev_tb = count_visible_axis_edges(&prev_st, false);
+        let new_tb = count_visible_axis_edges(&new_st, false);
 
         let mut target_win_w: Option<i32> = None;
         let mut target_win_h: Option<i32> = None;
@@ -1177,17 +1216,12 @@ impl DockManager {
             && cur_h > 200
             && !is_window_constrained(&self.main_window)
         {
-            let prev_lr = count_visible_axis_edges(&prev_st, true);
-            let new_lr = count_visible_axis_edges(&new_st, true);
             target_win_w = update_axis_restore_stack(
                 &mut self.expand_w_stack.borrow_mut(),
                 prev_lr,
                 new_lr,
                 cur_w,
             );
-
-            let prev_tb = count_visible_axis_edges(&prev_st, false);
-            let new_tb = count_visible_axis_edges(&new_st, false);
             target_win_h = update_axis_restore_stack(
                 &mut self.expand_h_stack.borrow_mut(),
                 prev_tb,
@@ -1199,12 +1233,14 @@ impl DockManager {
             self.expand_h_stack.borrow_mut().clear();
         }
 
-        self.suppress_manual_resize_for_ms(450);
+        self.suppress_manual_resize_for_ms(600);
 
         let eff_w = target_win_w.unwrap_or_else(|| cur_w.max(600));
         let eff_h = target_win_h.unwrap_or_else(|| cur_h.max(400));
+        let is_expanding_any = new_lr > prev_lr || new_tb > prev_tb;
+        let has_restore_target = target_win_w.is_some() || target_win_h.is_some();
 
-        if target_win_w.is_some() || target_win_h.is_some() {
+        if has_restore_target {
             let restore_w = target_win_w.unwrap_or(cur_w);
             let restore_h = target_win_h.unwrap_or(cur_h);
             self.pending_win_size.set(Some((restore_w, restore_h)));
@@ -1213,20 +1249,26 @@ impl DockManager {
             self.pending_win_size.set(None);
         }
 
-        // Shrink/fit Canvas FIRST using target window dimensions so expanding a dock never ratchets
-        // the window wider and collapsing a dock allows GTK4 to shrink the window back cleanly.
-        let (avail_w, avail_h) = self.compute_canvas_bounds_for_window(eff_w, eff_h);
-        if self.canvas.update_scale_in_bounds(avail_w, avail_h) {
-            self.canvas.render_profile_page(&self.profile.borrow());
+        // When expanding a dock, shrink/fit Canvas FIRST so mounting the new dock never ratchets
+        // the outer window wider. When purely collapsing, unmount the collapsed dock first so
+        // growing the Canvas back never spikes min_width while the old dock is still attached.
+        if is_expanding_any || !has_restore_target {
+            let (avail_w, avail_h) = self.compute_canvas_bounds_for_window(eff_w, eff_h);
+            if self.canvas.update_scale_in_bounds(avail_w, avail_h) {
+                self.canvas.render_profile_page(&self.profile.borrow());
+            }
         }
 
         self.rebuild_layout();
 
         if let Some((restore_w, restore_h)) = self.pending_win_size.get() {
-            self.main_window.set_default_size(restore_w, restore_h);
+            self.force_default_size(restore_w, restore_h);
             let pending_clear = Rc::downgrade(self);
             glib::timeout_add_local_once(std::time::Duration::from_millis(350), move || {
                 if let Some(m) = pending_clear.upgrade() {
+                    if m.transition_gen.get() != tx_gen {
+                        return;
+                    }
                     m.pending_win_size.set(None);
                     m.sync_known_window_size();
                     m.update_canvas_scale();

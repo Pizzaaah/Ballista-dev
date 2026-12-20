@@ -916,6 +916,7 @@ pub(crate) enum PendingCmd {
         kind: TargetKind,
         target_id: String,
         node_id: Option<u32>,
+        move_active_streams: bool,
     },
 }
 
@@ -1305,7 +1306,7 @@ impl PipeWireAudioService {
         self.cmd_cv.notify_one();
     }
 
-    pub fn set_default_device(&self, kind: TargetKind, target_id: &str) {
+    pub fn set_default_device(&self, kind: TargetKind, target_id: &str, move_active_streams: bool) {
         if kind == TargetKind::App {
             return;
         }
@@ -1342,11 +1343,12 @@ impl PipeWireAudioService {
         }
         let node_id = status.node_ids.first().copied();
         tracing::info!(
-            "Volume Control SwitchDevice: setting default {:?} -> '{}' ('{}', node_id={:?})",
+            "Volume Control SwitchDevice: setting default {:?} -> '{}' ('{}', node_id={:?}, move_streams={})",
             kind,
             status.node_name,
             status.display_name,
-            node_id
+            node_id,
+            move_active_streams
         );
 
         {
@@ -1376,6 +1378,7 @@ impl PipeWireAudioService {
             kind,
             target_id: status.node_name,
             node_id,
+            move_active_streams,
         });
         self.cmd_cv.notify_one();
     }
@@ -1717,6 +1720,202 @@ fn run_cmd_capture(program: &str, args: &[&str]) -> Result<(), String> {
     }
 }
 
+/// Parses `pactl list short sinks/sources` to locate `target_name`'s numeric index
+/// and identify any WaveController virtual or internal plumbing device indices that
+/// must never have their routed streams touched.
+pub(crate) fn parse_pactl_short_devices(
+    short_output: &str,
+    target_name: &str,
+) -> (Option<u32>, HashSet<u32>) {
+    let mut target_idx = None;
+    let mut excluded = HashSet::new();
+    for line in short_output.lines() {
+        let mut cols = line.split('\t');
+        let Some(id_str) = cols.next() else {
+            continue;
+        };
+        let Some(name) = cols.next() else {
+            continue;
+        };
+        let Ok(idx) = id_str.trim().parse::<u32>() else {
+            continue;
+        };
+        let name = name.trim();
+        if name == target_name {
+            target_idx = Some(idx);
+        }
+        if is_wavecontroller_virtual_node(name, "") || is_internal_plumbing_node(name, "") {
+            excluded.insert(idx);
+        }
+    }
+    (target_idx, excluded)
+}
+
+fn unquote_pactl_prop(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        s[1..s.len() - 1].to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Parses `pactl list sink-inputs` / `pactl list source-outputs` and returns active stream IDs
+/// that should be migrated to the newly selected default hardware device. Strictly exempts:
+/// - Streams already on `target_dev_idx`
+/// - Streams currently routed through any WaveController virtual sink/source (`excluded_dev_indices`)
+/// - WaveController loopbacks/meters, Ballista VU meters, `pavucontrol`, and peak-detect taps
+pub(crate) fn parse_pactl_movable_stream_ids(
+    list_output: &str,
+    target_dev_idx: Option<u32>,
+    excluded_dev_indices: &HashSet<u32>,
+    is_source: bool,
+) -> Vec<u32> {
+    let header_prefix = if is_source {
+        "Source Output #"
+    } else {
+        "Sink Input #"
+    };
+    let dev_prefix = if is_source { "Source:" } else { "Sink:" };
+
+    let mut result = Vec::new();
+    let mut cur_id: Option<u32> = None;
+    let mut cur_dev: Option<u32> = None;
+    let mut app_name = String::new();
+    let mut node_name = String::new();
+    let mut media_name = String::new();
+    let mut media_role = String::new();
+
+    let flush = |result: &mut Vec<u32>,
+                 cur_id: Option<u32>,
+                 cur_dev: Option<u32>,
+                 app_name: &str,
+                 node_name: &str,
+                 media_name: &str,
+                 media_role: &str| {
+        let Some(id) = cur_id else {
+            return;
+        };
+        if let Some(d) = cur_dev {
+            if target_dev_idx == Some(d) || excluded_dev_indices.contains(&d) {
+                return;
+            }
+        }
+        if is_wavecontroller_virtual_node(node_name, app_name)
+            || is_wavecontroller_virtual_node(media_name, "")
+            || is_internal_plumbing_node(node_name, app_name)
+            || is_internal_plumbing_node(media_name, "")
+        {
+            return;
+        }
+        if is_source
+            && (media_name.eq_ignore_ascii_case("Peak detect")
+                || media_role.eq_ignore_ascii_case("event"))
+        {
+            return;
+        }
+        result.push(id);
+    };
+
+    for line in list_output.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix(header_prefix) {
+            flush(
+                &mut result,
+                cur_id,
+                cur_dev,
+                &app_name,
+                &node_name,
+                &media_name,
+                &media_role,
+            );
+            cur_id = rest.trim().parse::<u32>().ok();
+            cur_dev = None;
+            app_name.clear();
+            node_name.clear();
+            media_name.clear();
+            media_role.clear();
+        } else if let Some(rest) = t.strip_prefix(dev_prefix) {
+            cur_dev = rest.trim().parse::<u32>().ok();
+        } else if let Some((k, v)) = t.split_once('=') {
+            match k.trim() {
+                "application.name" => app_name = unquote_pactl_prop(v),
+                "node.name" => node_name = unquote_pactl_prop(v),
+                "media.name" => media_name = unquote_pactl_prop(v),
+                "media.role" => media_role = unquote_pactl_prop(v),
+                _ => {}
+            }
+        }
+    }
+    flush(
+        &mut result,
+        cur_id,
+        cur_dev,
+        &app_name,
+        &node_name,
+        &media_name,
+        &media_role,
+    );
+    result
+}
+
+fn move_active_streams_to_device(kind: TargetKind, target_name: &str) -> usize {
+    if kind == TargetKind::App || target_name.is_empty() || is_wavecontroller_virtual_node(target_name, "") {
+        return 0;
+    }
+    let is_source = kind == TargetKind::Source;
+    let short_kind = if is_source { "sources" } else { "sinks" };
+    let stream_kind = if is_source {
+        "source-outputs"
+    } else {
+        "sink-inputs"
+    };
+    let move_cmd = if is_source {
+        "move-source-output"
+    } else {
+        "move-sink-input"
+    };
+
+    let Ok(short_out) = Command::new("pactl")
+        .args(["list", "short", short_kind])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return 0;
+    };
+    if !short_out.status.success() {
+        return 0;
+    }
+    let short_txt = String::from_utf8_lossy(&short_out.stdout);
+    let (target_idx, excluded) = parse_pactl_short_devices(&short_txt, target_name);
+
+    let Ok(list_out) = Command::new("pactl")
+        .args(["list", stream_kind])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return 0;
+    };
+    if !list_out.status.success() {
+        return 0;
+    }
+    let list_txt = String::from_utf8_lossy(&list_out.stdout);
+    let stream_ids = parse_pactl_movable_stream_ids(&list_txt, target_idx, &excluded, is_source);
+
+    let mut moved = 0usize;
+    for sid in stream_ids {
+        let sid_s = sid.to_string();
+        if run_cmd_capture("pactl", &[move_cmd, &sid_s, target_name]).is_ok() {
+            moved += 1;
+        }
+    }
+    moved
+}
+
 fn execute_pending_cmd(cmd: PendingCmd) {
     match cmd {
         PendingCmd::SetVolume {
@@ -1873,6 +2072,7 @@ fn execute_pending_cmd(cmd: PendingCmd) {
             kind,
             target_id,
             node_id,
+            move_active_streams,
         } => {
             if is_wavecontroller_virtual_node(&target_id, "") {
                 return;
@@ -1922,6 +2122,18 @@ fn execute_pending_cmd(cmd: PendingCmd) {
                     wp_res,
                     pa_res
                 );
+            }
+
+            if (wp_ok || pa_ok) && move_active_streams {
+                let moved = move_active_streams_to_device(kind, &target_id);
+                if moved > 0 {
+                    tracing::info!(
+                        "Volume Control SwitchDevice: moved {} active {:?} stream(s) -> '{}'",
+                        moved,
+                        kind,
+                        target_id
+                    );
+                }
             }
         }
     }
