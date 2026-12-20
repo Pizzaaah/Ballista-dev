@@ -3359,11 +3359,11 @@ Sink Input #106
 \t\tapplication.name = \"Firefox\"
 \t\tnode.name = \"Firefox\"
 ";
-        let movable =
-            backend::parse_pactl_movable_stream_ids(sink_inputs, target_idx, &excluded, false);
-        // Only #101 (Videos on HDMI) and #106 (Firefox on ThinkSmart) move;
-        // #102 (already on target), #103 (routed into WaveController sink),
-        // #104 (wave_sink_monitor), and #105 (ballista_vu) are strictly untouched.
-        assert_eq!(movable, vec![101, 106]);
+        let movable = backend::parse_pactl_movable_stream_ids(sink_inputs, &excluded, false);
+        // Hardware playback streams (#101 Videos, #102 transiently reporting target sink
+        // on WirePlumber 0.4.x, and #106 Firefox) receive idempotent move-sink-input;
+        // #103 (routed into WaveController sink), #104 (wave_sink_monitor), and
+        // #105 (ballista_vu) are strictly untouched.
+        assert_eq!(movable, vec![101, 102, 106]);
     }
 }

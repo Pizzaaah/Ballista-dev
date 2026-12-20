@@ -1762,12 +1762,16 @@ fn unquote_pactl_prop(raw: &str) -> String {
 
 /// Parses `pactl list sink-inputs` / `pactl list source-outputs` and returns active stream IDs
 /// that should be migrated to the newly selected default hardware device. Strictly exempts:
-/// - Streams already on `target_dev_idx`
 /// - Streams currently routed through any WaveController virtual sink/source (`excluded_dev_indices`)
 /// - WaveController loopbacks/meters, Ballista VU meters, `pavucontrol`, and peak-detect taps
+///
+/// Note: intentionally does NOT skip streams whose `Sink:`/`Source:` transiently matches the
+/// new target index — on WirePlumber 0.4.x / pipewire-pulse, `pactl list sink-inputs` briefly
+/// reports the new default index right after `set-default-sink` before `restore-stream` snaps
+/// pinned streams back; issuing an idempotent `pactl move-sink-input` commits the new target
+/// in WirePlumber on the first press.
 pub(crate) fn parse_pactl_movable_stream_ids(
     list_output: &str,
-    target_dev_idx: Option<u32>,
     excluded_dev_indices: &HashSet<u32>,
     is_source: bool,
 ) -> Vec<u32> {
@@ -1797,7 +1801,7 @@ pub(crate) fn parse_pactl_movable_stream_ids(
             return;
         };
         if let Some(d) = cur_dev {
-            if target_dev_idx == Some(d) || excluded_dev_indices.contains(&d) {
+            if excluded_dev_indices.contains(&d) {
                 return;
             }
         }
@@ -1889,7 +1893,7 @@ fn move_active_streams_to_device(kind: TargetKind, target_name: &str) -> usize {
         return 0;
     }
     let short_txt = String::from_utf8_lossy(&short_out.stdout);
-    let (target_idx, excluded) = parse_pactl_short_devices(&short_txt, target_name);
+    let (_target_idx, excluded) = parse_pactl_short_devices(&short_txt, target_name);
 
     let Ok(list_out) = Command::new("pactl")
         .args(["list", stream_kind])
@@ -1904,7 +1908,7 @@ fn move_active_streams_to_device(kind: TargetKind, target_name: &str) -> usize {
         return 0;
     }
     let list_txt = String::from_utf8_lossy(&list_out.stdout);
-    let stream_ids = parse_pactl_movable_stream_ids(&list_txt, target_idx, &excluded, is_source);
+    let stream_ids = parse_pactl_movable_stream_ids(&list_txt, &excluded, is_source);
 
     let mut moved = 0usize;
     for sid in stream_ids {
@@ -2124,7 +2128,11 @@ fn execute_pending_cmd(cmd: PendingCmd) {
                 );
             }
 
-            if (wp_ok || pa_ok) && move_active_streams {
+            if pa_ok && move_active_streams {
+                // Allow WirePlumber 0.4.x / pipewire-pulse async default-node & restore-stream
+                // hooks to finish before explicitly moving active hardware streams on this
+                // background worker thread (prevents needing a second keypress on LTS distros).
+                std::thread::sleep(Duration::from_millis(120));
                 let moved = move_active_streams_to_device(kind, &target_id);
                 if moved > 0 {
                     tracing::info!(

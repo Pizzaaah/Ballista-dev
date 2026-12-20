@@ -1,5 +1,10 @@
 # Changelogs
 
+## 0.3.6
+- **Fixed Two-Press Requirement on `Switch Default Device` Stream Migration (WirePlumber 0.4.x / Linux Mint & Ubuntu LTS)**:
+  - Removed the transient `target_dev_idx` skip in `parse_pactl_movable_stream_ids()` so eligible non-WaveController hardware streams always receive an idempotent `pactl move-sink-input` / `move-source-output` commit on the first press.
+  - Added a `120 ms` background settle delay between `wpctl`/`pactl set-default` and active-stream migration (only when `pactl` is active, zero UI blocking) so WirePlumber's async `default-nodes` / `restore-stream` hooks finish cleanly before stream migration runs.
+
 ## 0.3.5
 - **Fixed Multi-Dock Open/Move/Close Compact Window Restoration on KDE Wayland**:
   - Added `force_default_size()` in `DockManager` to bounce through `(-1, -1)` before committing `(restore_w, restore_h)` whenever GTK4's stored `default_size` already matches the restore target after compositor `min_size` auto-expansion (preventing GTK4's silent no-op when closing both Left and Right docks).
