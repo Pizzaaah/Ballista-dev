@@ -1,5 +1,17 @@
 # Changelogs
 
+## 0.4.2
+- **New Built-In Core Action: `Key Lights` (Elgato Key Light Control)**:
+  - Added unified **Key Lights** (`ballista.key_lights`) core action supporting **Keys** and **Stream Deck + Dials**.
+  - Supports managing multiple Elgato Key Lights by LAN IP address with shared persistence (`key_lights.json`), **All Lights** or individual light targeting, live status & firmware feedback, and **Identify (Blink)**.
+  - Full feature control: Power Toggle / On / Off, Brightness Set & Step, Color Temperature (Kelvin) Set & Step, Presets, RGB Light Strip auto-detection, and Dial **Dual (Tap Strip: Brightness ↔ Temp)** mode with click-to-toggle.
+  - Custom centered 8-ray sun vector key icon with live Kelvin/RGB glow and `200×100` Stream Deck + dial card.
+- **Market-Updatable Built-In `Ballista Core` Pack (`com_oparada_BallistaCore`)**:
+  - Added the **Core Override Bridge** (`ExternalCorePlugin` over JSONL RPC with cached Cairo ARGB32 blitting) so all 14 built-in Core actions can now receive live updates directly from **Ballista Store** without requiring a full Ballista application release.
+  - Built-in compiled-in core actions remain bundled as an automatic offline fallback; **Ballista Core** is protected in **Ballista Store** (`✓ Built-in`, never uninstallable, zero duplicate sidebar entries) and hot-reloads live across all connected Stream Decks on update.
+- **Alphabetical Action Sidebar Sorting**:
+  - Sorted actions alphabetically (`A → Z`) inside both the built-in **BALLISTA** category and every installed external plugin category in the Actions sidebar.
+
 ## 0.4.0
 - **Core `Hotkey & Text` Dial Label Support**:
   - Enabled full Appearance label customization (**Label**, **Top / Center / Bottom**, **Font**, **Size**, **Color**, and visibility toggle) on **Hotkey & Text** Stream Deck + dials, defaulting newly dropped dials to **`Hotkey & Text`** at **Top** above balanced 3-keycap jog pills.

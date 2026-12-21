@@ -3,6 +3,7 @@ pub mod clock;
 pub mod deck_control;
 pub mod folder;
 pub mod hotkey;
+pub mod key_lights;
 pub mod launcher;
 pub mod media;
 pub mod multi_action;
@@ -173,6 +174,16 @@ impl BallistaPlugin for BallistaCorePlugin {
                 title_editable: TargetCaps::NONE,
                 show_in_sidebar: true,
             },
+            ActionDescriptor {
+                id: "ballista.key_lights".into(),
+                name: "Key Lights".into(),
+                description: "Control one or multiple Elgato Key Lights by IP: toggle power, set/adjust brightness, color temperature, and presets on keys or dials.".into(),
+                icon_name: "display-brightness-symbolic".into(),
+                caps: TargetCaps::KEYS_AND_DIALS,
+                default_title: "Key Light".into(),
+                title_editable: TargetCaps::KEYS_ONLY,
+                show_in_sidebar: true,
+            },
             // Internal folder navigation Back action (auto-placed on Key 0 inside folders)
             ActionDescriptor {
                 id: "ballista.folder_back".into(),
@@ -203,6 +214,7 @@ impl BallistaPlugin for BallistaCorePlugin {
             "ballista.launcher" => Some(Box::new(launcher::LauncherAction::new())),
             "ballista.deck_control" => Some(Box::new(deck_control::DeckControlAction::new())),
             "ballista.timer_dial" => Some(Box::new(timer_dial::TimerDialAction::new())),
+            "ballista.key_lights" => Some(Box::new(key_lights::KeyLightsAction::new())),
             _ => None,
         }
     }
@@ -216,11 +228,11 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
-    fn ballista_core_registers_all_13_visible_actions_with_strict_surface_caps() {
+    fn ballista_core_registers_all_14_visible_actions_with_strict_surface_caps() {
         let plugin = BallistaCorePlugin::new();
         let descs = plugin.actions();
         let visible: Vec<&ActionDescriptor> = descs.iter().filter(|d| d.show_in_sidebar).collect();
-        assert_eq!(visible.len(), 13);
+        assert_eq!(visible.len(), 14);
 
         let cap_of = |id: &str| {
             descs
@@ -239,6 +251,7 @@ mod tests {
         assert_eq!(cap_of("ballista.calendar"), TargetCaps::KEYS_AND_DIALS);
         assert_eq!(cap_of("ballista.deck_control"), TargetCaps::KEYS_AND_DIALS);
         assert_eq!(cap_of("ballista.hotkey"), TargetCaps::KEYS_AND_DIALS);
+        assert_eq!(cap_of("ballista.key_lights"), TargetCaps::KEYS_AND_DIALS);
 
         // Strict Key-Only Actions
         assert_eq!(cap_of("ballista.folder"), TargetCaps::KEYS_ONLY);
@@ -601,6 +614,7 @@ mod tests {
             "ballista.folder_back",
             "ballista.deck_control",
             "ballista.soundboard",
+            "ballista.key_lights",
         ] {
             assert!(
                 host.is_title_editable(BALLISTA_CORE_PLUGIN_ID, id, SlotSurface::Key),

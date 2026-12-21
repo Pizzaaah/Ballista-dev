@@ -675,8 +675,11 @@ impl PluginManager {
                                         is_native,
                                     });
 
-                                    // Initialize plugin: Native Ballista binary vs StreamController Python bridge
-                                    if is_native {
+                                    // Initialize plugin: Ballista Core override is hosted directly by NativePluginHost
+                                    // (never via PluginBridge); other native/StreamController plugins launch on the bridge.
+                                    if id == crate::native_sdk::BALLISTA_CORE_MARKET_ID {
+                                        // Managed by NativePluginHost::register_core_plugin / reload_core_plugin
+                                    } else if is_native {
                                         if let Some(bin_path) = resolve_native_entrypoint(&p, &json) {
                                             if let Err(e) = self.bridge.init_native_plugin(&id, &p, &bin_path) {
                                                 tracing::error!("Failed to launch native plugin '{}': {e}", id);
@@ -1091,6 +1094,9 @@ impl PluginManager {
         plugin_id: &str,
         delete_config: bool,
     ) -> Result<(), String> {
+        if plugin_id == crate::native_sdk::BALLISTA_CORE_MARKET_ID {
+            return Err("Ballista Core is a built-in pack and cannot be uninstalled.".to_string());
+        }
         let discovered_path = self.plugins.get(plugin_id).map(|p| p.path.clone());
         let folder_name = discovered_path
             .as_ref()

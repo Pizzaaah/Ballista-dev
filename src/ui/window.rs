@@ -168,9 +168,7 @@ impl MainWindow {
 
         let profile_store = ProfileStore::load_or_default();
         let native_host = NativePluginHost::new();
-        native_host.register_plugin(Box::new(
-            crate::plugins::ballista_core::BallistaCorePlugin::new(),
-        ));
+        native_host.register_core_plugin();
 
         let hardware_manager = Rc::new(RefCell::new(HardwareManager::new()));
         hardware_manager.borrow().set_native_host(native_host.clone());
@@ -3022,7 +3020,7 @@ impl MainWindow {
             })
         };
 
-        // Unified Sidebar Refresh Helper (keeps Store update badge in sync — zero PluginManager clone!)
+        // Unified Sidebar Refresh Helper (keeps Store update badge & hot-reloaded Core pack in sync)
         let refresh_sidebar: Rc<dyn Fn()> = {
             let sb_ref = sidebar.clone();
             let pm_ref = plugin_manager.clone();
@@ -3030,7 +3028,16 @@ impl MainWindow {
             let insp_ref = inspector.clone();
             let assign_ref = assign_action.clone();
             let hdr_ref = header.clone();
+            let prof_ref = profile.clone();
+            let profs_ref = profiles.clone();
+            let act_by_dev_ref = active_by_device.clone();
+            let devs_ref = connected_devices.clone();
+            let act_idx_ref = active_device_idx.clone();
+            let canvas_ref = canvas.clone();
+            let hw_ref = hardware_manager.clone();
+            let disp_ref = dispatch_native.clone();
             Rc::new(move || {
+                let core_reloaded = nh_ref.reload_core_plugin();
                 let pm = pm_ref.borrow();
                 nh_ref.sync_external_editable_labels(pm.external_editable_labels_snapshot());
                 let insp_click = insp_ref.clone();
@@ -3040,6 +3047,63 @@ impl MainWindow {
                     assign_click(target, sel, false);
                 });
                 hdr_ref.set_store_updates(&check_cached_plugin_updates(&pm));
+                drop(pm);
+
+                if core_reloaded {
+                    // Re-hydrate all mounted Ballista Core actions across every connected deck live
+                    let active_dkey = active_device_key_for(
+                        &devs_ref,
+                        &act_idx_ref,
+                        prof_ref.borrow().device_kind,
+                    );
+                    let mut synced_keys: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    {
+                        let prof = prof_ref.borrow();
+                        if let Some(pg) = prof.current_page() {
+                            let emitted = nh_ref.sync_page(&active_dkey, pg);
+                            for (s, cmds) in emitted {
+                                let upd = nh_ref.get_slot_settings(&active_dkey, &s);
+                                disp_ref(active_dkey.clone(), s, cmds, upd);
+                            }
+                            synced_keys.insert(active_dkey.clone());
+                        }
+                    }
+                    let other_devs: Vec<(String, crate::models::DeviceKind)> = devs_ref
+                        .borrow()
+                        .iter()
+                        .map(|d| (d.stable_key(), d.kind))
+                        .filter(|(k, _)| !synced_keys.contains(k))
+                        .collect();
+                    for (dkey, kind) in other_devs {
+                        let maybe_pg = {
+                            let all_profs = profs_ref.borrow();
+                            let map = act_by_dev_ref.borrow();
+                            map.get(&dkey)
+                                .and_then(|name| all_profs.iter().find(|p| p.name == *name))
+                                .or_else(|| all_profs.iter().find(|p| p.device_kind == kind))
+                                .and_then(|p| p.current_page().cloned())
+                        };
+                        if let Some(pg) = maybe_pg {
+                            let emitted = nh_ref.sync_page(&dkey, &pg);
+                            for (s, cmds) in emitted {
+                                let upd = nh_ref.get_slot_settings(&dkey, &s);
+                                disp_ref(dkey.clone(), s, cmds, upd);
+                            }
+                        }
+                    }
+                    let prof = prof_ref.borrow();
+                    canvas_ref.render_profile_page(&prof);
+                    let cur_target = *insp_ref.current_target.borrow();
+                    insp_ref.set_key_action(get_target_ref(&prof, cur_target));
+                    drop(prof);
+                    Self::sync_hardware(
+                        &devs_ref,
+                        *act_idx_ref.borrow(),
+                        &hw_ref,
+                        &prof_ref.borrow(),
+                    );
+                }
             })
         };
 

@@ -60,6 +60,9 @@ struct NativeHostInner {
     /// Per-plugin external action `editable_labels` policy synced from `manifest.json`
     /// and `BridgeEvent::PluginInitialized` (`plugin_id -> [(action_id, editable_labels)]`).
     external_editable_labels: HashMap<String, Vec<(String, bool)>>,
+    /// Identity stamp of the active Market-installed `com_oparada_BallistaCore` binary
+    /// (`None` when running the compiled-in `BallistaCorePlugin` fallback).
+    active_core_stamp: Option<crate::native_sdk::core_rpc::CoreBinaryStamp>,
 }
 
 impl NativePluginHost {
@@ -70,13 +73,114 @@ impl NativePluginHost {
                 decks: HashMap::new(),
                 available_decks: Vec::new(),
                 external_editable_labels: HashMap::new(),
+                active_core_stamp: None,
             })),
         }
     }
 
+    #[allow(dead_code)]
     pub fn register_plugin(&self, plugin: Box<dyn BallistaPlugin>) {
         let mut guard = self.inner.lock().unwrap();
         guard.plugins.push(plugin);
+    }
+
+    /// Registers the Ballista Core plugin (`com.ballista.core`), automatically preferring
+    /// a Market-installed `com_oparada_BallistaCore` binary when present and falling back
+    /// seamlessly to the compiled-in `BallistaCorePlugin`.
+    pub fn register_core_plugin(&self) {
+        let (plugin, stamp): (
+            Box<dyn BallistaPlugin>,
+            Option<crate::native_sdk::core_rpc::CoreBinaryStamp>,
+        ) = match crate::native_sdk::core_rpc::resolve_installed_core_binary() {
+            Some(st) => match crate::native_sdk::core_rpc::ExternalCorePlugin::launch(st.clone()) {
+                Ok(ext) => (Box::new(ext), Some(st)),
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to load Market Ballista-Core pack ({e}); falling back to built-in core actions"
+                    );
+                    (
+                        Box::new(crate::plugins::ballista_core::BallistaCorePlugin::new()),
+                        None,
+                    )
+                }
+            },
+            None => (
+                Box::new(crate::plugins::ballista_core::BallistaCorePlugin::new()),
+                None,
+            ),
+        };
+
+        let mut guard = self.inner.lock().unwrap();
+        guard
+            .plugins
+            .retain(|p| p.id() != crate::native_sdk::BALLISTA_CORE_PLUGIN_ID);
+        guard.plugins.insert(0, plugin);
+        guard.active_core_stamp = stamp;
+    }
+
+    /// Hot-reloads `com.ballista.core` if the Market-installed `com_oparada_BallistaCore`
+    /// binary was newly installed, updated, or removed on disk.
+    /// Returns `true` when the active Core runtime changed and mounted slots were cleared
+    /// for re-hydration by `sync_page`.
+    pub fn reload_core_plugin(&self) -> bool {
+        let desired_stamp = crate::native_sdk::core_rpc::resolve_installed_core_binary();
+        {
+            let guard = self.inner.lock().unwrap();
+            if guard.active_core_stamp == desired_stamp {
+                return false;
+            }
+        }
+
+        let (plugin, new_stamp): (
+            Box<dyn BallistaPlugin>,
+            Option<crate::native_sdk::core_rpc::CoreBinaryStamp>,
+        ) = match desired_stamp {
+            Some(st) => match crate::native_sdk::core_rpc::ExternalCorePlugin::launch(st.clone()) {
+                Ok(ext) => (Box::new(ext), Some(st)),
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to hot-reload Market Ballista-Core pack ({e}); keeping built-in core fallback"
+                    );
+                    (
+                        Box::new(crate::plugins::ballista_core::BallistaCorePlugin::new()),
+                        None,
+                    )
+                }
+            },
+            None => {
+                tracing::info!("Market Ballista-Core override not present; using built-in core actions");
+                (
+                    Box::new(crate::plugins::ballista_core::BallistaCorePlugin::new()),
+                    None,
+                )
+            }
+        };
+
+        let mut guard = self.inner.lock().unwrap();
+        // Drop existing core slot instances first so DestroySlot reaches the previous process cleanly
+        for rt in guard.decks.values_mut() {
+            rt.instances
+                .retain(|_, inst| inst.plugin_id != crate::native_sdk::BALLISTA_CORE_PLUGIN_ID);
+        }
+        guard
+            .plugins
+            .retain(|p| p.id() != crate::native_sdk::BALLISTA_CORE_PLUGIN_ID);
+        guard.plugins.insert(0, plugin);
+        guard.active_core_stamp = new_stamp;
+        true
+    }
+
+    /// Returns the active Ballista Core version (`Some(market_ver)` when running a Market override,
+    /// or `BALLISTA_CORE_BASELINE_VERSION` when running the compiled-in fallback).
+    #[allow(dead_code)]
+    pub fn active_core_version(&self) -> String {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .active_core_stamp
+            .as_ref()
+            .filter(|s| !s.version.is_empty())
+            .map(|s| s.version.clone())
+            .unwrap_or_else(|| crate::native_sdk::BALLISTA_CORE_BASELINE_VERSION.to_string())
     }
 
     pub fn is_native_plugin(&self, plugin_id: &str) -> bool {

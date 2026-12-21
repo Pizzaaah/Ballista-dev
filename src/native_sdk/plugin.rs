@@ -8,6 +8,10 @@ use std::time::Duration;
 
 pub const BALLISTA_CORE_PLUGIN_ID: &str = "com.ballista.core";
 pub const BALLISTA_CORE_PLUGIN_NAME: &str = "Ballista";
+/// First-party Market plugin ID for the hot-reloadable Ballista Core actions pack.
+pub const BALLISTA_CORE_MARKET_ID: &str = "com_oparada_BallistaCore";
+/// Baseline core action pack version bundled inside this Ballista binary.
+pub const BALLISTA_CORE_BASELINE_VERSION: &str = "1.0.0";
 
 /// Identifies which hardware surface an action slot lives on, allowing a single
 /// Ballista-native action to adapt its inspector UI, Cairo rendering, and gesture bindings.
@@ -120,7 +124,7 @@ impl TargetCaps {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActionDescriptor {
     pub id: String,
     pub name: String,
@@ -136,21 +140,21 @@ pub struct ActionDescriptor {
     pub show_in_sidebar: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LabelPos {
     Top,
     Center,
     Bottom,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PageNav {
     Next { wrap: bool },
     Prev { wrap: bool },
     Index(usize),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BrightnessOp {
     Set(u8),
     Delta(i16),
@@ -306,7 +310,7 @@ impl MultiActionStep {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeckDeviceInfo {
     pub device_key: String,
     pub display_name: String,
@@ -316,7 +320,7 @@ pub struct DeckDeviceInfo {
     pub grid_cols: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum HostCommand {
     SetLabel {
         position: LabelPos,
@@ -389,7 +393,7 @@ pub enum HostCommand {
     PersistSettings,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConfigChange {
     pub selected: Option<usize>,
     pub active: Option<bool>,

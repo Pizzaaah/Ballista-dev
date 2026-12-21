@@ -169,11 +169,12 @@ impl Sidebar {
 
         // 1. Native Rust Ballista Built-In Plugins ("Ballista" core suite + any future native plugins)
         for (plugin_id, plugin_name, descriptors) in native_host.list_plugins() {
-            let visible_actions: Vec<(&str, &str, &str, Option<TargetCaps>)> = descriptors
+            let mut visible_actions: Vec<(&str, &str, &str, Option<TargetCaps>)> = descriptors
                 .iter()
                 .filter(|d| d.show_in_sidebar)
                 .map(|d| (d.id.as_str(), d.name.as_str(), d.icon_name.as_str(), Some(d.caps)))
                 .collect();
+            visible_actions.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
 
             if !visible_actions.is_empty() {
                 self.append_collapsible_category(
@@ -187,7 +188,14 @@ impl Sidebar {
         }
 
         // 2. Dynamically Discovered StreamController / External Plugins
-        if plugin_manager.plugins.is_empty() {
+        //    (Exclude `com_oparada_BallistaCore` since it overrides the built-in `BALLISTA` suite above)
+        let mut sorted_plugins: Vec<(&String, &crate::core::plugin_manager::DiscoveredPlugin)> =
+            plugin_manager
+                .plugins
+                .iter()
+                .filter(|(pid, _)| pid.as_str() != crate::native_sdk::BALLISTA_CORE_MARKET_ID)
+                .collect();
+        if sorted_plugins.is_empty() {
             let empty_hint = Box::new(Orientation::Vertical, 8);
             empty_hint.set_margin_top(16);
             empty_hint.set_margin_start(16);
@@ -203,15 +211,14 @@ impl Sidebar {
 
             self.list_box.append(&empty_hint);
         } else {
-            let mut sorted_plugins: Vec<(&String, &crate::core::plugin_manager::DiscoveredPlugin)> =
-                plugin_manager.plugins.iter().collect();
             sorted_plugins.sort_by(|a, b| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()));
             for (plugin_id, plugin) in sorted_plugins {
-                let actions_tuples: Vec<(&str, &str, &str, Option<TargetCaps>)> = plugin
+                let mut actions_tuples: Vec<(&str, &str, &str, Option<TargetCaps>)> = plugin
                     .actions
                     .iter()
                     .map(|a| (a.id.as_str(), a.name.as_str(), a.icon_name_or_file.as_str(), a.caps))
                     .collect();
+                actions_tuples.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
 
                 self.append_collapsible_category(
                     &plugin.name,

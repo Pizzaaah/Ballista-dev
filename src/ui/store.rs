@@ -363,11 +363,34 @@ pub fn refresh_market_catalog_json(timeout_secs: u64) -> Option<String> {
     std::fs::read_to_string(&cache_file).ok()
 }
 
+fn is_protected_core_pack(plugin_id: &str) -> bool {
+    plugin_id == crate::native_sdk::BALLISTA_CORE_MARKET_ID
+}
+
+fn effective_installed_version(pm: &PluginManager, plugin_id: &str) -> Option<String> {
+    if let Some(inst) = pm.plugins.get(plugin_id) {
+        return Some(inst.version.clone());
+    }
+    if is_protected_core_pack(plugin_id) {
+        return Some(crate::native_sdk::BALLISTA_CORE_BASELINE_VERSION.to_string());
+    }
+    None
+}
+
 fn snapshot_installed_plugins(pm: &PluginManager) -> Vec<(String, String, String)> {
-    pm.plugins
+    let mut list: Vec<(String, String, String)> = pm
+        .plugins
         .values()
         .map(|p| (p.id.clone(), p.name.clone(), p.version.clone()))
-        .collect()
+        .collect();
+    if !pm.plugins.contains_key(crate::native_sdk::BALLISTA_CORE_MARKET_ID) {
+        list.push((
+            crate::native_sdk::BALLISTA_CORE_MARKET_ID.to_string(),
+            "Ballista Core".to_string(),
+            crate::native_sdk::BALLISTA_CORE_BASELINE_VERSION.to_string(),
+        ));
+    }
+    list
 }
 
 /// Computes available plugin updates immediately from the locally cached catalog JSON (zero network I/O).
@@ -1371,8 +1394,8 @@ pub fn create_store_window(
         let cat_b = cat_hdr.borrow();
         let mut has_update = false;
         for c in cat_b.iter() {
-            if let Some(inst) = pm_b.plugins.get(&c.id) {
-                if is_newer_version(&c.version, &inst.version) {
+            if let Some(inst_ver) = effective_installed_version(&pm_b, &c.id) {
+                if is_newer_version(&c.version, &inst_ver) {
                     has_update = true;
                     break;
                 }
@@ -1417,33 +1440,56 @@ pub fn create_store_window(
             }
 
             let pm = pm_inner.borrow();
-            if pm.plugins.is_empty() {
+            let cat_b = catalog_copy.borrow();
+            let mut entries: Vec<(String, crate::core::plugin_manager::DiscoveredPlugin)> = pm
+                .plugins
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if !pm.plugins.contains_key(crate::native_sdk::BALLISTA_CORE_MARKET_ID) {
+                entries.push((
+                    crate::native_sdk::BALLISTA_CORE_MARKET_ID.to_string(),
+                    crate::core::plugin_manager::DiscoveredPlugin {
+                        id: crate::native_sdk::BALLISTA_CORE_MARKET_ID.to_string(),
+                        name: "Ballista Core".to_string(),
+                        author: "oparada1988".to_string(),
+                        version: crate::native_sdk::BALLISTA_CORE_BASELINE_VERSION.to_string(),
+                        description: "Built-in Ballista core actions pack (Clock, System Metrics, Media, Volume, Key Lights, and more).".to_string(),
+                        path: pm.plugins_dir.join(crate::native_sdk::BALLISTA_CORE_MARKET_ID),
+                        actions: Vec::new(),
+                        is_native: true,
+                    },
+                ));
+            }
+
+            if entries.is_empty() {
                 let empty_lbl = Label::new(Some("No custom plugins installed yet. Explore the store to install plugins."));
                 empty_lbl.add_css_class("dim-label");
                 empty_lbl.set_margin_top(24);
                 empty_lbl.set_xalign(0.5);
                 list_box_inner.append(&empty_lbl);
             } else {
-                let cat_b = catalog_copy.borrow();
-                let mut sorted_plugins: Vec<(&String, &crate::core::plugin_manager::DiscoveredPlugin)> =
-                    pm.plugins.iter().collect();
-                sorted_plugins.sort_by(|(id_a, a), (id_b, b)| {
+                entries.sort_by(|(id_a, a), (id_b, b)| {
                     let upd_a = cat_b
                         .iter()
-                        .find(|c| c.id == **id_a)
+                        .find(|c| c.id == *id_a)
                         .map(|c| is_newer_version(&c.version, &a.version))
                         .unwrap_or(false);
                     let upd_b = cat_b
                         .iter()
-                        .find(|c| c.id == **id_b)
+                        .find(|c| c.id == *id_b)
                         .map(|c| is_newer_version(&c.version, &b.version))
                         .unwrap_or(false);
                     upd_b
                         .cmp(&upd_a)
+                        .then_with(|| is_protected_core_pack(id_b).cmp(&is_protected_core_pack(id_a)))
                         .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
                 });
 
-                for (p_id, p_obj) in sorted_plugins {
+                for (p_id_owned, p_obj_owned) in &entries {
+                    let p_id = p_id_owned;
+                    let p_obj = p_obj_owned;
+                    let is_core_pack = is_protected_core_pack(p_id);
                     let card = Box::new(Orientation::Vertical, 6);
                     card.add_css_class("card");
                     card.add_css_class("store-card");
@@ -1543,83 +1589,156 @@ pub fn create_store_window(
                         }
                     };
 
-                    // Unified CTA: Amber "Update vX.Y.Z | ▾" when update available,
-                    // otherwise green "✓ Installed | ▾" — both expose Uninstall in the dropdown.
+                    // Unified CTA: Built-in Core pack cannot be uninstalled (plain Update / Built-in buttons);
+                    // other plugins expose Uninstall in the split/installed dropdown.
                     let pending_update = cat_match.filter(|c| is_newer_version(&c.version, &p_obj.version));
                     if let Some(cat_item) = pending_update {
                         let update_lbl = format!("Update {}", format_version_tag(&cat_item.version));
-                        let update_split = build_update_split_button(&update_lbl, make_uninstall_handler);
-
-                        let split_up_clone = update_split.clone();
-                        let pm_up = pm_inner.clone();
-                        let on_up_cb = on_cb_inner.clone();
-                        let refresh_hdr_click = refresh_hdr.clone();
-                        let refresh_cat_click = refresh_main_cat.clone();
-                        let refresh_cta_click = refresh_det_cta.clone();
-                        let self_cell_clone = self_cell.clone();
                         let d_url_up = cat_item.download_url.clone().unwrap_or_default();
                         let pid_up = p_id.clone();
 
-                        update_split.connect_clicked(move |_| {
-                            split_up_clone.set_label("Updating...");
-                            split_up_clone.set_sensitive(false);
+                        if is_core_pack {
+                            let update_btn = Button::with_label(&update_lbl);
+                            update_btn.add_css_class("store-updates-amber-btn");
+                            update_btn.set_valign(gtk::Align::Center);
 
-                            let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
-                            let d_url = d_url_up.clone();
-                            let pid_dl = pid_up.clone();
-                            let p_dir = pm_up.borrow().plugins_dir.clone();
+                            let btn_up_clone = update_btn.clone();
+                            let pm_up = pm_inner.clone();
+                            let on_up_cb = on_cb_inner.clone();
+                            let refresh_hdr_click = refresh_hdr.clone();
+                            let refresh_cat_click = refresh_main_cat.clone();
+                            let refresh_cta_click = refresh_det_cta.clone();
+                            let self_cell_clone = self_cell.clone();
 
-                            std::thread::spawn(move || {
-                                let res = PluginManager::download_and_extract_plugin(&p_dir, &pid_dl, &d_url);
-                                let _ = tx.send_blocking(res);
-                            });
+                            update_btn.connect_clicked(move |_| {
+                                btn_up_clone.set_label("Updating...");
+                                btn_up_clone.set_sensitive(false);
 
-                            let split_done = split_up_clone.clone();
-                            let pm_done = pm_up.clone();
-                            let on_done = on_up_cb.clone();
-                            let ref_hdr = refresh_hdr_click.clone();
-                            let ref_cat = refresh_cat_click.clone();
-                            let ref_cta = refresh_cta_click.clone();
-                            let self_done = self_cell_clone.clone();
+                                let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
+                                let d_url = d_url_up.clone();
+                                let pid_dl = pid_up.clone();
+                                let p_dir = pm_up.borrow().plugins_dir.clone();
 
-                            glib::spawn_future_local(async move {
-                                if let Ok(res) = rx.recv().await {
-                                    match res {
-                                        Ok(()) => {
-                                            pm_done.borrow_mut().rescan_plugins();
-                                            on_done();
-                                            ref_hdr();
-                                            if let Some(ref rc) = *ref_cat.borrow() {
-                                                rc();
+                                std::thread::spawn(move || {
+                                    let res = PluginManager::download_and_extract_plugin(&p_dir, &pid_dl, &d_url);
+                                    let _ = tx.send_blocking(res);
+                                });
+
+                                let btn_done = btn_up_clone.clone();
+                                let pm_done = pm_up.clone();
+                                let on_done = on_up_cb.clone();
+                                let ref_hdr = refresh_hdr_click.clone();
+                                let ref_cat = refresh_cat_click.clone();
+                                let ref_cta = refresh_cta_click.clone();
+                                let self_done = self_cell_clone.clone();
+
+                                glib::spawn_future_local(async move {
+                                    if let Ok(res) = rx.recv().await {
+                                        match res {
+                                            Ok(()) => {
+                                                pm_done.borrow_mut().rescan_plugins();
+                                                on_done();
+                                                ref_hdr();
+                                                if let Some(ref rc) = *ref_cat.borrow() {
+                                                    rc();
+                                                }
+                                                if let Some(ref cta) = *ref_cta.borrow() {
+                                                    cta();
+                                                }
+                                                if let Some(ref r) = *self_done.borrow() {
+                                                    r();
+                                                }
                                             }
-                                            if let Some(ref cta) = *ref_cta.borrow() {
-                                                cta();
+                                            Err(e) => {
+                                                tracing::error!("Failed to update Ballista Core: {e}");
+                                                btn_done.set_label("Retry Update");
+                                                btn_done.set_sensitive(true);
                                             }
-                                            if let Some(ref r) = *self_done.borrow() {
-                                                r();
-                                            }
-                                        }
-                                        Err(e) => {
-                                            tracing::error!("Failed to update plugin: {e}");
-                                            split_done.set_label("Retry Update");
-                                            split_done.set_sensitive(true);
                                         }
                                     }
-                                }
+                                });
                             });
-                        });
-                        btn_box.append(&update_split);
+                            btn_box.append(&update_btn);
+                        } else {
+                            let update_split = build_update_split_button(&update_lbl, make_uninstall_handler);
+
+                            let split_up_clone = update_split.clone();
+                            let pm_up = pm_inner.clone();
+                            let on_up_cb = on_cb_inner.clone();
+                            let refresh_hdr_click = refresh_hdr.clone();
+                            let refresh_cat_click = refresh_main_cat.clone();
+                            let refresh_cta_click = refresh_det_cta.clone();
+                            let self_cell_clone = self_cell.clone();
+
+                            update_split.connect_clicked(move |_| {
+                                split_up_clone.set_label("Updating...");
+                                split_up_clone.set_sensitive(false);
+
+                                let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
+                                let d_url = d_url_up.clone();
+                                let pid_dl = pid_up.clone();
+                                let p_dir = pm_up.borrow().plugins_dir.clone();
+
+                                std::thread::spawn(move || {
+                                    let res = PluginManager::download_and_extract_plugin(&p_dir, &pid_dl, &d_url);
+                                    let _ = tx.send_blocking(res);
+                                });
+
+                                let split_done = split_up_clone.clone();
+                                let pm_done = pm_up.clone();
+                                let on_done = on_up_cb.clone();
+                                let ref_hdr = refresh_hdr_click.clone();
+                                let ref_cat = refresh_cat_click.clone();
+                                let ref_cta = refresh_cta_click.clone();
+                                let self_done = self_cell_clone.clone();
+
+                                glib::spawn_future_local(async move {
+                                    if let Ok(res) = rx.recv().await {
+                                        match res {
+                                            Ok(()) => {
+                                                pm_done.borrow_mut().rescan_plugins();
+                                                on_done();
+                                                ref_hdr();
+                                                if let Some(ref rc) = *ref_cat.borrow() {
+                                                    rc();
+                                                }
+                                                if let Some(ref cta) = *ref_cta.borrow() {
+                                                    cta();
+                                                }
+                                                if let Some(ref r) = *self_done.borrow() {
+                                                    r();
+                                                }
+                                            }
+                                            Err(e) => {
+                                                tracing::error!("Failed to update plugin: {e}");
+                                                split_done.set_label("Retry Update");
+                                                split_done.set_sensitive(true);
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                            btn_box.append(&update_split);
+                        }
+                    } else if is_core_pack {
+                        let core_badge = Button::with_label("✓ Built-in");
+                        core_badge.add_css_class("btn-installed");
+                        core_badge.set_sensitive(false);
+                        core_badge.set_valign(gtk::Align::Center);
+                        core_badge.set_tooltip_text(Some("Built-in Ballista core actions pack (updated via Market)"));
+                        btn_box.append(&core_badge);
                     } else {
                         let installed_menu = build_installed_menu_button(make_uninstall_handler);
                         btn_box.append(&installed_menu);
                     }
 
-                    let has_settings = pm
-                        .plugin_has_settings
-                        .lock()
-                        .ok()
-                        .and_then(|m| m.get(p_id).copied())
-                        .unwrap_or(true);
+                    let has_settings = !is_core_pack
+                        && pm
+                            .plugin_has_settings
+                            .lock()
+                            .ok()
+                            .and_then(|m| m.get(p_id).copied())
+                            .unwrap_or(true);
                     if has_settings {
                         let settings_btn = Button::from_icon_name("preferences-system-symbolic");
                         settings_btn.add_css_class("btn-gear-detail");
@@ -1709,14 +1828,16 @@ pub fn create_store_window(
                 return;
             };
             let pm_b = pm_cta.borrow();
-            let installed_obj = pm_b.plugins.get(&plugin.id);
-            let is_installed = installed_obj.is_some();
-            let has_update = installed_obj
-                .map(|inst| is_newer_version(&plugin.version, &inst.version))
+            let is_core_pack = is_protected_core_pack(&plugin.id);
+            let installed_ver = effective_installed_version(&pm_b, &plugin.id);
+            let is_installed = installed_ver.is_some();
+            let has_update = installed_ver
+                .as_deref()
+                .map(|v| is_newer_version(&plugin.version, v))
                 .unwrap_or(false);
 
-            if let Some(inst) = installed_obj {
-                ver_lbl.set_text(&format_version_tag(&inst.version));
+            if let Some(ref inst_v) = installed_ver {
+                ver_lbl.set_text(&format_version_tag(inst_v));
                 if has_update {
                     ver_arrow.set_text(&format!("→ {}", format_version_tag(&plugin.version)));
                     ver_arrow.set_visible(true);
@@ -1728,12 +1849,13 @@ pub fn create_store_window(
                 ver_arrow.set_visible(false);
             }
 
-            let has_settings = pm_b
-                .plugin_has_settings
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&plugin.id).copied())
-                .unwrap_or(true);
+            let has_settings = !is_core_pack
+                && pm_b
+                    .plugin_has_settings
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&plugin.id).copied())
+                    .unwrap_or(true);
             drop(pm_b);
 
             action_btn.remove_css_class("btn-install");
@@ -1742,7 +1864,21 @@ pub fn create_store_window(
             action_btn.remove_css_class("store-updates-amber-btn");
             pbar.set_visible(false);
 
-            if is_installed && has_update {
+            if is_core_pack {
+                update_split.set_visible(false);
+                installed_menu.set_visible(false);
+                settings_btn.set_visible(false);
+                if has_update {
+                    action_btn.set_label(&format!("Update {}", format_version_tag(&plugin.version)));
+                    action_btn.add_css_class("store-updates-amber-btn");
+                    action_btn.set_sensitive(true);
+                } else {
+                    action_btn.set_label("✓ Built-in");
+                    action_btn.add_css_class("btn-installed");
+                    action_btn.set_sensitive(false);
+                }
+                action_btn.set_visible(true);
+            } else if is_installed && has_update {
                 action_btn.set_visible(false);
                 update_split.set_label(&format!("Update {}", format_version_tag(&plugin.version)));
                 update_split.set_sensitive(true);
@@ -1981,12 +2117,13 @@ pub fn create_store_window(
             let Some(plugin) = cur_plugin_click.borrow().clone() else {
                 return;
             };
-            let is_update = pm_action.borrow().plugins.contains_key(&plugin.id);
+            let is_core_pack = is_protected_core_pack(&plugin.id);
+            let is_update = !is_core_pack && pm_action.borrow().plugins.contains_key(&plugin.id);
             if is_update {
                 split_clone.set_label("Updating...");
                 split_clone.set_sensitive(false);
             } else {
-                btn_clone.set_label("Downloading...");
+                btn_clone.set_label(if is_core_pack { "Updating..." } else { "Downloading..." });
                 btn_clone.remove_css_class("btn-install");
                 btn_clone.remove_css_class("store-updates-amber-btn");
                 btn_clone.add_css_class("btn-downloading");
@@ -2087,6 +2224,9 @@ pub fn create_store_window(
             let Some(plugin) = cur_plugin_uninst.borrow().clone() else {
                 return;
             };
+            if is_protected_core_pack(&plugin.id) {
+                return;
+            }
             let pm_do = pm_uninst.clone();
             let on_cb = on_inst_uninst.clone();
             let ref_hdr = ref_hdr_uninst.clone();
@@ -2558,7 +2698,7 @@ pub fn create_store_window(
                 grid_cat.attach(&empty_lbl, 0, 0, 2, 1);
             } else {
                 for (idx, item) in matching.iter().enumerate() {
-                    let is_installed = pm_cat.borrow().plugins.contains_key(&item.id);
+                    let is_installed = effective_installed_version(&pm_cat.borrow(), &item.id).is_some();
                     let card = create_catalog_card(
                         item,
                         is_installed,
@@ -2899,7 +3039,7 @@ pub fn create_store_window(
             let mut new_items = Vec::new();
             let cat_b = cat_data.borrow();
             for item in cat_b.iter() {
-                let is_installed = pm_cat_main.borrow().plugins.contains_key(&item.id);
+                let is_installed = effective_installed_version(&pm_cat_main.borrow(), &item.id).is_some();
                 let card = create_catalog_card(
                     item,
                     is_installed,
@@ -3957,7 +4097,12 @@ fn create_catalog_card(
     action_box.set_valign(gtk::Align::Center);
     action_box.set_halign(gtk::Align::End);
 
-    let btn = Button::with_label(if is_installed { "Installed" } else { "Install" });
+    let is_core_pack = is_protected_core_pack(&item.id);
+    let btn = Button::with_label(if is_installed {
+        if is_core_pack { "Built-in" } else { "Installed" }
+    } else {
+        "Install"
+    });
     btn.set_valign(gtk::Align::Center);
     btn.set_halign(gtk::Align::End);
 
@@ -3971,12 +4116,9 @@ fn create_catalog_card(
 
     if is_installed {
         let pm_b = plugin_manager.borrow();
-        let mut has_update = false;
-        if let Some(inst) = pm_b.plugins.get(&item.id) {
-            if is_newer_version(&item.version, &inst.version) {
-                has_update = true;
-            }
-        }
+        let has_update = effective_installed_version(&pm_b, &item.id)
+            .map(|v| is_newer_version(&item.version, &v))
+            .unwrap_or(false);
         drop(pm_b);
 
         if has_update {
@@ -4033,7 +4175,7 @@ fn create_catalog_card(
                         match res {
                             Ok(()) => {
                                 pm_done.borrow_mut().rescan_plugins();
-                                btn_done.set_label("Installed");
+                                btn_done.set_label(if is_core_pack { "Built-in" } else { "Installed" });
                                 btn_done.remove_css_class("btn-downloading");
                                 btn_done.add_css_class("btn-installed");
                                 btn_done.set_sensitive(false);
@@ -4343,5 +4485,26 @@ mod tests {
             Some("\"deadbeef\"")
         );
         assert_eq!(extract_etag_from_headers("HTTP/2 200\n"), None);
+    }
+
+    #[test]
+    fn ballista_core_pack_is_protected_and_checked_against_baseline_version() {
+        assert!(is_protected_core_pack(crate::native_sdk::BALLISTA_CORE_MARKET_ID));
+        assert!(!is_protected_core_pack("com_oparada_BallistaOBS"));
+
+        let catalog = r#"{
+            "plugins": [
+                { "id": "com_oparada_BallistaCore", "name": "Ballista Core", "version": "1.0.1" }
+            ]
+        }"#;
+        let baseline_installed = vec![(
+            crate::native_sdk::BALLISTA_CORE_MARKET_ID.to_string(),
+            "Ballista Core".to_string(),
+            crate::native_sdk::BALLISTA_CORE_BASELINE_VERSION.to_string(),
+        )];
+        let updates = find_plugin_updates_from_catalog_json(catalog, &baseline_installed);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].id, crate::native_sdk::BALLISTA_CORE_MARKET_ID);
+        assert_eq!(updates[0].latest_version, "1.0.1");
     }
 }
