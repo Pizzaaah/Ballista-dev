@@ -495,6 +495,8 @@ pub struct PropertyInspector {
     pub is_live_syncing: Rc<Cell<bool>>,
     pub preview_css_provider: gtk::CssProvider,
     pub last_preview_css: Rc<RefCell<String>>,
+    pub live_texture_lookup:
+        Rc<RefCell<Option<std::boxed::Box<dyn Fn(&str) -> Option<gtk::gdk::Texture>>>>>,
 }
 
 pub fn rgba_to_hex(rgba: &RGBA) -> String {
@@ -1278,7 +1280,25 @@ impl PropertyInspector {
             is_live_syncing: Rc::new(Cell::new(false)),
             preview_css_provider,
             last_preview_css: Rc::new(RefCell::new(String::new())),
+            live_texture_lookup: Rc::new(RefCell::new(None)),
         }
+    }
+
+    /// Registers a lookup callback that fetches the Canvas's current live `SetFrame` GPU texture
+    /// for a given base slot (`key_N`, `dial_N`, `touchscreen`) so selecting or editing a live
+    /// plugin slot keeps showing its live rendered card instead of reverting to the sidebar icon.
+    pub fn set_live_texture_lookup<F>(&self, cb: F)
+    where
+        F: Fn(&str) -> Option<gtk::gdk::Texture> + 'static,
+    {
+        *self.live_texture_lookup.borrow_mut() = Some(std::boxed::Box::new(cb));
+    }
+
+    fn lookup_live_preview_texture(&self, base_slot: &str) -> Option<gtk::gdk::Texture> {
+        self.live_texture_lookup
+            .borrow()
+            .as_ref()
+            .and_then(|cb| cb(base_slot))
     }
 
     pub fn cancel_hotkey_capture() {
@@ -2057,6 +2077,17 @@ impl PropertyInspector {
             if show_native_prev {
                 self.preview_native_da.queue_draw();
                 self.preview_icon.set_visible(false);
+            } else if !has_custom_path && !app.custom_icon_override {
+                if let Some(live_tex) = self.lookup_live_preview_texture(&target_slot_str) {
+                    self.preview_icon.set_overflow(gtk::Overflow::Hidden);
+                    self.preview_icon.set_paintable(Some(&live_tex));
+                    self.preview_icon.set_visible(true);
+                } else if let Some(paintable) = crate::ui::canvas::lookup_rect_paintable(None, icon_name, icon_w, icon_h, radius) {
+                    self.preview_icon.set_paintable(Some(&paintable));
+                    self.preview_icon.set_visible(true);
+                } else {
+                    self.preview_icon.set_visible(false);
+                }
             } else if let Some(icon) = icon_path {
                 if std::path::Path::new(icon).exists() {
                     if crate::core::animation::GifAnimation::is_animated_media(icon) {
@@ -2293,6 +2324,17 @@ impl PropertyInspector {
         if show_native_prev {
             self.preview_native_da.queue_draw();
             self.preview_icon.set_visible(false);
+        } else if !has_custom_path && !app.custom_icon_override {
+            if let Some(live_tex) = self.lookup_live_preview_texture(&target_slot_str) {
+                self.preview_icon.set_overflow(gtk::Overflow::Hidden);
+                self.preview_icon.set_paintable(Some(&live_tex));
+                self.preview_icon.set_visible(true);
+            } else if let Some(paintable) = crate::ui::canvas::lookup_rect_paintable(None, icon_name, icon_w, icon_h, radius) {
+                self.preview_icon.set_paintable(Some(&paintable));
+                self.preview_icon.set_visible(true);
+            } else {
+                self.preview_icon.set_visible(false);
+            }
         } else if let Some(icon) = icon_path.filter(|p| !p.is_empty() && std::path::Path::new(p).exists()) {
             if let Some(paintable) = crate::ui::canvas::lookup_rect_paintable(Some(icon), icon_name, icon_w, icon_h, radius) {
                 self.preview_icon.set_paintable(Some(&paintable));

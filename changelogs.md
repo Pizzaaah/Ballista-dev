@@ -1,5 +1,16 @@
 # Changelogs
 
+## 0.4.3
+- **Hardware Touchscreen Persistence for Live `SetFrame` Dials**:
+  - Updated `render_touchscreen_jpeg_for_dev` to composite cached live `SetFrame` dial cards (`dial_live_frames`) onto the physical Stream Deck + / + XL touchscreen strip across full-strip syncs, page switches, and setting edits — preventing live native plugin dials (such as Govee, Music Assistant, OBS Studio, and Ballista Core) from being wiped blank on physical hardware.
+- **Hardware Marquee Scrolling on Live `SetFrame` Keys**:
+  - Added smooth physical Stream Deck LCD marquee scrolling for overflowing Appearance labels on live `SetFrame` keys (`spawn_live_key_marquee_worker`), updating live underlying artwork in place so real-time state/color changes never reset the scroll position.
+  - Preserved cached live key frames (`last_key_frames`) across single-key and full-page Appearance resyncs so editing labels or colors never flashes back to a monochrome sidebar icon.
+- **Live Inspector Preview for `SetFrame` Dials & Keys**:
+  - Wired `Canvas::get_live_slot_texture` into `PropertyInspector` so selecting or editing a live `SetFrame` dial or key continues displaying its live rendered card texture in the Inspector preview instead of reverting to the static sidebar SVG.
+- **Built-In `Key Lights` Compact Dial Preview Polish**:
+  - Tightened vertical layout spacing on compact `Key Lights` dial previews so brightness/Kelvin pills never overlap the slider bar.
+
 ## 0.4.2
 - **New Built-In Core Action: `Key Lights` (Elgato Key Light Control)**:
   - Added unified **Key Lights** (`ballista.key_lights`) core action supporting **Keys** and **Stream Deck + Dials**.

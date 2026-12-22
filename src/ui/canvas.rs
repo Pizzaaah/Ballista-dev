@@ -5436,6 +5436,61 @@ impl Canvas {
         }
         None
     }
+
+    /// Returns the currently displayed live `SetFrame` GPU texture for `base_slot`
+    /// (`"key_N"`, `"dial_N"`, or `"touchscreen"`), if that slot is actively showing a live frame.
+    pub fn get_live_slot_texture(&self, base_slot: &str) -> Option<gtk::gdk::Texture> {
+        use gtk::prelude::Cast;
+        if base_slot == "touchscreen" {
+            if self.touch_strip_visual_sig.borrow().as_deref() == Some("__live_frame__") {
+                return self
+                    .touch_live_pic
+                    .borrow()
+                    .as_ref()
+                    .and_then(|pic| pic.paintable())
+                    .and_then(|p| p.downcast::<gtk::gdk::Texture>().ok());
+            }
+            return None;
+        }
+        if let Some(key_str) = base_slot.strip_prefix("key_") {
+            if let Ok(idx) = key_str.parse::<usize>() {
+                if self
+                    .key_visual_sigs
+                    .borrow()
+                    .get(idx)
+                    .and_then(|s| s.as_deref())
+                    == Some("__live_frame__")
+                {
+                    return self
+                        .key_icons
+                        .borrow()
+                        .get(idx)
+                        .and_then(|pic| pic.paintable())
+                        .and_then(|p| p.downcast::<gtk::gdk::Texture>().ok());
+                }
+            }
+            return None;
+        }
+        if let Some(dial_str) = base_slot.strip_prefix("dial_") {
+            if let Ok(idx) = dial_str.parse::<usize>() {
+                if self
+                    .touch_visual_sigs
+                    .borrow()
+                    .get(idx)
+                    .and_then(|s| s.as_deref())
+                    == Some("__live_frame__")
+                {
+                    return self
+                        .touch_icons
+                        .borrow()
+                        .get(idx)
+                        .and_then(|pic| pic.paintable())
+                        .and_then(|p| p.downcast::<gtk::gdk::Texture>().ok());
+                }
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]

@@ -482,6 +482,9 @@ struct LiveBackdropCache {
     /// Latest compositable full-strip straight-alpha RGBA buffer `(action_uuid, width, height, rgba)`
     /// pushed by an active Touch Strip plugin action so full-page syncs never flash blank.
     last_touch_strip_frame: Option<(String, u32, u32, Arc<Vec<u8>>)>,
+    /// Latest straight-alpha RGBA frame `(action_uuid, width, height, rgba)` pushed by each live
+    /// `SetFrame` key slot so Appearance edits / single-key resyncs preserve live artwork.
+    last_key_frames: HashMap<usize, (String, u32, u32, Arc<Vec<u8>>)>,
     /// Live overlay stack composited on top of every animated Touch Strip wallpaper frame.
     touch_anim: TouchAnimOverlayState,
 }
@@ -494,6 +497,7 @@ pub struct HardwareManager {
     network_metadata: Arc<Mutex<HashMap<PathBuf, super::network_deck::DiscoveredNetworkDock>>>,
     listener_stops: Arc<Mutex<HashMap<PathBuf, Arc<AtomicBool>>>>,
     active_animations: Arc<Mutex<HashMap<String, (String, Arc<AtomicBool>)>>>,
+    live_key_marquee_bases: Arc<Mutex<HashMap<String, Arc<Mutex<(u64, Vec<u8>)>>>>>,
     sync_workers: Arc<Mutex<HashMap<PathBuf, Arc<DeviceSyncQueue>>>>,
     live_backdrops: Arc<Mutex<HashMap<PathBuf, LiveBackdropCache>>>,
     native_host: Arc<Mutex<Option<crate::native_sdk::NativePluginHost>>>,
@@ -609,6 +613,7 @@ impl HardwareManager {
             network_metadata: Arc::new(Mutex::new(HashMap::new())),
             listener_stops: Arc::new(Mutex::new(HashMap::new())),
             active_animations: Arc::new(Mutex::new(HashMap::new())),
+            live_key_marquee_bases: Arc::new(Mutex::new(HashMap::new())),
             sync_workers: Arc::new(Mutex::new(HashMap::new())),
             live_backdrops: Arc::new(Mutex::new(HashMap::new())),
             native_host: Arc::new(Mutex::new(None)),
@@ -1064,6 +1069,7 @@ impl HardwareManager {
         for (_, (_, flag)) in anims.drain() {
             flag.store(true, Ordering::SeqCst);
         }
+        self.live_key_marquee_bases.lock().unwrap().clear();
     }
 
     /// Stops all active device listeners without closing handles.
@@ -2860,8 +2866,72 @@ impl HardwareManager {
             } else {
                 // Layer 2 (Top): Dial actions ALWAYS render on top of the wallpaper
                 let native_host = self.get_native_host();
+                let slot_w_u = (slot_w.round() as u32).max(1);
                 for i in 0..dial_count {
                     let slot_x = (i as f64) * slot_w;
+                    // Preserve cached live SetFrame dial cards (e.g., Govee, Music Assistant, OBS,
+                    // Ballista Core) across full-strip syncs so physical Stream Deck + hardware
+                    // never gets wiped blank.
+                    let cached_live_dial = dev_path.and_then(|dp| {
+                        let act = page.dial_actions.get(&i)?;
+                        if act.active_appearance().custom_icon_override {
+                            return None;
+                        }
+                        self.live_backdrops
+                            .lock()
+                            .unwrap()
+                            .get(dp)
+                            .and_then(|c| c.touch_anim.dial_live_frames.get(&i).cloned())
+                            .filter(|live| live.action_uuid.is_empty() || live.action_uuid == act.uuid)
+                    });
+                    if let (Some(live), Some(action)) = (cached_live_dial, page.dial_actions.get(&i)) {
+                        let app = action.active_appearance();
+                        if let Some(ref bg_hex) = app.bg_color {
+                            if let Some((bg_r, bg_g, bg_b)) = parse_hex_color(bg_hex) {
+                                cr.set_source_rgb(bg_r, bg_g, bg_b);
+                                cr.rectangle(slot_x, 0.0, slot_w, height as f64);
+                                let _ = cr.fill();
+                            }
+                        }
+                        if live.rgba.len() == (slot_w_u as usize) * (height as usize) * 4 {
+                            let mut bgra = vec![0u8; live.rgba.len()];
+                            for (src, dst) in live.rgba.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+                                let a = src[3] as u32;
+                                dst[0] = ((src[2] as u32 * a + 127) / 255) as u8;
+                                dst[1] = ((src[1] as u32 * a + 127) / 255) as u8;
+                                dst[2] = ((src[0] as u32 * a + 127) / 255) as u8;
+                                dst[3] = src[3];
+                            }
+                            if let Ok(frame_surf) = ImageSurface::create_for_data(
+                                bgra,
+                                Format::ARgb32,
+                                slot_w_u as i32,
+                                height as i32,
+                                (slot_w_u * 4) as i32,
+                            ) {
+                                let _ = cr.save();
+                                cr.rectangle(slot_x, 0.0, slot_w, height as f64);
+                                cr.clip();
+                                let _ = cr.set_source_surface(&frame_surf, slot_x, 0.0);
+                                let _ = cr.paint();
+                                let _ = cr.restore();
+                            }
+                        }
+                        let allow_custom_title = native_host
+                            .as_ref()
+                            .map(|h| {
+                                h.is_title_editable(
+                                    &action.plugin_id,
+                                    &action.action_id,
+                                    crate::native_sdk::SlotSurface::Dial,
+                                )
+                            })
+                            .unwrap_or(true);
+                        if allow_custom_title || app.has_plugin_labels() {
+                            draw_dial_appearance_labels(&cr, slot_x, slot_w, app, true);
+                        }
+                        continue;
+                    }
                     Self::paint_touchscreen_dial_slot(
                         &cr,
                         device_key,
@@ -3061,6 +3131,86 @@ impl HardwareManager {
                 }
             }
         });
+    }
+
+    /// Marquee worker for live `SetFrame` keys whose underlying base artwork updates dynamically
+    /// (e.g. Govee bulb color, OBS state, Music Assistant art). Updates the shared BGRA base
+    /// buffer in place without resetting the horizontal marquee scroll phase.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_live_key_marquee_worker(
+        dev_arc: Arc<dyn DeckDevice>,
+        kind: DeviceKind,
+        key: usize,
+        kw: u32,
+        kh: u32,
+        kstride: i32,
+        shared_base: Arc<Mutex<(u64, Vec<u8>)>>,
+        app_owned: KeyAppearance,
+        allow_custom_title: bool,
+        stop_flag: Arc<AtomicBool>,
+    ) {
+        thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let mut err_count: u32 = 0;
+            let mut last_was_zero = true;
+            let mut last_rev: u64 = 0;
+            while !stop_flag.load(Ordering::SeqCst) {
+                sleep_interruptible(&stop_flag, Duration::from_millis(85));
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let elapsed = started.elapsed().as_secs_f64();
+                let (cur_rev, base_snapshot) = {
+                    let guard = shared_base.lock().unwrap();
+                    if elapsed < 0.98 && last_was_zero && guard.0 == last_rev {
+                        continue;
+                    }
+                    (guard.0, guard.1.clone())
+                };
+                if elapsed >= 0.98 {
+                    last_was_zero = false;
+                }
+                last_rev = cur_rev;
+                let (frame_bytes, _) = Self::composite_key_frame(
+                    kind,
+                    kw,
+                    kh,
+                    kstride,
+                    &base_snapshot,
+                    Some(&app_owned),
+                    true,
+                    elapsed,
+                    allow_custom_title,
+                );
+                match Self::write_key_image_direct(dev_arc.as_ref(), kind, key, &frame_bytes) {
+                    Ok(()) => err_count = 0,
+                    Err(e) if !stop_flag.load(Ordering::SeqCst) => {
+                        err_count += 1;
+                        if err_count == 1 || err_count % 25 == 0 {
+                            tracing::warn!(
+                                "Live marquee key {} write failed (error #{}): {}",
+                                key,
+                                err_count,
+                                e
+                            );
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
+    }
+
+    /// Converts an opaque `Rgb<u8>` buffer into tight Cairo `Format::Rgb24` (`[B, G, R, 0xFF]`).
+    fn rgb_image_to_cairo_rgb24(rgb: &ImageBuffer<Rgb<u8>, Vec<u8>>) -> Vec<u8> {
+        let mut out = Vec::with_capacity((rgb.width() as usize) * (rgb.height() as usize) * 4);
+        for px in rgb.as_raw().chunks_exact(3) {
+            out.push(px[2]);
+            out.push(px[1]);
+            out.push(px[0]);
+            out.push(0xFF);
+        }
+        out
     }
 
     fn sync_hardware_page_inner(
@@ -3297,17 +3447,43 @@ impl HardwareManager {
                     }
                 }
 
-                // Render Cairo base + Pango text + JPEG WITHOUT holding active_animations lock
-                let Some((kw, kh, kstride, base_data)) = Self::render_key_base_layer(
-                    device_key,
-                    kind,
-                    key,
-                    appearance,
-                    icon_name,
-                    true,
-                    native_host.as_ref(),
-                    page_tile,
-                ) else {
+                // Render Cairo base + Pango text + JPEG WITHOUT holding active_animations lock.
+                // Preserve cached live SetFrame artwork when matching the current action UUID.
+                let cached_live_base = action.and_then(|act| {
+                    if act.active_appearance().custom_icon_override {
+                        return None;
+                    }
+                    let (kw, kh) = kind.key_image_size()?;
+                    let (luuid, lw, lh, lrgba) = self
+                        .live_backdrops
+                        .lock()
+                        .unwrap()
+                        .get(dev_path)
+                        .and_then(|c| c.last_key_frames.get(&key).cloned())?;
+                    if !luuid.is_empty() && luuid != act.uuid {
+                        return None;
+                    }
+                    let custom_bg = appearance
+                        .and_then(|a| a.bg_color.as_deref())
+                        .and_then(parse_hex_rgb_u8);
+                    let tile = if custom_bg.is_none() { page_tile } else { None };
+                    let rgb = Self::composite_rgba_over_key_backdrop(
+                        &lrgba, lw, lh, kw, kh, custom_bg, tile,
+                    )?;
+                    Some((kw, kh, (kw * 4) as i32, Self::rgb_image_to_cairo_rgb24(&rgb)))
+                });
+                let Some((kw, kh, kstride, base_data)) = cached_live_base.or_else(|| {
+                    Self::render_key_base_layer(
+                        device_key,
+                        kind,
+                        key,
+                        appearance,
+                        icon_name,
+                        true,
+                        native_host.as_ref(),
+                        page_tile,
+                    )
+                }) else {
                     let mut anim_lock = self.active_animations.lock().unwrap();
                     if let Some((_, stop_flag)) = anim_lock.remove(&key_anim_id) {
                         stop_flag.store(true, Ordering::SeqCst);
@@ -4999,15 +5175,20 @@ impl HardwareManager {
                 let Some((kw, kh)) = kind.key_image_size() else {
                     return;
                 };
-                // Cancel any legacy GIF/marquee worker on this key only if one exists
+                let key_anim_id = format!("key_{}_{}", dev_path.display(), key);
+                // Always cache the latest live key RGBA so single-key Appearance resyncs keep live artwork
                 {
-                    let mut anim_lock = self.active_animations.lock().unwrap();
-                    if !anim_lock.is_empty() {
-                        let key_anim_id = format!("key_{}_{}", dev_path.display(), key);
-                        if let Some((_, stop_flag)) = anim_lock.remove(&key_anim_id) {
-                            stop_flag.store(true, Ordering::SeqCst);
-                        }
-                    }
+                    let mut lock = self.live_backdrops.lock().unwrap();
+                    let entry = lock.entry(dev_path.to_path_buf()).or_default();
+                    entry.last_key_frames.insert(
+                        key,
+                        (
+                            action_uuid.unwrap_or("").to_string(),
+                            width,
+                            height,
+                            Arc::new(rgba.to_vec()),
+                        ),
+                    );
                 }
                 let custom_bg = appearance
                     .and_then(|a| a.bg_color.as_deref())
@@ -5031,6 +5212,13 @@ impl HardwareManager {
                         .map(|c| c.page_wp_anim.occluded_keys.contains(&key))
                         .unwrap_or(false);
                     if !is_occluded {
+                        {
+                            let mut anim_lock = self.active_animations.lock().unwrap();
+                            if let Some((_, stop_flag)) = anim_lock.remove(&key_anim_id) {
+                                stop_flag.store(true, Ordering::SeqCst);
+                            }
+                            self.live_key_marquee_bases.lock().unwrap().remove(&key_anim_id);
+                        }
                         let key_label_overlay = appearance.and_then(|app| {
                             self.get_or_render_key_label_overlay(dev_path, key, kw, kh, app)
                         });
@@ -5048,6 +5236,113 @@ impl HardwareManager {
                             entry.page_wp_anim.rev = entry.page_wp_anim.rev.wrapping_add(1);
                         }
                         return;
+                    }
+                }
+
+                // If this live SetFrame key has visible Appearance labels, check for horizontal
+                // overflow and drive smooth hardware marquee scrolling (updating the shared base
+                // artwork in place so live color/state changes never reset the scroll position).
+                if let Some(app) = appearance.filter(|a| a.has_any_visible_label()) {
+                    let page_wp_tile = if custom_bg.is_none() {
+                        self.live_backdrops
+                            .lock()
+                            .unwrap()
+                            .get(dev_path)
+                            .and_then(|c| c.page_wp_static.clone())
+                    } else {
+                        None
+                    };
+                    let tile_ref = page_wp_tile.as_ref().and_then(|wp| wp.keys.get(key));
+                    if let Some(rgb) = Self::composite_rgba_over_key_backdrop(
+                        rgba, width, height, kw, kh, custom_bg, tile_ref,
+                    ) {
+                        let base_bgra = Self::rgb_image_to_cairo_rgb24(&rgb);
+                        let kstride = (kw * 4) as i32;
+                        let (encoded_0, overflows) = Self::composite_key_frame(
+                            kind,
+                            kw,
+                            kh,
+                            kstride,
+                            &base_bgra,
+                            Some(app),
+                            true,
+                            0.0,
+                            true,
+                        );
+                        if overflows {
+                            let label_sig = Self::appearance_label_sig(kw, kh, app).unwrap_or_default();
+                            let live_marquee_sig = format!("live_marquee:{label_sig}");
+                            let mut anim_lock = self.active_animations.lock().unwrap();
+                            let existing_same = anim_lock
+                                .get(&key_anim_id)
+                                .map(|(sig, stop)| sig == &live_marquee_sig && !stop.load(Ordering::SeqCst))
+                                .unwrap_or(false);
+                            if existing_same {
+                                let shared = self
+                                    .live_key_marquee_bases
+                                    .lock()
+                                    .unwrap()
+                                    .get(&key_anim_id)
+                                    .cloned();
+                                if let Some(shared_base) = shared {
+                                    drop(anim_lock);
+                                    let mut guard = shared_base.lock().unwrap();
+                                    guard.0 = guard.0.wrapping_add(1);
+                                    guard.1 = base_bgra;
+                                    return;
+                                }
+                            }
+                            if let Some((_, stop_flag)) = anim_lock.remove(&key_anim_id) {
+                                stop_flag.store(true, Ordering::SeqCst);
+                            }
+                            let stop_flag = Arc::new(AtomicBool::new(false));
+                            let shared_base = Arc::new(Mutex::new((0u64, base_bgra)));
+                            self.live_key_marquee_bases
+                                .lock()
+                                .unwrap()
+                                .insert(key_anim_id.clone(), shared_base.clone());
+                            anim_lock.insert(key_anim_id, (live_marquee_sig, stop_flag.clone()));
+                            drop(anim_lock);
+
+                            if let Err(e) = Self::write_key_image_direct(dev_arc.as_ref(), kind, key, &encoded_0) {
+                                tracing::debug!("Live marquee initial write failed for key {}: {}", key, e);
+                            }
+                            Self::spawn_live_key_marquee_worker(
+                                dev_arc.clone(),
+                                kind,
+                                key,
+                                kw,
+                                kh,
+                                kstride,
+                                shared_base,
+                                app.clone(),
+                                true,
+                                stop_flag,
+                            );
+                            return;
+                        } else {
+                            let mut anim_lock = self.active_animations.lock().unwrap();
+                            if let Some((_, stop_flag)) = anim_lock.remove(&key_anim_id) {
+                                stop_flag.store(true, Ordering::SeqCst);
+                            }
+                            self.live_key_marquee_bases.lock().unwrap().remove(&key_anim_id);
+                            drop(anim_lock);
+                            if let Err(e) = Self::write_key_image_direct(dev_arc.as_ref(), kind, key, &encoded_0) {
+                                tracing::debug!("Live frame write failed for key {} on {}: {}", key, dev_path.display(), e);
+                            }
+                            return;
+                        }
+                    }
+                }
+
+                // Cancel any legacy GIF/marquee worker on this key only if one exists
+                {
+                    let mut anim_lock = self.active_animations.lock().unwrap();
+                    if !anim_lock.is_empty() {
+                        if let Some((_, stop_flag)) = anim_lock.remove(&key_anim_id) {
+                            stop_flag.store(true, Ordering::SeqCst);
+                        }
+                        self.live_key_marquee_bases.lock().unwrap().remove(&key_anim_id);
                     }
                 }
                 let Some(encoded) = self.get_or_encode_live_key_frame(
@@ -5369,16 +5664,45 @@ impl HardwareManager {
                     .and_then(|c| c.page_wp_static.clone());
                 let page_tile = static_page_wp.as_ref().and_then(|wp| wp.keys.get(key));
 
-                let Some((kw, kh, kstride, base_data)) = Self::render_key_base_layer(
-                    device_key,
-                    kind,
-                    key,
-                    appearance,
-                    icon_name,
-                    is_active,
-                    native_host.as_ref(),
-                    page_tile,
-                ) else {
+                // If this key has a cached live SetFrame matching its current action UUID (and no
+                // custom icon override), rebuild the base layer from that live frame so editing
+                // Appearance labels/colors preserves the live artwork instead of flashing a sidebar icon.
+                let cached_live_base = action.and_then(|act| {
+                    if act.active_appearance().custom_icon_override {
+                        return None;
+                    }
+                    let (kw, kh) = kind.key_image_size()?;
+                    let (luuid, lw, lh, lrgba) = self
+                        .live_backdrops
+                        .lock()
+                        .unwrap()
+                        .get(dev_path)
+                        .and_then(|c| c.last_key_frames.get(&key).cloned())?;
+                    if !luuid.is_empty() && luuid != act.uuid {
+                        return None;
+                    }
+                    let custom_bg = appearance
+                        .and_then(|a| a.bg_color.as_deref())
+                        .and_then(parse_hex_rgb_u8);
+                    let tile = if custom_bg.is_none() { page_tile } else { None };
+                    let rgb = Self::composite_rgba_over_key_backdrop(
+                        &lrgba, lw, lh, kw, kh, custom_bg, tile,
+                    )?;
+                    Some((kw, kh, (kw * 4) as i32, Self::rgb_image_to_cairo_rgb24(&rgb)))
+                });
+
+                let Some((kw, kh, kstride, base_data)) = cached_live_base.or_else(|| {
+                    Self::render_key_base_layer(
+                        device_key,
+                        kind,
+                        key,
+                        appearance,
+                        icon_name,
+                        is_active,
+                        native_host.as_ref(),
+                        page_tile,
+                    )
+                }) else {
                     return;
                 };
                 let allow_custom_title = action
@@ -6695,5 +7019,55 @@ mod tests {
             MAX_STALE_HID_DRAIN_READS
         );
         assert_eq!(*deck_flood.remaining.lock().unwrap(), 200 - MAX_STALE_HID_DRAIN_READS);
+    }
+
+    #[test]
+    fn render_touchscreen_jpeg_for_dev_preserves_cached_live_dial_frames() {
+        let hw = HardwareManager::new();
+        let dev_path = Path::new("/dev/mock-sd-plus-live-dial");
+        let mut profile = Profile::new_for_device("SD+", DeviceKind::StreamDeckPlus);
+        let mut dial_act = crate::models::KeyAction::new(
+            "com_oparada_GoveeStreamController",
+            "Govee",
+            "com_oparada_GoveeStreamController::LightControlAction",
+            "Light Control",
+        );
+        dial_act.uuid = "govee-dial-3".to_string();
+        let dial_uuid = dial_act.uuid.clone();
+        profile.pages[0].dial_actions.insert(3, dial_act);
+
+        // Cache a bright cyan 200x100 live RGBA frame for Dial 3
+        let mut rgba = vec![0u8; 200 * 100 * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0, 255, 234, 255]);
+        }
+        {
+            let mut lock = hw.live_backdrops.lock().unwrap();
+            let entry = lock.entry(dev_path.to_path_buf()).or_default();
+            entry.touch_anim.dial_live_frames.insert(
+                3,
+                CachedLiveDialFrame {
+                    action_uuid: dial_uuid,
+                    rgba: Arc::new(rgba),
+                    label_overlay: None,
+                },
+            );
+        }
+
+        let jpeg = hw.render_touchscreen_jpeg_for_dev(
+            Some(dev_path),
+            "mock-sd-plus",
+            DeviceKind::StreamDeckPlus,
+            &profile,
+        );
+        let decoded = image::load_from_memory(&jpeg)
+            .expect("valid touchscreen jpeg")
+            .to_rgb8();
+        assert_eq!(decoded.dimensions(), (800, 100));
+        // Slot 0 (unassigned) stays dark; Slot 3 (x=600..800) must show the preserved bright cyan card!
+        let p0 = decoded.get_pixel(100, 50).0;
+        let p3 = decoded.get_pixel(700, 50).0;
+        assert!(p0[0] < 15 && p0[1] < 15 && p0[2] < 15, "unassigned dial 0 should be dark, got {p0:?}");
+        assert!(p3[1] > 200 && p3[2] > 190, "live SetFrame dial 3 must be preserved on hardware strip, got {p3:?}");
     }
 }

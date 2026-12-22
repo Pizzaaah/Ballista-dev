@@ -1247,12 +1247,31 @@ impl KeyLightsAction {
         }
     }
 
+    fn dial_card_vertical_layout(h: f64) -> (f64, f64, f64, f64, f64, f64) {
+        let top_y = (h * 0.08).clamp(3.0, 12.0);
+        let pill_h = (h * 0.18).clamp(10.0, 22.0);
+        let header_bottom = top_y + pill_h;
+
+        let bar_h = (h * 0.11).clamp(5.0, 13.0);
+        let bot_margin = (h * 0.10).clamp(4.0, 13.0);
+        let bar_y = h - bar_h - bot_margin;
+
+        let min_gap = (h * 0.06).clamp(3.0, 9.0);
+        let avail_mid = (bar_y - header_bottom - min_gap * 2.0).max(10.0);
+        let box_h = (h * 0.31).min(avail_mid);
+        let mid_y = header_bottom + (bar_y - header_bottom - box_h) * 0.5;
+        (top_y, pill_h, mid_y, box_h, bar_y, bar_h)
+    }
+
     fn render_dial_card(&self, cr: &cairo::Context, w: f64, h: f64) {
         let svc = KeyLightService::global();
         let (lights, st, _) = svc.snapshot_for_target(&self.target_id);
-        let pad_x = 10.0;
+        let s = (h / 100.0).clamp(0.45, 2.0);
+        let pad_x = (w * 0.05).clamp(5.0, 14.0);
+        let col_gap = (w * 0.04).clamp(4.0, 10.0);
         let configured = !lights.is_empty();
         let is_temp_active = self.active_dial_is_temp();
+        let (top_y, pill_h, mid_y, box_h, bar_y, bar_h) = Self::dial_card_vertical_layout(h);
 
         let title = if !configured {
             "Key Lights".to_string()
@@ -1279,20 +1298,19 @@ impl KeyLightsAction {
             ("OFF", (0.44, 0.45, 0.52))
         };
 
-        // Top-right status pill
-        let pill_w = if pill_txt.len() >= 6 { 54.0 } else { 36.0 };
-        let pill_h = (h * 0.18).clamp(15.0, 20.0);
+        // Top-right status pill (proportionally scaled for both 200x100 hardware & compact GUI previews)
+        let pill_w = ((if pill_txt.len() >= 6 { 54.0 } else { 36.0 }) * s).clamp(22.0, 72.0);
         let pill_x = w - pad_x - pill_w;
-        let pill_y = 8.0;
-        draw_pill(cr, pill_x, pill_y, pill_w, pill_h, pill_h / 2.0);
+        let pill_font = (pill_h * 0.58).clamp(6.0, 12.0);
+        draw_pill(cr, pill_x, top_y, pill_w, pill_h, pill_h / 2.0);
         cr.set_source_rgba(pill_col.0, pill_col.1, pill_col.2, 0.90);
         let _ = cr.fill();
         draw_cairo_text(
             cr,
             pill_txt,
             pill_x,
-            pill_y + (pill_h * 0.12),
-            (h * 0.105).clamp(8.0, 10.5),
+            top_y + (pill_h - pill_font * 1.28).max(0.0) * 0.5,
+            pill_font,
             (1.0, 1.0, 1.0),
             true,
             pango::Alignment::Center,
@@ -1300,16 +1318,17 @@ impl KeyLightsAction {
         );
 
         // Top-left Light Name
+        let title_font = (h * 0.145).clamp(7.5, 16.0);
         draw_cairo_text(
             cr,
             &title,
             pad_x,
-            8.0,
-            (h * 0.145).clamp(10.0, 15.0),
+            top_y + (pill_h - title_font * 1.25).max(0.0) * 0.45,
+            title_font,
             (1.0, 1.0, 1.0),
             true,
             pango::Alignment::Left,
-            (pill_x - pad_x - 6.0).max(40.0),
+            (pill_x - pad_x - 4.0 * s).max(24.0),
         );
 
         if !configured {
@@ -1318,7 +1337,7 @@ impl KeyLightsAction {
                 "Add light IP in Settings",
                 pad_x,
                 h * 0.45,
-                (h * 0.14).clamp(10.0, 14.0),
+                (h * 0.135).clamp(7.5, 14.0),
                 (0.75, 0.75, 0.86),
                 false,
                 pango::Alignment::Center,
@@ -1331,20 +1350,23 @@ impl KeyLightsAction {
         let kelvin = mired_to_kelvin(st.temperature_mired);
 
         // Middle two side-by-side readouts: Brightness (%) on left, Temperature (K) on right
-        let mid_y = h * 0.34;
-        let box_h = (h * 0.30).clamp(24.0, 34.0);
-        let half_w = ((w - pad_x * 2.0 - 8.0) / 2.0).max(40.0);
+        let half_w = ((w - pad_x * 2.0 - col_gap) / 2.0).max(24.0);
+        let box_r = (box_h * 0.24).clamp(3.5, 8.0);
+        let stroke_w = (1.4 * s).clamp(0.9, 2.0);
+        let val_font = (box_h * 0.54).clamp(7.5, 19.0);
+        let val_y = mid_y + (box_h - val_font * 1.28).max(0.0) * 0.5;
+        let inner_pad = (4.0 * s).clamp(2.0, 6.0);
 
         let bri_active = !is_temp_active;
         let temp_active = is_temp_active;
 
         // Left: Brightness readout card
-        draw_pill(cr, pad_x, mid_y, half_w, box_h, 7.0);
+        draw_pill(cr, pad_x, mid_y, half_w, box_h, box_r);
         cr.set_source_rgba(1.0, 1.0, 1.0, if bri_active { 0.13 } else { 0.04 });
         let _ = cr.fill_preserve();
         if bri_active {
             cr.set_source_rgba(lr, lg, lb, 0.82);
-            cr.set_line_width(1.4);
+            cr.set_line_width(stroke_w);
             let _ = cr.stroke();
         } else {
             cr.new_path();
@@ -1352,9 +1374,9 @@ impl KeyLightsAction {
         draw_cairo_text(
             cr,
             &format!("{}%", st.brightness),
-            pad_x + 4.0,
-            mid_y + box_h * 0.16,
-            (h * 0.185).clamp(12.0, 19.0),
+            pad_x + inner_pad,
+            val_y,
+            val_font,
             if bri_active && st.on {
                 (1.0, 1.0, 1.0)
             } else {
@@ -1362,17 +1384,17 @@ impl KeyLightsAction {
             },
             true,
             pango::Alignment::Center,
-            half_w - 8.0,
+            (half_w - inner_pad * 2.0).max(16.0),
         );
 
         // Right: Temperature readout card
-        let rx = pad_x + half_w + 8.0;
-        draw_pill(cr, rx, mid_y, half_w, box_h, 7.0);
+        let rx = pad_x + half_w + col_gap;
+        draw_pill(cr, rx, mid_y, half_w, box_h, box_r);
         cr.set_source_rgba(1.0, 1.0, 1.0, if temp_active { 0.13 } else { 0.04 });
         let _ = cr.fill_preserve();
         if temp_active {
             cr.set_source_rgba(lr, lg, lb, 0.82);
-            cr.set_line_width(1.4);
+            cr.set_line_width(stroke_w);
             let _ = cr.stroke();
         } else {
             cr.new_path();
@@ -1380,9 +1402,9 @@ impl KeyLightsAction {
         draw_cairo_text(
             cr,
             &format!("{kelvin}K"),
-            rx + 4.0,
-            mid_y + box_h * 0.16,
-            (h * 0.185).clamp(12.0, 19.0),
+            rx + inner_pad,
+            val_y,
+            val_font,
             if temp_active && st.on {
                 (1.0, 1.0, 1.0)
             } else {
@@ -1390,12 +1412,10 @@ impl KeyLightsAction {
             },
             true,
             pango::Alignment::Center,
-            half_w - 8.0,
+            (half_w - inner_pad * 2.0).max(16.0),
         );
 
         // Bottom interactive slider bar (Brightness bar OR Warm->Cool Kelvin spectrum bar)
-        let bar_h = (h * 0.11).clamp(8.0, 12.0);
-        let bar_y = h - bar_h - 11.0;
         let bar_w = (w - pad_x * 2.0).max(24.0);
         let r = bar_h / 2.0;
 
@@ -1414,10 +1434,10 @@ impl KeyLightsAction {
                 .clamp(0.0, 1.0);
             let thumb_x = pad_x + r + (bar_w - bar_h) * frac;
             cr.set_source_rgba(0.08, 0.08, 0.12, 0.92);
-            cr.arc(thumb_x, bar_y + r, r + 2.5, 0.0, 2.0 * std::f64::consts::PI);
+            cr.arc(thumb_x, bar_y + r, r + 2.2 * s, 0.0, 2.0 * std::f64::consts::PI);
             let _ = cr.fill();
             cr.set_source_rgb(1.0, 1.0, 1.0);
-            cr.arc(thumb_x, bar_y + r, r + 0.8, 0.0, 2.0 * std::f64::consts::PI);
+            cr.arc(thumb_x, bar_y + r, r + 0.7 * s, 0.0, 2.0 * std::f64::consts::PI);
             let _ = cr.fill();
         } else {
             // Brightness progress bar tinted with the light's actual Kelvin/RGB color
@@ -2057,7 +2077,27 @@ mod tests {
         let key_cr = cairo::Context::new(&key_surface).unwrap();
         let dial_surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 200, 100).unwrap();
         let dial_cr = cairo::Context::new(&dial_surface).unwrap();
+        let preview_surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 120, 60).unwrap();
+        let preview_cr = cairo::Context::new(&preview_surface).unwrap();
         assert!(act.render_visual_for_surface(&key_cr, 120.0, 120.0, SlotSurface::Key));
         assert!(act.render_visual_for_surface(&dial_cr, 200.0, 100.0, SlotSurface::Dial));
+        assert!(act.render_visual_for_surface(&preview_cr, 120.0, 60.0, SlotSurface::Dial));
+
+        // Verify strict non-overlapping vertical layout at compact preview and hardware heights
+        for h in [48.0_f64, 56.0, 60.0, 64.0, 80.0, 100.0, 128.0] {
+            let (top_y, pill_h, mid_y, box_h, bar_y, bar_h) =
+                KeyLightsAction::dial_card_vertical_layout(h);
+            assert!(
+                top_y + pill_h + 2.0 <= mid_y,
+                "header overlaps mid box at h={h}: header_bottom={} mid_y={mid_y}",
+                top_y + pill_h
+            );
+            assert!(
+                mid_y + box_h + 2.0 <= bar_y,
+                "mid box overlaps bar at h={h}: box_bottom={} bar_y={bar_y}",
+                mid_y + box_h
+            );
+            assert!(bar_y + bar_h < h, "bar exceeds bottom at h={h}");
+        }
     }
 }

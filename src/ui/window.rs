@@ -311,6 +311,10 @@ impl MainWindow {
 
         let inspector = Rc::new(PropertyInspector::new());
         inspector.set_active_device_key(&initial_dev_key);
+        {
+            let can_prev = canvas.clone();
+            inspector.set_live_texture_lookup(move |slot| can_prev.get_live_slot_texture(slot));
+        }
         let active_plugin_settings: super::plugin_settings::ActivePluginSettingsRegistry =
             Rc::new(RefCell::new(None));
         let active_step_settings: super::plugin_settings::ActivePluginSettingsRegistry =
