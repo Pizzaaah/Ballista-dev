@@ -11,7 +11,7 @@ permissions:
 jobs:
   build-x86_64:
     name: Build x86_64 (glibc)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -81,7 +81,7 @@ jobs:
 
   build-source:
     name: Create Source ZIP
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -103,7 +103,7 @@ jobs:
   publish:
     name: Publish to dist branch
     needs: [build-x86_64, build-aarch64, build-source]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -111,12 +111,17 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Prepare output directory
+      - name: Prepare and verify output directory
         run: |
           mkdir -p output
-          cp -r artifacts/* output/ 2>/dev/null || true
-          # Ensure we have all expected files
+          cp -r artifacts/. output/
           ls -la output/
+          for f in \
+            source.zip source.zip.sha256 \
+            ballista-x86_64-gnu.tar.gz ballista-x86_64-gnu.tar.gz.sha256 \
+            ballista-aarch64-gnu.tar.gz ballista-aarch64-gnu.tar.gz.sha256; do
+            test -s "output/$f" || { echo "Missing or empty artifact: $f" >&2; exit 1; }
+          done
 
       - name: Publish to dist branch
         uses: peaceiris/actions-gh-pages@v4

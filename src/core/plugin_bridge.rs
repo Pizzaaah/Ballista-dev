@@ -249,6 +249,12 @@ pub struct BridgeCommand {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key_width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub pack_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pack_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_packs: Option<Vec<serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub key_height: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strip_width: Option<u32>,
@@ -403,6 +409,12 @@ pub enum BridgeEvent {
         #[serde(default)]
         title: String,
     },
+    #[serde(rename = "select_icon_theme")]
+    SelectIconTheme {
+        plugin_id: String,
+        #[serde(default)]
+        pack_id: String,
+    },
     #[serde(rename = "cmd_result")]
     CmdResult { status: String },
     #[serde(other)]
@@ -454,6 +466,42 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+fn bridge_event_slot(event: &BridgeEvent) -> Option<&str> {
+    match event {
+        BridgeEvent::SetMedia { slot, .. }
+        | BridgeEvent::SetFrame { slot, .. }
+        | BridgeEvent::DecodedFrame { slot, .. }
+        | BridgeEvent::SetLabel { slot, .. }
+        | BridgeEvent::SetState { slot, .. }
+        | BridgeEvent::SetSettings { slot, .. }
+        | BridgeEvent::SetBackgroundColor { slot, .. }
+        | BridgeEvent::ActionConfigRows { slot, .. }
+        | BridgeEvent::ShowError { slot, .. }
+        | BridgeEvent::HideError { slot, .. } => Some(slot.as_str()),
+        _ => None,
+    }
+}
+
+fn is_slot_owned_by(
+    owners: &Mutex<HashMap<String, String>>,
+    slot: &str,
+    plugin_id: &str,
+) -> bool {
+    let Ok(map) = owners.lock() else {
+        return true;
+    };
+    if let Some(owner) = map.get(slot) {
+        return owner == plugin_id;
+    }
+    if !slot.contains("::") {
+        let suffix = format!("::{slot}");
+        return map
+            .iter()
+            .any(|(k, owner)| k.ends_with(&suffix) && owner == plugin_id);
+    }
+    false
 }
 
 /// Decodes a `BridgeEvent::SetFrame` off the GTK main thread into `BridgeEvent::DecodedFrame`.
@@ -785,6 +833,54 @@ impl PluginBridge {
         self.broadcast_to_all_natives(&cmd);
     }
 
+    /// Sends the active plugin-exclusive Icon Theme binding + full list of installed exclusive
+    /// packs for `plugin_id` to that running native plugin so its live keys & Plugin Settings
+    /// dropdown update immediately.
+    pub fn sync_plugin_icon_theme(&self, plugin_id: &str) {
+        use crate::core::asset_packs::AssetPackManager;
+        let packs = AssetPackManager::list_plugin_icon_packs(plugin_id);
+        let active = AssetPackManager::active_theme_for_plugin(plugin_id);
+        let avail: Vec<serde_json::Value> = packs
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "version": p.version,
+                    "dir": p.dir.to_string_lossy().to_string(),
+                    "animated": p.animated,
+                })
+            })
+            .collect();
+        let cmd = BridgeCommand {
+            cmd: "set_icon_theme".into(),
+            plugin_id: Some(plugin_id.to_string()),
+            pack_id: Some(active.as_ref().map(|p| p.id.clone()).unwrap_or_default()),
+            pack_dir: Some(
+                active
+                    .as_ref()
+                    .map(|p| p.dir.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+            ),
+            available_packs: Some(avail),
+            ..Default::default()
+        };
+        self.send_to_plugin_or_python(plugin_id, cmd);
+    }
+
+    /// Syncs active icon theme bindings to all currently running native plugins
+    /// (called after Store pack installs/uninstalls).
+    pub fn sync_all_plugin_icon_themes(&self) {
+        let ids: Vec<String> = self
+            .native_plugins
+            .lock()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        for pid in ids {
+            self.sync_plugin_icon_theme(&pid);
+        }
+    }
+
     /// Spawns (or restarts if updated) an out-of-process Native Ballista Rust plugin binary
     /// speaking Ballista's newline-delimited JSONL IPC protocol.
     pub fn init_native_plugin(
@@ -936,6 +1032,7 @@ impl PluginBridge {
 
         let cb_lock = self.event_callback.clone();
         let pending_lock = self.pending_events.clone();
+        let owners_lock = self.slot_owners.clone();
         let pid_log = plugin_id.to_string();
 
         std::thread::spawn(move || {
@@ -952,6 +1049,13 @@ impl PluginBridge {
                             continue;
                         }
                         if let Ok(raw_event) = serde_json::from_str::<BridgeEvent>(l_trimmed) {
+                            // Drop stale in-flight slot events emitted by a plugin right after
+                            // clear_device_actions / page switch / destroy_action before decoding!
+                            if let Some(slot) = bridge_event_slot(&raw_event) {
+                                if !is_slot_owned_by(&owners_lock, slot, &pid_log) {
+                                    continue;
+                                }
+                            }
                             if let Some(event) = normalize_bridge_event(raw_event) {
                                 let cb_opt = cb_lock.lock().unwrap().clone();
                                 if let Some(cb) = cb_opt {
@@ -982,11 +1086,6 @@ impl PluginBridge {
             plugin_path: Some(plugin_path.to_string_lossy().to_string()),
             ..Default::default()
         });
-    }
-
-    #[allow(dead_code)]
-    pub fn uninstall_plugin(&self, plugin_id: &str) {
-        self.uninstall_plugin_with_options(plugin_id, false);
     }
 
     pub fn uninstall_plugin_with_options(&self, plugin_id: &str, delete_config: bool) {
@@ -1868,5 +1967,51 @@ mod tests {
             }
             other => panic!("unexpected media event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn slot_ownership_drops_stale_cross_page_native_events_and_allows_global_events() {
+        let owners = Mutex::new(HashMap::new());
+        owners
+            .lock()
+            .unwrap()
+            .insert("DECK_A::key_0".into(), "com_oparada_BallistaOBS".into());
+        owners
+            .lock()
+            .unwrap()
+            .insert("DECK_A::ma_key_4_s1".into(), "com_oparada_BallistaOBS".into());
+
+        // Active owner passes for both physical and virtual slots
+        assert!(is_slot_owned_by(&owners, "DECK_A::key_0", "com_oparada_BallistaOBS"));
+        assert!(is_slot_owned_by(&owners, "DECK_A::ma_key_4_s1", "com_oparada_BallistaOBS"));
+        assert!(!is_slot_owned_by(&owners, "DECK_A::key_0", "com_oparada_MusicAssistant"));
+
+        // Simulating page swipe: slot_owners cleared & reassigned to Page 1 MusicAssistant
+        owners.lock().unwrap().retain(|k, _| !k.starts_with("DECK_A::"));
+        assert!(!is_slot_owned_by(&owners, "DECK_A::key_0", "com_oparada_BallistaOBS"));
+
+        owners
+            .lock()
+            .unwrap()
+            .insert("DECK_A::key_0".into(), "com_oparada_MusicAssistant".into());
+        assert!(!is_slot_owned_by(&owners, "DECK_A::key_0", "com_oparada_BallistaOBS"));
+        assert!(is_slot_owned_by(&owners, "DECK_A::key_0", "com_oparada_MusicAssistant"));
+
+        // Global plugin events have no slot target so they always pass through
+        let global_ev = BridgeEvent::PluginSettingsRows {
+            plugin_id: "com_oparada_BallistaOBS".into(),
+            rows: vec![],
+        };
+        assert_eq!(bridge_event_slot(&global_ev), None);
+        let slot_ev = BridgeEvent::SetMedia {
+            slot: "DECK_A::key_0".into(),
+            media_path: "/tmp/obs.png".into(),
+            size: None,
+            valign: None,
+            halign: None,
+            state: None,
+            transition: None,
+        };
+        assert_eq!(bridge_event_slot(&slot_ev), Some("DECK_A::key_0"));
     }
 }

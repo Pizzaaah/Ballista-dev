@@ -784,10 +784,10 @@ impl HardwareManager {
             let serial = dock
                 .serial
                 .clone()
-                .or_else(|| Some(format!("NET_{}", clean.replace('.', "_").replace(':', "_"))));
+                .or_else(|| Some(format!("NET_{}", clean.replace(['.', ':'], "_"))));
             let skey = serial
                 .clone()
-                .unwrap_or_else(|| format!("NET_{}", clean.replace('.', "_").replace(':', "_")));
+                .unwrap_or_else(|| format!("NET_{}", clean.replace(['.', ':'], "_")));
             let default_name = format!("{} - Network", dock.model_name);
             let name = state.name_for(&skey, &default_name);
             devices.push(ConnectedDevice {
@@ -4624,6 +4624,31 @@ impl HardwareManager {
         }
 
         entry.touch_anim.rev = entry.touch_anim.rev.wrapping_add(1);
+    }
+
+    /// Clears any cached volatile `SetFrame` overlay for a single key, dial, or touch strip slot
+    /// so resting `SetMedia` updates (e.g. `OBS Offline` on disconnect) always override stale
+    /// live frames on physical Stream Deck hardware.
+    pub fn clear_live_slot_frame(&self, dev_path: &Path, target_slot: &str) {
+        let mut lb = self.live_backdrops.lock().unwrap();
+        if let Some(cache) = lb.get_mut(dev_path) {
+            if let Some(idx_s) = target_slot.strip_prefix("dial_") {
+                if let Ok(d) = idx_s.parse::<usize>() {
+                    if cache.touch_anim.dial_live_frames.remove(&d).is_some() {
+                        cache.touch_anim.rev = cache.touch_anim.rev.wrapping_add(1);
+                    }
+                }
+            } else if let Some(idx_s) = target_slot.strip_prefix("key_") {
+                if let Ok(k) = idx_s.parse::<usize>() {
+                    cache.last_key_frames.remove(&k);
+                    if cache.page_wp_anim.key_live_frames.remove(&k).is_some() {
+                        cache.page_wp_anim.rev = cache.page_wp_anim.rev.wrapping_add(1);
+                    }
+                }
+            } else if target_slot == "touchscreen" {
+                cache.last_touch_strip_frame = None;
+            }
+        }
     }
 
     fn refresh_single_dial_anim_overlay(

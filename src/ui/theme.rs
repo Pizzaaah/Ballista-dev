@@ -93,7 +93,7 @@ pub fn init_theme() {
         }
     });
 
-    let saved = WindowState::load().app_theme;
+    let saved = WindowState::load_cached().app_theme;
     apply_theme(saved);
 }
 

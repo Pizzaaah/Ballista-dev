@@ -1,5 +1,6 @@
 #![allow(deprecated)]
 
+use crate::core::asset_packs::{AssetPackKind, AssetPackManager, IconPackScope};
 use crate::core::PluginManager;
 use adw::prelude::*;
 use adw::{ActionRow, Carousel, CarouselIndicatorDots, Clamp, HeaderBar, ToolbarView, Window};
@@ -16,6 +17,34 @@ use std::rc::Rc;
 pub enum PluginRuntime {
     Ballista,
     StreamController,
+    IconPack,
+    WallpaperPack,
+}
+
+impl PluginRuntime {
+    pub fn is_asset_pack(&self) -> bool {
+        matches!(self, Self::IconPack | Self::WallpaperPack)
+    }
+}
+
+fn download_and_install_catalog_item(
+    runtime: &PluginRuntime,
+    plugins_dir: &Path,
+    id: &str,
+    url: &str,
+) -> Result<(), String> {
+    match runtime {
+        PluginRuntime::IconPack => {
+            AssetPackManager::install_pack_from_url(AssetPackKind::IconPack, id, url).map(|_| ())
+        }
+        PluginRuntime::WallpaperPack => {
+            AssetPackManager::install_pack_from_url(AssetPackKind::WallpaperPack, id, url)
+                .map(|_| ())
+        }
+        PluginRuntime::Ballista | PluginRuntime::StreamController => {
+            PluginManager::download_and_extract_plugin(plugins_dir, id, url)
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +78,11 @@ pub struct PluginInfo {
     pub actions: Vec<PluginActionPreview>,
     pub rating: Option<f64>,
     pub rating_count: u32,
+    pub icon_scope: Option<String>,
+    pub target_plugin: Option<String>,
+    pub target_plugin_name: Option<String>,
+    pub animated: bool,
+    pub wallpaper_targets: Vec<String>,
 }
 
 struct MarketplaceCatalog {
@@ -371,6 +405,9 @@ fn effective_installed_version(pm: &PluginManager, plugin_id: &str) -> Option<St
     if let Some(inst) = pm.plugins.get(plugin_id) {
         return Some(inst.version.clone());
     }
+    if let Some(pack_ver) = AssetPackManager::installed_pack_version(plugin_id) {
+        return Some(pack_ver);
+    }
     if is_protected_core_pack(plugin_id) {
         return Some(crate::native_sdk::BALLISTA_CORE_BASELINE_VERSION.to_string());
     }
@@ -389,6 +426,12 @@ fn snapshot_installed_plugins(pm: &PluginManager) -> Vec<(String, String, String
             "Ballista Core".to_string(),
             crate::native_sdk::BALLISTA_CORE_BASELINE_VERSION.to_string(),
         ));
+    }
+    for pack in AssetPackManager::list_icon_packs() {
+        list.push((pack.id, pack.name, pack.version));
+    }
+    for pack in AssetPackManager::list_wallpaper_packs() {
+        list.push((pack.id, pack.name, pack.version));
     }
     list
 }
@@ -507,8 +550,38 @@ fn parse_marketplace_catalog_json(
             .as_str()
         {
             "ballista" | "native" => PluginRuntime::Ballista,
+            "icon_pack" => PluginRuntime::IconPack,
+            "wallpaper_pack" => PluginRuntime::WallpaperPack,
             _ => PluginRuntime::StreamController,
         };
+        let icon_scope = p
+            .get("icon_scope")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_lowercase());
+        let target_plugin = p
+            .get("target_plugin")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string());
+        let target_plugin_name = p
+            .get("target_plugin_name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string());
+        let animated = p
+            .get("animated")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let wallpaper_targets: Vec<String> = p
+            .get("wallpaper_targets")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_lowercase()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let category = p.get("category").and_then(|v| v.as_str()).unwrap_or("Utility").to_string();
         let description = p.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let short_description = p
@@ -680,6 +753,11 @@ fn parse_marketplace_catalog_json(
             actions,
             rating,
             rating_count,
+            icon_scope,
+            target_plugin,
+            target_plugin_name,
+            animated,
+            wallpaper_targets,
         });
     }
     Some(MarketplaceCatalog {
@@ -744,6 +822,11 @@ fn bundled_fallback_catalog(img_cache_dir: &Path) -> MarketplaceCatalog {
             }],
             rating: None,
             rating_count: 0,
+            icon_scope: None,
+            target_plugin: None,
+            target_plugin_name: None,
+            animated: false,
+            wallpaper_targets: Vec::new(),
         },
         PluginInfo {
             id: "com_oparada_DiscordSC".into(),
@@ -776,6 +859,11 @@ fn bundled_fallback_catalog(img_cache_dir: &Path) -> MarketplaceCatalog {
             ],
             rating: None,
             rating_count: 0,
+            icon_scope: None,
+            target_plugin: None,
+            target_plugin_name: None,
+            animated: false,
+            wallpaper_targets: Vec::new(),
         },
         PluginInfo {
             id: "com_oparada_GoveeStreamController".into(),
@@ -808,6 +896,11 @@ fn bundled_fallback_catalog(img_cache_dir: &Path) -> MarketplaceCatalog {
             ],
             rating: None,
             rating_count: 0,
+            icon_scope: None,
+            target_plugin: None,
+            target_plugin_name: None,
+            animated: false,
+            wallpaper_targets: Vec::new(),
         },
         ],
         spotlight_ids: Vec::new(),
@@ -914,12 +1007,13 @@ fn prompt_uninstall_plugin_dialog(
     });
 }
 
-pub fn create_store_window(
+pub fn create_store_window_at_category(
     parent: &impl IsA<gtk::Window>,
     plugin_manager: Rc<RefCell<PluginManager>>,
     on_plugin_installed: Rc<dyn Fn()>,
     on_open_plugin_settings: Rc<dyn Fn(String, String)>,
     on_updates_changed: Option<Rc<dyn Fn(Vec<PluginUpdateSummary>)>>,
+    initial_category: Option<&'static str>,
 ) -> Window {
     let window = Window::builder()
         .title("Plugin Store")
@@ -1009,6 +1103,39 @@ pub fn create_store_window(
     search_entry.set_halign(gtk::Align::Center);
     search_entry.set_hexpand(false);
     main_content_box.append(&search_entry);
+
+    // Keyboard ergonomics: Escape navigates back -> clears search -> closes Store; Ctrl+F focuses search
+    {
+        let key_ctrl = gtk::EventControllerKey::new();
+        let win_k = window.clone();
+        let back_k = back_btn.clone();
+        let search_k = search_entry.clone();
+        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            if key == gtk::gdk::Key::Escape {
+                if back_k.is_visible() {
+                    back_k.emit_clicked();
+                    return glib::Propagation::Stop;
+                }
+                if !search_k.text().is_empty() {
+                    search_k.set_text("");
+                    return glib::Propagation::Stop;
+                }
+                win_k.close();
+                return glib::Propagation::Stop;
+            }
+            if mods.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+                && matches!(key, gtk::gdk::Key::f | gtk::gdk::Key::F)
+            {
+                if back_k.is_visible() {
+                    back_k.emit_clicked();
+                }
+                search_k.grab_focus();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(key_ctrl);
+    }
 
     let scrolled = ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
@@ -1461,6 +1588,46 @@ pub fn create_store_window(
                     },
                 ));
             }
+            for pack in AssetPackManager::list_icon_packs() {
+                let scope_lbl = match pack.scope {
+                    IconPackScope::Global => "Global Icon Pack".to_string(),
+                    IconPackScope::Plugin => format!(
+                        "Icon Theme for {}",
+                        pack.target_plugin_name
+                            .as_deref()
+                            .or(pack.target_plugin.as_deref())
+                            .unwrap_or("Plugin")
+                    ),
+                };
+                entries.push((
+                    pack.id.clone(),
+                    crate::core::plugin_manager::DiscoveredPlugin {
+                        id: pack.id,
+                        name: pack.name,
+                        author: pack.author,
+                        version: pack.version,
+                        description: format!("{scope_lbl} • {} icons", pack.icons.len()),
+                        path: pack.dir,
+                        actions: Vec::new(),
+                        is_native: false,
+                    },
+                ));
+            }
+            for pack in AssetPackManager::list_wallpaper_packs() {
+                entries.push((
+                    pack.id.clone(),
+                    crate::core::plugin_manager::DiscoveredPlugin {
+                        id: pack.id,
+                        name: pack.name,
+                        author: pack.author,
+                        version: pack.version,
+                        description: format!("Wallpaper Pack • {} wallpapers", pack.wallpapers.len()),
+                        path: pack.dir,
+                        actions: Vec::new(),
+                        is_native: false,
+                    },
+                ));
+            }
 
             if entries.is_empty() {
                 let empty_lbl = Label::new(Some("No custom plugins installed yet. Explore the store to install plugins."));
@@ -1554,14 +1721,23 @@ pub fn create_store_window(
                                 &pname_clone,
                                 move |delete_config| {
                                     {
-                                        let mut pm_mut = pm_do.borrow_mut();
-                                        if let Err(e) = pm_mut
-                                            .uninstall_plugin_with_options(&pid_do, delete_config)
-                                        {
-                                            tracing::error!(
-                                                "Failed to uninstall plugin '{}': {e}",
-                                                pid_do
-                                            );
+                                        if AssetPackManager::is_pack_installed(&pid_do) {
+                                            if let Err(e) = AssetPackManager::uninstall_pack(&pid_do) {
+                                                tracing::error!(
+                                                    "Failed to uninstall asset pack '{}': {e}",
+                                                    pid_do
+                                                );
+                                            }
+                                        } else {
+                                            let mut pm_mut = pm_do.borrow_mut();
+                                            if let Err(e) = pm_mut
+                                                .uninstall_plugin_with_options(&pid_do, delete_config)
+                                            {
+                                                tracing::error!(
+                                                    "Failed to uninstall plugin '{}': {e}",
+                                                    pid_do
+                                                );
+                                            }
                                         }
                                     }
 
@@ -1609,6 +1785,7 @@ pub fn create_store_window(
                             let refresh_cat_click = refresh_main_cat.clone();
                             let refresh_cta_click = refresh_det_cta.clone();
                             let self_cell_clone = self_cell.clone();
+                            let rt_up = cat_item.runtime.clone();
 
                             update_btn.connect_clicked(move |_| {
                                 btn_up_clone.set_label("Updating...");
@@ -1617,10 +1794,11 @@ pub fn create_store_window(
                                 let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
                                 let d_url = d_url_up.clone();
                                 let pid_dl = pid_up.clone();
+                                let rt_dl = rt_up.clone();
                                 let p_dir = pm_up.borrow().plugins_dir.clone();
 
                                 std::thread::spawn(move || {
-                                    let res = PluginManager::download_and_extract_plugin(&p_dir, &pid_dl, &d_url);
+                                    let res = download_and_install_catalog_item(&rt_dl, &p_dir, &pid_dl, &d_url);
                                     let _ = tx.send_blocking(res);
                                 });
 
@@ -1669,6 +1847,7 @@ pub fn create_store_window(
                             let refresh_cat_click = refresh_main_cat.clone();
                             let refresh_cta_click = refresh_det_cta.clone();
                             let self_cell_clone = self_cell.clone();
+                            let rt_up = cat_item.runtime.clone();
 
                             update_split.connect_clicked(move |_| {
                                 split_up_clone.set_label("Updating...");
@@ -1677,10 +1856,11 @@ pub fn create_store_window(
                                 let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
                                 let d_url = d_url_up.clone();
                                 let pid_dl = pid_up.clone();
+                                let rt_dl = rt_up.clone();
                                 let p_dir = pm_up.borrow().plugins_dir.clone();
 
                                 std::thread::spawn(move || {
-                                    let res = PluginManager::download_and_extract_plugin(&p_dir, &pid_dl, &d_url);
+                                    let res = download_and_install_catalog_item(&rt_dl, &p_dir, &pid_dl, &d_url);
                                     let _ = tx.send_blocking(res);
                                 });
 
@@ -1961,6 +2141,8 @@ pub fn create_store_window(
                 let runtime_hint = match plugin.runtime {
                     PluginRuntime::Ballista => "Native Ballista surface-aware actions",
                     PluginRuntime::StreamController => "StreamController compatibility actions",
+                    PluginRuntime::IconPack => "Visual icon pack assets for keys & dials",
+                    PluginRuntime::WallpaperPack => "Static & animated Stream Deck wallpapers",
                 };
                 hint_lbl.set_text(runtime_hint);
                 toggle_btn.set_visible(false);
@@ -2118,7 +2300,8 @@ pub fn create_store_window(
                 return;
             };
             let is_core_pack = is_protected_core_pack(&plugin.id);
-            let is_update = !is_core_pack && pm_action.borrow().plugins.contains_key(&plugin.id);
+            let is_update = !is_core_pack
+                && effective_installed_version(&pm_action.borrow(), &plugin.id).is_some();
             if is_update {
                 split_clone.set_label("Updating...");
                 split_clone.set_sensitive(false);
@@ -2142,10 +2325,11 @@ pub fn create_store_window(
             let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
             let d_url = plugin.download_url.clone().unwrap_or_default();
             let p_id = plugin.id.clone();
+            let rt_dl = plugin.runtime.clone();
             let p_dir = pm_action.borrow().plugins_dir.clone();
 
             std::thread::spawn(move || {
-                let res = PluginManager::download_and_extract_plugin(&p_dir, &p_id, &d_url);
+                let res = download_and_install_catalog_item(&rt_dl, &p_dir, &p_id, &d_url);
                 let _ = tx.send_blocking(res);
             });
 
@@ -2236,8 +2420,13 @@ pub fn create_store_window(
             let ref_list = ref_list_uninst.clone();
             let pid = plugin.id.clone();
 
+            let is_asset_pack = plugin.runtime.is_asset_pack();
             prompt_uninstall_plugin_dialog(&win_uninst, &plugin.name, move |delete_config| {
-                if let Err(e) = pm_do
+                if is_asset_pack || AssetPackManager::is_pack_installed(&pid) {
+                    if let Err(e) = AssetPackManager::uninstall_pack(&pid) {
+                        tracing::error!("Failed to uninstall asset pack '{}': {e}", pid);
+                    }
+                } else if let Err(e) = pm_do
                     .borrow_mut()
                     .uninstall_plugin_with_options(&pid, delete_config)
                 {
@@ -2337,6 +2526,83 @@ pub fn create_store_window(
                     runtime_badge.set_tooltip_text(Some(
                         "StreamController plugin running seamlessly via Ballista's built-in compatibility bridge",
                     ));
+                }
+                PluginRuntime::IconPack => {
+                    runtime_badge.add_css_class("store-runtime-ballista");
+                    if plugin.icon_scope.as_deref() == Some("plugin") {
+                        if plugin.target_plugin.as_deref() == Some("com_oparada_BallistaOBS") {
+                            let obs_sym_path = std::env::temp_dir().join("ballista-obs-symbolic.svg");
+                            let _ = std::fs::write(
+                                &obs_sym_path,
+                                include_bytes!("../../assets/icons/obs-symbolic.svg"),
+                            );
+                            let paintable = gtk::IconPaintable::for_file(
+                                &gio::File::for_path(&obs_sym_path),
+                                14,
+                                1,
+                            );
+                            runtime_ico.set_paintable(Some(&paintable));
+                        } else {
+                            runtime_ico.set_icon_name(Some("view-app-grid-symbolic"));
+                        }
+                        let target = plugin
+                            .target_plugin_name
+                            .as_deref()
+                            .or(plugin.target_plugin.as_deref())
+                            .unwrap_or("Plugin");
+                        runtime_lbl.set_text(&format!("For {target}"));
+                        runtime_sub.set_text(if plugin.animated {
+                            "Plugin-Exclusive · Animated Icons"
+                        } else {
+                            "Plugin-Exclusive Icon Theme"
+                        });
+                    } else {
+                        runtime_ico.set_icon_name(Some("view-app-grid-symbolic"));
+                        runtime_lbl.set_text("Global Icon Pack");
+                        runtime_sub.set_text(if plugin.animated {
+                            "Works on All Keys · Animated"
+                        } else {
+                            "Works on All Keys & Dials"
+                        });
+                    }
+                    runtime_badge.set_tooltip_text(Some(
+                        "Installable Ballista Icon Pack — browse in Appearance -> Choose Icon",
+                    ));
+                }
+                PluginRuntime::WallpaperPack => {
+                    runtime_badge.add_css_class("store-runtime-ballista");
+                    runtime_ico.set_icon_name(Some("image-x-generic-symbolic"));
+                    let is_touch_only = !plugin.wallpaper_targets.is_empty()
+                        && plugin.wallpaper_targets.iter().all(|t| t == "touch_strip");
+                    let is_keys_only = !plugin.wallpaper_targets.is_empty()
+                        && plugin.wallpaper_targets.iter().all(|t| t == "keys_only");
+                    if is_touch_only {
+                        runtime_lbl.set_text("Touch Strip Only");
+                        runtime_sub.set_text(if plugin.animated {
+                            "Stream Deck + Strip · Static & Animated"
+                        } else {
+                            "Stream Deck + Touch Strip Wallpaper Pack"
+                        });
+                    } else if is_keys_only {
+                        runtime_lbl.set_text("Key Grid Only");
+                        runtime_sub.set_text(if plugin.animated {
+                            "Key Grid · Static & Animated"
+                        } else {
+                            "HD Key Grid Wallpapers"
+                        });
+                    } else {
+                        runtime_lbl.set_text("Wallpaper Pack");
+                        runtime_sub.set_text(if plugin.animated {
+                            "Static & Animated Wallpapers"
+                        } else {
+                            "HD Stream Deck Wallpapers"
+                        });
+                    }
+                    runtime_badge.set_tooltip_text(Some(if is_touch_only {
+                        "Touch Strip-only Wallpaper Pack — select Touch Strip -> Browse Wallpaper"
+                    } else {
+                        "Installable Ballista Wallpaper Pack — apply in Page Settings -> Page Wallpaper"
+                    }));
                 }
             }
 
@@ -2647,6 +2913,29 @@ pub fn create_store_window(
     cat_header_box.append(&cat_page_sub);
     cat_content_box.append(&cat_header_box);
 
+    // Sub-filter pills shown specifically inside "Icons & Wallpapers"
+    let asset_filter_row = Box::new(Orientation::Horizontal, 8);
+    asset_filter_row.set_visible(false);
+    let active_asset_filter: Rc<Cell<&'static str>> = Rc::new(Cell::new("all"));
+    let filter_defs = [
+        ("all", "All"),
+        ("global_icons", "Global Icons"),
+        ("plugin_icons", "Plugin Icons"),
+        ("wallpapers", "Wallpapers"),
+    ];
+    let mut filter_btns: Vec<(&'static str, Button)> = Vec::new();
+    for (fid, flbl) in filter_defs {
+        let fb = Button::with_label(flbl);
+        fb.add_css_class("pill");
+        if fid == "all" {
+            fb.add_css_class("suggested-action");
+        }
+        asset_filter_row.append(&fb);
+        filter_btns.push((fid, fb));
+    }
+    let filter_btns_rc = Rc::new(filter_btns);
+    cat_content_box.append(&asset_filter_row);
+
     let cat_grid_cards = Grid::new();
     cat_grid_cards.set_column_spacing(12);
     cat_grid_cards.set_row_spacing(12);
@@ -2672,27 +2961,84 @@ pub fn create_store_window(
         let open_detail_cat = open_plugin_detail.clone();
         let last_page_cat = last_page.clone();
         let cur_cat_name = current_category_name.clone();
+        let asset_row_cat = asset_filter_row.clone();
+        let asset_filter_cat = active_asset_filter.clone();
+        let filter_btns_cat = filter_btns_rc.clone();
 
         Rc::new(move |selected_category: &'static str| {
+            let switched_cat = *cur_cat_name.borrow() != Some(selected_category);
+            if switched_cat {
+                asset_filter_cat.set("all");
+                for (fid, fb) in filter_btns_cat.iter() {
+                    if *fid == "all" {
+                        fb.add_css_class("suggested-action");
+                    } else {
+                        fb.remove_css_class("suggested-action");
+                    }
+                }
+            }
             *last_page_cat.borrow_mut() = "category";
             *cur_cat_name.borrow_mut() = Some(selected_category);
+            let is_assets_cat = selected_category == "Icons & Wallpapers";
+            asset_row_cat.set_visible(is_assets_cat);
             win_title_cat.set_title(Some(selected_category));
-            page_title_cat.set_text(&format!("{} Plugins", selected_category));
-            page_sub_cat.set_text(&format!("Browse and install extensions in the {} category", selected_category));
+            if is_assets_cat {
+                page_title_cat.set_text("Icons & Wallpapers");
+                page_sub_cat.set_text(
+                    "Download Global & Plugin-Exclusive Icon Themes and static or animated Wallpaper Packs",
+                );
+            } else {
+                page_title_cat.set_text(&format!("{} Plugins", selected_category));
+                page_sub_cat.set_text(&format!(
+                    "Browse and install extensions in the {} category",
+                    selected_category
+                ));
+            }
 
             // Clear previous grid items
             while let Some(child) = grid_cat.first_child() {
                 grid_cat.remove(&child);
             }
 
-            // Filter plugins matching this category
+            let cur_sub = asset_filter_cat.get();
+            // Filter plugins matching this category (+ optional asset sub-filter)
             let cat_b = catalog_copy.borrow();
-            let matching: Vec<&PluginInfo> = cat_b.iter()
-                .filter(|item| item.category.to_lowercase().contains(&selected_category.to_lowercase()))
+            let matching: Vec<&PluginInfo> = cat_b
+                .iter()
+                .filter(|item| {
+                    let cat_ok = item
+                        .category
+                        .to_lowercase()
+                        .contains(&selected_category.to_lowercase())
+                        || (is_assets_cat && item.runtime.is_asset_pack());
+                    if !cat_ok {
+                        return false;
+                    }
+                    if !is_assets_cat {
+                        return true;
+                    }
+                    match cur_sub {
+                        "global_icons" => {
+                            item.runtime == PluginRuntime::IconPack
+                                && item.icon_scope.as_deref() != Some("plugin")
+                        }
+                        "plugin_icons" => {
+                            item.runtime == PluginRuntime::IconPack
+                                && item.icon_scope.as_deref() == Some("plugin")
+                        }
+                        "wallpapers" => item.runtime == PluginRuntime::WallpaperPack,
+                        _ => true,
+                    }
+                })
                 .collect();
 
             if matching.is_empty() {
-                let empty_lbl = Label::new(Some("No plugins found in this category."));
+                let empty_msg = if is_assets_cat {
+                    "No packs found matching this filter yet."
+                } else {
+                    "No plugins found in this category."
+                };
+                let empty_lbl = Label::new(Some(empty_msg));
                 empty_lbl.add_css_class("dim-label");
                 empty_lbl.set_margin_top(20);
                 grid_cat.attach(&empty_lbl, 0, 0, 2, 1);
@@ -2718,6 +3064,24 @@ pub fn create_store_window(
             stack_cat.set_visible_child_name("category");
         })
     };
+
+    for (fid, fb) in filter_btns_rc.iter() {
+        let fid_c = *fid;
+        let active_f = active_asset_filter.clone();
+        let all_btns = filter_btns_rc.clone();
+        let open_cat_f = open_category_page.clone();
+        fb.connect_clicked(move |_| {
+            active_f.set(fid_c);
+            for (other_id, other_btn) in all_btns.iter() {
+                if *other_id == fid_c {
+                    other_btn.add_css_class("suggested-action");
+                } else {
+                    other_btn.remove_css_class("suggested-action");
+                }
+            }
+            open_cat_f("Icons & Wallpapers");
+        });
+    }
 
     // Connect Back Button
     let navigate_back: Rc<dyn Fn()> = {
@@ -2914,16 +3278,17 @@ pub fn create_store_window(
     cat_grid.set_hexpand(true);
 
     let categories_def = [
-        ("Utility", "tools-symbolic", 0, 0),
-        ("System", "preferences-system-symbolic", 1, 0),
-        ("Audio", "audio-volume-high-symbolic", 2, 0),
-        ("Streaming", "video-display-symbolic", 0, 1),
-        ("Productivity", "x-office-document-symbolic", 1, 1),
-        ("Developer", "utilities-terminal-symbolic", 2, 1),
+        ("Utility", "tools-symbolic", 0, 0, 1),
+        ("System", "preferences-system-symbolic", 1, 0, 1),
+        ("Audio", "audio-volume-high-symbolic", 2, 0, 1),
+        ("Streaming", "video-display-symbolic", 0, 1, 1),
+        ("Productivity", "x-office-document-symbolic", 1, 1, 1),
+        ("Developer", "utilities-terminal-symbolic", 2, 1, 1),
+        ("Icons & Wallpapers", "applications-graphics-symbolic", 0, 2, 3),
     ];
 
     let mut cat_buttons = Vec::new();
-    for (cat_name, icon_name, col, row) in categories_def {
+    for (cat_name, icon_name, col, row, span) in categories_def {
         let btn = Button::new();
         btn.add_css_class("store-category-tile");
 
@@ -2940,7 +3305,7 @@ pub fn create_store_window(
         tile_box.append(&label);
         btn.set_child(Some(&tile_box));
 
-        cat_grid.attach(&btn, col, row, 1, 1);
+        cat_grid.attach(&btn, col, row, span, 1);
         cat_buttons.push((cat_name, btn));
     }
     center_content_box.append(&cat_grid);
@@ -3196,7 +3561,11 @@ pub fn create_store_window(
     stack.add_named(&detail_page_box, Some("detail"));
     stack.add_named(&installed_page_box, Some("installed"));
     stack.add_named(&category_page_box, Some("category"));
-    stack.set_visible_child_name("main");
+    if let Some(init_cat) = initial_category {
+        open_category_page(init_cat);
+    } else {
+        stack.set_visible_child_name("main");
+    }
 
     toolbar_view.set_content(Some(&stack));
     window.set_content(Some(&toolbar_view));
@@ -4133,6 +4502,7 @@ fn create_catalog_card(
             let pbar_clone = pbar.clone();
             let d_url_up = item.download_url.clone().unwrap_or_default();
             let pid_up = item.id.clone();
+            let rt_up = item.runtime.clone();
 
             btn.connect_clicked(move |_| {
                 btn_clone.set_label("Updating...");
@@ -4152,10 +4522,11 @@ fn create_catalog_card(
                 let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
                 let d_url = d_url_up.clone();
                 let p_id = pid_up.clone();
+                let rt_dl = rt_up.clone();
                 let p_dir = pm_update.borrow().plugins_dir.clone();
 
                 std::thread::spawn(move || {
-                    let res = PluginManager::download_and_extract_plugin(&p_dir, &p_id, &d_url);
+                    let res = download_and_install_catalog_item(&rt_dl, &p_dir, &p_id, &d_url);
                     let _ = tx.send_blocking(res);
                 });
 
@@ -4206,6 +4577,7 @@ fn create_catalog_card(
         let on_ref_hdr = on_refresh_header.clone();
         let download_url = item.download_url.clone();
         let plugin_id = item.id.clone();
+        let item_runtime = item.runtime.clone();
 
         btn.connect_clicked(move |_| {
             btn_clone.set_label("Downloading...");
@@ -4225,10 +4597,11 @@ fn create_catalog_card(
             let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
             let d_url = download_url.clone().unwrap_or_default();
             let p_id = plugin_id.clone();
+            let rt_dl = item_runtime.clone();
             let p_dir = pm_inner.borrow().plugins_dir.clone();
 
             std::thread::spawn(move || {
-                let res = PluginManager::download_and_extract_plugin(&p_dir, &p_id, &d_url);
+                let res = download_and_install_catalog_item(&rt_dl, &p_dir, &p_id, &d_url);
                 let _ = tx.send_blocking(res);
             });
 
@@ -4276,10 +4649,30 @@ fn create_catalog_card(
     meta_row.set_margin_bottom(10);
 
     let (rt_txt, rt_css) = match item.runtime {
-        PluginRuntime::Ballista => ("Ballista Native", "store-card-runtime-ballista"),
-        PluginRuntime::StreamController => ("StreamController", "store-card-runtime-sc"),
+        PluginRuntime::Ballista => ("Ballista Native".to_string(), "store-card-runtime-ballista"),
+        PluginRuntime::StreamController => ("StreamController".to_string(), "store-card-runtime-sc"),
+        PluginRuntime::IconPack => {
+            if item.icon_scope.as_deref() == Some("plugin") {
+                let target = item
+                    .target_plugin_name
+                    .as_deref()
+                    .or(item.target_plugin.as_deref())
+                    .unwrap_or("Plugin");
+                (format!("For {target}"), "store-card-runtime-ballista")
+            } else {
+                ("Global Icons".to_string(), "store-card-runtime-ballista")
+            }
+        }
+        PluginRuntime::WallpaperPack => {
+            let lbl = if item.animated {
+                "Animated Wallpapers"
+            } else {
+                "Wallpaper Pack"
+            };
+            (lbl.to_string(), "store-card-runtime-ballista")
+        }
     };
-    let rt_badge = Label::new(Some(rt_txt));
+    let rt_badge = Label::new(Some(&rt_txt));
     rt_badge.add_css_class(rt_css);
     rt_badge.set_valign(gtk::Align::Center);
     meta_row.append(&rt_badge);
@@ -4337,6 +4730,11 @@ mod tests {
             actions: Vec::new(),
             rating: None,
             rating_count: 0,
+            icon_scope: None,
+            target_plugin: None,
+            target_plugin_name: None,
+            animated: false,
+            wallpaper_targets: Vec::new(),
         }
     }
 

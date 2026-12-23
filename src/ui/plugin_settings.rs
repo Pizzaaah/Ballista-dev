@@ -15,10 +15,33 @@ use std::rc::Rc;
 pub type ActivePluginSettingsRegistry =
     Rc<RefCell<Option<(String, std::boxed::Box<dyn Fn(&[BridgeConfigRow])>)>>>;
 
+pub type NativeStepRowChangedCb = Rc<
+    dyn Fn(
+        usize,
+        Option<usize>,
+        Option<bool>,
+        Option<String>,
+        Option<String>,
+        Option<f64>,
+    ),
+>;
+
+pub type NativeStepButtonClickedCb = Rc<dyn Fn(usize)>;
+
 #[derive(Clone)]
 enum SettingsDialogTarget {
-    PluginGlobal { plugin_id: String },
-    ActionSlot { virtual_slot: String },
+    PluginGlobal {
+        plugin_id: String,
+    },
+    ActionSlot {
+        virtual_slot: String,
+    },
+    NativeActionSlot {
+        virtual_slot: String,
+        initial_rows: Vec<BridgeConfigRow>,
+        on_row_changed: NativeStepRowChangedCb,
+        on_button_clicked: NativeStepButtonClickedCb,
+    },
 }
 
 enum HostSettingsRow {
@@ -101,6 +124,40 @@ pub fn open_action_step_settings_dialog(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn open_native_action_step_settings_dialog(
+    parent: &impl IsA<gtk::Window>,
+    virtual_slot: &str,
+    plugin_name: &str,
+    action_name: &str,
+    initial_rows: Vec<BridgeConfigRow>,
+    on_row_changed: NativeStepRowChangedCb,
+    on_button_clicked: NativeStepButtonClickedCb,
+    plugin_manager: Rc<RefCell<PluginManager>>,
+    active_dialog_cb: ActivePluginSettingsRegistry,
+) {
+    let title = if plugin_name.is_empty() {
+        format!("{action_name} Settings")
+    } else {
+        format!("{plugin_name}: {action_name}")
+    };
+    open_live_settings_dialog(
+        parent,
+        SettingsDialogTarget::NativeActionSlot {
+            virtual_slot: virtual_slot.to_string(),
+            initial_rows,
+            on_row_changed,
+            on_button_clicked,
+        },
+        &title,
+        action_name,
+        "Changes save automatically to this Multi-Action step",
+        "This action does not expose any configurable settings.",
+        plugin_manager,
+        active_dialog_cb,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn open_live_settings_dialog(
     parent: &impl IsA<gtk::Window>,
     target: SettingsDialogTarget,
@@ -121,6 +178,20 @@ fn open_live_settings_dialog(
 
     window.add_css_class("ballista-modal");
     window.add_css_class("ballista-midnight-window");
+
+    // Allow Escape key to dismiss settings modals cleanly
+    {
+        let key_ctrl = gtk::EventControllerKey::new();
+        let win_esc = window.clone();
+        key_ctrl.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape {
+                win_esc.close();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(key_ctrl);
+    }
 
     let toolbar_view = ToolbarView::new();
 
@@ -165,7 +236,8 @@ fn open_live_settings_dialog(
 
     let registry_key = match &target {
         SettingsDialogTarget::PluginGlobal { plugin_id } => plugin_id.clone(),
-        SettingsDialogTarget::ActionSlot { virtual_slot } => virtual_slot.clone(),
+        SettingsDialogTarget::ActionSlot { virtual_slot }
+        | SettingsDialogTarget::NativeActionSlot { virtual_slot, .. } => virtual_slot.clone(),
     };
     let target_render = target.clone();
     let group_title_str = group_title.to_string();
@@ -203,6 +275,9 @@ fn open_live_settings_dialog(
                         value,
                     );
                 }
+                SettingsDialogTarget::NativeActionSlot { on_row_changed, .. } => {
+                    on_row_changed(row_idx, selected, active, text, color, value);
+                }
             }
         },
     );
@@ -215,6 +290,11 @@ fn open_live_settings_dialog(
                 }
                 SettingsDialogTarget::ActionSlot { virtual_slot } => {
                     pm.borrow().bridge.trigger_action_config_button(virtual_slot, row_idx);
+                }
+                SettingsDialogTarget::NativeActionSlot {
+                    on_button_clicked, ..
+                } => {
+                    on_button_clicked(row_idx);
                 }
             }
         },
@@ -667,6 +747,9 @@ fn open_live_settings_dialog(
                 render_rows(&cached);
             }
             plugin_manager.borrow().bridge.get_action_config_rows(virtual_slot);
+        }
+        SettingsDialogTarget::NativeActionSlot { initial_rows, .. } => {
+            render_rows(initial_rows);
         }
     }
 

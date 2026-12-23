@@ -4,7 +4,7 @@ use crate::native_sdk::plugin::{
 };
 use crate::plugins::ballista_core::system_metrics::{draw_cairo_text, draw_pill, parse_hex};
 use serde_json::json;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const TIMER_MODES: &[&str] = &["Countdown Timer", "Pomodoro (Focus / Break)"];
@@ -269,6 +269,9 @@ impl BallistaAction for TimerDialAction {
                         std::thread::spawn(move || {
                             let _ = Command::new("notify-send")
                                 .args(["-a", "Ballista", "Ballista Timer", msg])
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
                                 .status();
                         });
                     }

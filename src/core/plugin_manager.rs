@@ -1084,11 +1084,6 @@ impl PluginManager {
         Ok(removed)
     }
 
-    #[allow(dead_code)]
-    pub fn uninstall_plugin(&mut self, plugin_id: &str) -> Result<(), String> {
-        self.uninstall_plugin_with_options(plugin_id, false)
-    }
-
     pub fn uninstall_plugin_with_options(
         &mut self,
         plugin_id: &str,

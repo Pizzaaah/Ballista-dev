@@ -358,7 +358,7 @@ fn lerp_rgb(a: (f64, f64, f64), b: (f64, f64, f64), t: f64) -> (f64, f64, f64) {
 fn vu_rgb(frac: f64) -> (f64, f64, f64) {
     let green = (61.0 / 255.0, 179.0 / 255.0, 86.0 / 255.0);
     let yellow = (238.0 / 255.0, 206.0 / 255.0, 28.0 / 255.0);
-    let red = (255.0 / 255.0, 50.0 / 255.0, 18.0 / 255.0);
+    let red = (1.0, 50.0 / 255.0, 18.0 / 255.0);
     if frac < 0.65 {
         green
     } else if frac < 0.85 {
@@ -788,7 +788,7 @@ fn render_dial_dx(cr: &cairo::Context, w: f64, h: f64, p: &DialVisualParams<'_>)
         max_title_w,
         true,
         pango::Alignment::Left,
-        (245.0 / 255.0, 247.0 / 255.0, 255.0 / 255.0, 1.0),
+        (245.0 / 255.0, 247.0 / 255.0, 1.0, 1.0),
     );
     let sub = p.flash_text.unwrap_or(p.subtitle);
     if !sub.is_empty() {
@@ -1029,7 +1029,7 @@ fn render_dial_slider(cr: &cairo::Context, w: f64, h: f64, p: &DialVisualParams<
         max_title_w,
         true,
         pango::Alignment::Left,
-        (245.0 / 255.0, 247.0 / 255.0, 255.0 / 255.0, 1.0),
+        (245.0 / 255.0, 247.0 / 255.0, 1.0, 1.0),
     );
     let sub = p.flash_text.unwrap_or(p.subtitle);
     if !sub.is_empty() {

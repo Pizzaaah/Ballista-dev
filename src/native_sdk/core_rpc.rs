@@ -200,9 +200,88 @@ impl Drop for RpcTransport {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct CoreRpcRequestEnvelope<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    req_id: Option<u64>,
+    #[serde(flatten)]
+    body: &'a CoreRpcRequest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CoreRpcResponseEnvelope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    req_id: Option<u64>,
+    #[serde(flatten)]
+    body: CoreRpcResponse,
+}
+
+#[derive(Debug)]
+enum RpcReadError {
+    Eof,
+    Io(std::io::Error),
+    Desync(String),
+}
+
+/// Reads responses from `ballista-core` until `expected_req_id` matches (or a legacy
+/// server without `req_id` responds). Skips stray non-JSON stdout lines and stale
+/// out-of-order responses so a single unexpected stdout line can never permanently
+/// shift subsequent slots' frames or settings.
+fn read_correlated_response<R: BufRead>(
+    reader: &mut R,
+    expected_req_id: u64,
+) -> Result<CoreRpcResponse, RpcReadError> {
+    const MAX_SKIPPED_LINES: usize = 32;
+    let mut skipped = 0usize;
+    let mut resp_line = String::new();
+
+    loop {
+        resp_line.clear();
+        match reader.read_line(&mut resp_line) {
+            Ok(0) => return Err(RpcReadError::Eof),
+            Err(e) => return Err(RpcReadError::Io(e)),
+            Ok(_) => {
+                let trimmed = resp_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<CoreRpcResponseEnvelope>(trimmed) {
+                    Ok(env) => match env.req_id {
+                        Some(id) if id == expected_req_id => return Ok(env.body),
+                        None => return Ok(env.body),
+                        Some(id) if id < expected_req_id => {
+                            tracing::warn!(
+                                "Skipping stale ballista-core response req_id={id} (expected {expected_req_id})"
+                            );
+                        }
+                        Some(id) => {
+                            return Err(RpcReadError::Desync(format!(
+                                "ballista-core response req_id={id} ahead of expected {expected_req_id}"
+                            )));
+                        }
+                    },
+                    Err(e) => {
+                        let preview: String = trimmed.chars().take(160).collect();
+                        tracing::warn!(
+                            "Skipping non-RPC line on ballista-core stdout ({e}): {preview:?}"
+                        );
+                    }
+                }
+                skipped += 1;
+                if skipped >= MAX_SKIPPED_LINES {
+                    return Err(RpcReadError::Desync(format!(
+                        "Exceeded {MAX_SKIPPED_LINES} skipped lines waiting for ballista-core req_id={expected_req_id}"
+                    )));
+                }
+            }
+        }
+    }
+}
+
 struct ExternalCoreClient {
     transport: Mutex<RpcTransport>,
     next_slot_id: AtomicU64,
+    next_req_id: AtomicU64,
 }
 
 impl ExternalCoreClient {
@@ -211,7 +290,7 @@ impl ExternalCoreClient {
         cmd.arg("--rpc")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
 
         // Ensure child terminates cleanly if Ballista exits unexpectedly
         unsafe {
@@ -232,6 +311,26 @@ impl ExternalCoreClient {
             .stdout
             .take()
             .ok_or_else(|| "Missing child stdout".to_string())?;
+        if let Some(stderr) = child.stderr.take() {
+            let _ = std::thread::Builder::new()
+                .name("ballista-core-stderr".into())
+                .spawn(move || {
+                    let mut reader = BufReader::new(stderr);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let trimmed = line.trim_end();
+                                if !trimmed.is_empty() {
+                                    tracing::info!("[ballista-core] {trimmed}");
+                                }
+                            }
+                        }
+                    }
+                });
+        }
 
         Ok(Arc::new(Self {
             transport: Mutex::new(RpcTransport {
@@ -241,6 +340,7 @@ impl ExternalCoreClient {
                 dead: false,
             }),
             next_slot_id: AtomicU64::new(1),
+            next_req_id: AtomicU64::new(1),
         }))
     }
 
@@ -253,22 +353,29 @@ impl ExternalCoreClient {
         if t.dead {
             return Err("External ballista-core process has exited".to_string());
         }
-        let line = serde_json::to_string(req).map_err(|e| format!("Serialize RPC error: {e}"))?;
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let env = CoreRpcRequestEnvelope {
+            req_id: Some(req_id),
+            body: req,
+        };
+        let line = serde_json::to_string(&env).map_err(|e| format!("Serialize RPC error: {e}"))?;
         if let Err(e) = writeln!(t.stdin, "{line}").and_then(|_| t.stdin.flush()) {
             t.dead = true;
             return Err(format!("Write to ballista-core failed: {e}"));
         }
-        let mut resp_line = String::new();
-        match t.stdout.read_line(&mut resp_line) {
-            Ok(0) => {
+        match read_correlated_response(&mut t.stdout, req_id) {
+            Ok(resp) => Ok(resp),
+            Err(RpcReadError::Eof) => {
                 t.dead = true;
                 Err("ballista-core closed stdout unexpectedly".to_string())
             }
-            Ok(_) => serde_json::from_str::<CoreRpcResponse>(resp_line.trim())
-                .map_err(|e| format!("Malformed ballista-core response: {e}")),
-            Err(e) => {
+            Err(RpcReadError::Io(e)) => {
                 t.dead = true;
                 Err(format!("Read from ballista-core failed: {e}"))
+            }
+            Err(RpcReadError::Desync(msg)) => {
+                tracing::error!("{msg}");
+                Err(msg)
             }
         }
     }
@@ -339,9 +446,19 @@ impl BallistaPlugin for ExternalCorePlugin {
                 slot_id,
                 tick_interval: tick_interval_ms.map(Duration::from_millis),
                 frame_cache: Mutex::new(HashMap::new()),
-                dirty: Mutex::new(true),
+                visual_gen: AtomicU64::new(1),
             })),
-            _ => None,
+            Ok(CoreRpcResponse::SlotCreated { ok: false, .. }) => None,
+            Ok(other) => {
+                tracing::warn!(
+                    "ballista-core create_action('{action_id}') returned unexpected response: {other:?}"
+                );
+                None
+            }
+            Err(e) => {
+                tracing::warn!("ballista-core create_action('{action_id}') RPC failed: {e}");
+                None
+            }
         }
     }
 }
@@ -350,8 +467,11 @@ struct ExternalCoreAction {
     client: Arc<ExternalCoreClient>,
     slot_id: u64,
     tick_interval: Option<Duration>,
-    frame_cache: Mutex<HashMap<(i32, i32, SlotSurface), (bool, Option<Vec<u8>>)>>,
-    dirty: Mutex<bool>,
+    /// Per-size cached render entry `(visual_gen, painted, argb32_bytes)` so UI and HW
+    /// resolutions each re-render strictly once per visual update and retain fallback
+    /// bitmaps across transient RPC errors.
+    frame_cache: Mutex<HashMap<(i32, i32, SlotSurface), (u64, bool, Option<Vec<u8>>)>>,
+    visual_gen: AtomicU64,
 }
 
 impl Drop for ExternalCoreAction {
@@ -399,34 +519,52 @@ impl ExternalCoreAction {
             settings: ctx.settings.clone(),
             ctx: Self::deck_ctx_from_action(ctx),
         };
-        if let Ok(CoreRpcResponse::Dispatched {
-            settings,
-            commands,
-            tick_interval_ms,
-        }) = self.client.call(&req)
-        {
-            let settings_changed = *ctx.settings != settings;
-            *ctx.settings = settings;
-            self.tick_interval = tick_interval_ms.map(Duration::from_millis);
-            let mut marked_dirty = settings_changed && is_interaction;
-            for cmd in commands {
-                if matches!(
-                    cmd,
-                    HostCommand::DirtyVisual
-                        | HostCommand::SetTitle(_)
-                        | HostCommand::SetAutoTitle(_)
-                        | HostCommand::SetAutoLabels { .. }
-                        | HostCommand::SetLabel { .. }
-                        | HostCommand::SetMedia { .. }
-                        | HostCommand::SetBackgroundColor(_)
-                ) {
-                    marked_dirty = true;
+        match self.client.call(&req) {
+            Ok(CoreRpcResponse::Dispatched {
+                settings,
+                commands,
+                tick_interval_ms,
+            }) => {
+                let settings_changed = *ctx.settings != settings;
+                *ctx.settings = settings;
+                self.tick_interval = tick_interval_ms.map(Duration::from_millis);
+                let mut marked_dirty = settings_changed && is_interaction;
+                for cmd in commands {
+                    if matches!(
+                        cmd,
+                        HostCommand::DirtyVisual
+                            | HostCommand::SetTitle(_)
+                            | HostCommand::SetAutoTitle(_)
+                            | HostCommand::SetAutoLabels { .. }
+                            | HostCommand::SetLabel { .. }
+                            | HostCommand::SetMedia { .. }
+                            | HostCommand::SetBackgroundColor(_)
+                    ) {
+                        marked_dirty = true;
+                    }
+                    ctx.push(cmd);
                 }
-                ctx.push(cmd);
+                if marked_dirty {
+                    self.visual_gen.fetch_add(1, Ordering::AcqRel);
+                }
             }
-            if marked_dirty {
-                *self.dirty.lock().unwrap() = true;
-                self.frame_cache.lock().unwrap().clear();
+            Ok(CoreRpcResponse::Error { message }) => {
+                tracing::warn!(
+                    "ballista-core dispatch error for slot {}: {message}",
+                    self.slot_id
+                );
+            }
+            Ok(other) => {
+                tracing::warn!(
+                    "ballista-core dispatch for slot {} received unexpected response: {other:?}",
+                    self.slot_id
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "ballista-core dispatch RPC failed for slot {}: {e}",
+                    self.slot_id
+                );
             }
         }
     }
@@ -466,7 +604,7 @@ impl ExternalCoreAction {
 
 impl BallistaAction for ExternalCoreAction {
     fn on_load(&mut self, ctx: &mut ActionContext) {
-        *self.dirty.lock().unwrap() = true;
+        self.visual_gen.fetch_add(1, Ordering::AcqRel);
         self.frame_cache.lock().unwrap().clear();
         self.dispatch(ctx, CoreSlotEvent::Load);
     }
@@ -540,10 +678,22 @@ impl BallistaAction for ExternalCoreAction {
             settings: ctx.settings.clone(),
             ctx: Self::deck_ctx_from_config(ctx),
         };
-        if let Ok(CoreRpcResponse::ConfigRows { rows }) = self.client.call(&req) {
-            rows
-        } else {
-            Vec::new()
+        match self.client.call(&req) {
+            Ok(CoreRpcResponse::ConfigRows { rows }) => rows,
+            Ok(other) => {
+                tracing::warn!(
+                    "ballista-core config_rows for slot {} received unexpected response: {other:?}",
+                    self.slot_id
+                );
+                Vec::new()
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "ballista-core config_rows RPC failed for slot {}: {e}",
+                    self.slot_id
+                );
+                Vec::new()
+            }
         }
     }
 
@@ -574,10 +724,12 @@ impl BallistaAction for ExternalCoreAction {
         let iw = (w.round() as i32).clamp(16, 1600);
         let ih = (h.round() as i32).clamp(16, 1600);
         let cache_key = (iw, ih, surface);
+        let cur_gen = self.visual_gen.load(Ordering::Acquire);
 
-        let is_dirty = *self.dirty.lock().unwrap();
-        if !is_dirty {
-            if let Some((painted, bytes_opt)) = self.frame_cache.lock().unwrap().get(&cache_key) {
+        if let Some((cached_gen, painted, bytes_opt)) =
+            self.frame_cache.lock().unwrap().get(&cache_key)
+        {
+            if *cached_gen == cur_gen {
                 if !*painted {
                     return false;
                 }
@@ -593,29 +745,45 @@ impl BallistaAction for ExternalCoreAction {
             height: ih,
             surface,
         };
-        if let Ok(CoreRpcResponse::Rendered {
-            painted,
-            width,
-            height,
-            argb32_b64,
-        }) = self.client.call(&req)
-        {
-            *self.dirty.lock().unwrap() = false;
-            if !painted {
-                self.frame_cache
-                    .lock()
-                    .unwrap()
-                    .insert(cache_key, (false, None));
-                return false;
+        match self.client.call(&req) {
+            Ok(CoreRpcResponse::Rendered {
+                painted,
+                width,
+                height,
+                argb32_b64,
+            }) => {
+                if !painted {
+                    self.frame_cache
+                        .lock()
+                        .unwrap()
+                        .insert(cache_key, (cur_gen, false, None));
+                    return false;
+                }
+                if let Some(bytes) = decode_b64(&argb32_b64) {
+                    let ok = Self::blit_argb32(cr, w, h, width, height, &bytes);
+                    self.frame_cache
+                        .lock()
+                        .unwrap()
+                        .insert((width, height, surface), (cur_gen, true, Some(bytes)));
+                    return ok;
+                }
             }
-            if let Some(bytes) = decode_b64(&argb32_b64) {
-                let ok = Self::blit_argb32(cr, w, h, width, height, &bytes);
-                self.frame_cache
-                    .lock()
-                    .unwrap()
-                    .insert((width, height, surface), (true, Some(bytes)));
-                return ok;
+            Ok(other) => {
+                tracing::warn!(
+                    "ballista-core render for slot {} received unexpected response: {other:?}",
+                    self.slot_id
+                );
             }
+            Err(e) => {
+                tracing::warn!(
+                    "ballista-core render RPC failed for slot {}: {e}",
+                    self.slot_id
+                );
+            }
+        }
+        // Fallback to last known valid bitmap on transient RPC failure rather than blanking the key
+        if let Some((_, true, Some(bytes))) = self.frame_cache.lock().unwrap().get(&cache_key) {
+            return Self::blit_argb32(cr, w, h, iw, ih, bytes);
         }
         false
     }
@@ -687,6 +855,32 @@ mod tests {
     }
 
     #[test]
+    fn correlated_reader_skips_stray_stdout_and_stale_req_ids() {
+        let stream = concat!(
+            "Switched to audio layer 2\n",
+            "{\"req_id\":4,\"op\":\"ack\"}\n",
+            "random debug print from child\n",
+            "{\"req_id\":5,\"op\":\"rendered\",\"painted\":false,\"width\":96,\"height\":96,\"argb32_b64\":\"\"}\n",
+            "{\"op\":\"ack\"}\n"
+        );
+        let mut cursor = std::io::Cursor::new(stream.as_bytes());
+        let resp = read_correlated_response(&mut cursor, 5).expect("should resync to req_id 5");
+        assert!(matches!(
+            resp,
+            CoreRpcResponse::Rendered {
+                painted: false,
+                width: 96,
+                height: 96,
+                ..
+            }
+        ));
+
+        // Legacy server response without req_id remains accepted for backward compatibility
+        let legacy = read_correlated_response(&mut cursor, 6).expect("should accept legacy Ack");
+        assert!(matches!(legacy, CoreRpcResponse::Ack));
+    }
+
+    #[test]
     fn rpc_protocol_roundtrips_with_sibling_ballista_core_binary_when_present() {
         let bin = PathBuf::from("../Ballista-Core/target/release/ballista-core");
         if !bin.is_file() {
@@ -735,5 +929,35 @@ mod tests {
         assert!(act.render_visual_for_surface(&cr, 200.0, 100.0, SlotSurface::Dial));
         // Second call hits the frame cache cleanly
         assert!(act.render_visual_for_surface(&cr, 200.0, 100.0, SlotSurface::Dial));
+
+        // Regression test: triggering Run Command with stdout-producing shell output must NEVER
+        // corrupt or desynchronize subsequent RPC calls across other slots (Clock, System Metrics).
+        let mut run_act = ext
+            .create_action("ballista.run_command")
+            .expect("create run_command via RPC");
+        let mut run_settings = HashMap::new();
+        run_settings.insert(
+            "command".into(),
+            serde_json::json!("echo STRAY_STDOUT_1; echo STRAY_STDOUT_2"),
+        );
+        {
+            let mut ctx = ActionContext::new("key_9", &mut run_settings, &profiles, "Default", 0, 1, 80);
+            run_act.on_load(&mut ctx);
+            run_act.on_key_down(&mut ctx);
+        }
+        std::thread::sleep(Duration::from_millis(120));
+
+        let mut clock_act = ext
+            .create_action("ballista.clock")
+            .expect("create clock via RPC after run_command");
+        let mut clock_settings = HashMap::new();
+        {
+            let mut ctx = ActionContext::new("key_1", &mut clock_settings, &profiles, "Default", 0, 1, 80);
+            clock_act.on_load(&mut ctx);
+            clock_act.on_tick(&mut ctx);
+        }
+        let key_surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 96, 96).unwrap();
+        let key_cr = cairo::Context::new(&key_surf).unwrap();
+        assert!(clock_act.render_visual_for_surface(&key_cr, 96.0, 96.0, SlotSurface::Key));
     }
 }

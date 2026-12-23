@@ -1,5 +1,24 @@
 # Changelogs
 
+## 0.5.0
+- **Pre-Built Binary Updater & Automated CI Builds** (contribution by `@Pizzaaah`):
+  - Added automated `x86_64` and `aarch64` Linux release binary builds (`ubuntu-24.04` / `ubuntu-24.04-arm`) to the `dist` updater workflow alongside `source.zip`.
+  - Updated both the in-app GUI updater (`src/ui/updater.rs`) and CLI `updater.sh` to download and strictly SHA256-verify pre-built binaries first, run an `LC_ALL=C ldd -r` runtime library & GLIBC compatibility check, and fall back seamlessly to compiling from source on older distros or unsupported architectures.
+- **Icon Packs, Plugin-Exclusive Icon Themes & Wallpapers in Ballista Store**:
+  - Added full `pack.json` asset pack management (`AssetPackManager`) and a dedicated Asset Picker for installing, browsing, previewing, and applying Global Icon Packs, Plugin-Exclusive Icon Themes (synced live to native plugins and Plugin Settings), and static/animated Deck & Touch Strip Wallpaper Packs.
+- **Native `Clock` Inside `Multi-Action`**:
+  - Enabled embedding built-in `Clock` steps inside `Multi-Action` buttons with full virtual-slot settings editing and live rendered icon mirroring on both the Ballista canvas and physical Stream Deck hardware.
+- **Hardened `Ballista Core` RPC Transport & Zero-Blanking Render Cache**:
+  - Added monotonic `req_id` correlation, stray-stdout/stale-response resync, `ballista-core` stderr capture into `ballista.log`, and per-resolution `visual_gen` frame caching with fallback bitmaps — fixing disappearing or swapped action icons across UI and hardware.
+  - Explicitly nullified stdio on detached subprocess spawns in `Run Command`, `Launcher`, `Hotkey & Text`, and `Timer` actions.
+- **Elgato Light Strip Pro & `Key Lights` Power-Off Fix**:
+  - Switched `Turn Off` / `Toggle` commands to minimal `{"on": 0}` / `{"on": 1}` `PUT /elgato/lights` payloads (and partial brightness/temperature updates) so Elgato Light Strip Pro turns off reliably and preserves active RGB colors and JavaScript scenes on turn-on.
+  - Hardened boolean `"on"` and scene state parsing and added diagnostic HTTP/poll warning logs.
+- **Cross-Page Live-Frame & Native Bridge Ownership Isolation**:
+  - Scoped `HIDDEN_LIVE_FRAMES` per device and action UUID and enforced slot-ownership filtering on native plugin bridge events so page and folder transitions never leak stale frames across slots.
+- **Arch Linux `install.sh` Rustup Fix & General Polish**:
+  - Automatically runs `rustup default stable` in `install.sh` when distro `rustup` shims are present without an active toolchain, alongside UI, performance, and dead-code improvements.
+
 ## 0.4.3
 - **Hardware Touchscreen Persistence for Live `SetFrame` Dials**:
   - Updated `render_touchscreen_jpeg_for_dev` to composite cached live `SetFrame` dial cards (`dial_live_frames`) onto the physical Stream Deck + / + XL touchscreen strip across full-strip syncs, page switches, and setting edits — preventing live native plugin dials (such as Govee, Music Assistant, OBS Studio, and Ballista Core) from being wiped blank on physical hardware.

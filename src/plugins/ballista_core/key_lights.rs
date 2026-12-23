@@ -103,10 +103,24 @@ impl Default for LightRuntimeState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LightCommandPayload {
     pub on: bool,
-    pub brightness: u8,
+    pub brightness: Option<u8>,
     pub temperature_mired: Option<u32>,
     pub hue: Option<f64>,
     pub saturation: Option<f64>,
+}
+
+impl LightCommandPayload {
+    /// Pure power command (`{"on": 1}` or `{"on": 0}`) that preserves brightness,
+    /// color, and active Light Strip Pro JavaScript scenes without clobbering them.
+    pub fn power(on: bool) -> Self {
+        Self {
+            on,
+            brightness: None,
+            temperature_mired: None,
+            hue: None,
+            saturation: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -411,21 +425,25 @@ pub fn parse_lights_state_json(body: &str) -> Result<(LightRuntimeState, bool), 
         .and_then(|arr| arr.first())
         .ok_or_else(|| "Missing lights[0] entry in response".to_string())?;
 
-    let on = first.get("on").and_then(|v| v.as_u64()).unwrap_or(0) != 0;
+    let on = first
+        .get("on")
+        .and_then(|v| v.as_u64().map(|n| n != 0).or_else(|| v.as_bool()))
+        .unwrap_or(false);
     let brightness = first
         .get("brightness")
-        .and_then(|v| v.as_u64())
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round() as u64)))
         .map(|b| (b as u8).clamp(0, MAX_BRIGHTNESS))
         .unwrap_or(50);
     let temp = first
         .get("temperature")
-        .and_then(|v| v.as_u64())
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round() as u64)))
         .filter(|&t| t > 0)
         .map(|t| (t as u32).clamp(MIN_MIRED, MAX_MIRED))
         .unwrap_or_else(|| kelvin_to_mired(4500));
     let hue = first.get("hue").and_then(|v| v.as_f64());
     let saturation = first.get("saturation").and_then(|v| v.as_f64());
-    let supports_color = hue.is_some() || saturation.is_some();
+    let is_scene = first.get("id").is_some() || first.get("scene").is_some();
+    let supports_color = hue.is_some() || saturation.is_some() || is_scene;
 
     Ok((
         LightRuntimeState {
@@ -459,18 +477,24 @@ pub fn fetch_light_state(host: &str, port: u16) -> Result<(LightRuntimeState, bo
 pub fn build_put_lights_payload(cmd: &LightCommandPayload) -> String {
     let mut light_obj = serde_json::Map::new();
     light_obj.insert("on".into(), json!(if cmd.on { 1 } else { 0 }));
-    light_obj.insert(
-        "brightness".into(),
-        json!(cmd.brightness.clamp(MIN_BRIGHTNESS, MAX_BRIGHTNESS)),
-    );
-    if let (Some(h), Some(s)) = (cmd.hue, cmd.saturation) {
-        light_obj.insert("hue".into(), json!(h.clamp(0.0, 359.9)));
-        light_obj.insert("saturation".into(), json!(s.clamp(0.0, 100.0)));
-    } else if let Some(temp) = cmd.temperature_mired {
-        light_obj.insert(
-            "temperature".into(),
-            json!(temp.clamp(MIN_MIRED, MAX_MIRED)),
-        );
+    // When turning OFF, send ONLY `{"on": 0}` — never attach brightness, temperature,
+    // or hue/saturation, which can be rejected or re-activate Light Strip Pro / RGBIC firmware.
+    if cmd.on {
+        if let Some(bri) = cmd.brightness {
+            light_obj.insert(
+                "brightness".into(),
+                json!(bri.clamp(MIN_BRIGHTNESS, MAX_BRIGHTNESS)),
+            );
+        }
+        if let (Some(h), Some(s)) = (cmd.hue, cmd.saturation) {
+            light_obj.insert("hue".into(), json!(h.clamp(0.0, 359.9)));
+            light_obj.insert("saturation".into(), json!(s.clamp(0.0, 100.0)));
+        } else if let Some(temp) = cmd.temperature_mired {
+            light_obj.insert(
+                "temperature".into(),
+                json!(temp.clamp(MIN_MIRED, MAX_MIRED)),
+            );
+        }
     }
     json!({
         "numberOfLights": 1,
@@ -483,7 +507,7 @@ pub fn send_light_command(
     host: &str,
     port: u16,
     cmd: &LightCommandPayload,
-) -> Result<(LightRuntimeState, bool), String> {
+) -> Result<Option<(LightRuntimeState, bool)>, String> {
     let payload = build_put_lights_payload(cmd);
     let (status, body) = elgato_http_request(
         host,
@@ -494,9 +518,24 @@ pub fn send_light_command(
         Duration::from_millis(1500),
     )?;
     if !(200..300).contains(&status) {
-        return Err(format!("HTTP {status} from PUT /elgato/lights"));
+        let snippet: String = body.trim().chars().take(180).collect();
+        return Err(format!(
+            "HTTP {status} from PUT /elgato/lights (payload={payload}, body={snippet})"
+        ));
     }
-    parse_lights_state_json(&body)
+    if body.trim().is_empty() {
+        return Ok(None);
+    }
+    match parse_lights_state_json(&body) {
+        Ok(parsed) => Ok(Some(parsed)),
+        Err(e) => {
+            let snippet: String = body.trim().chars().take(180).collect();
+            tracing::warn!(
+                "Key Light {host}:{port} PUT /elgato/lights returned HTTP {status} with non-standard body ({e}): {snippet}"
+            );
+            Ok(None)
+        }
+    }
 }
 
 pub fn send_identify(host: &str, port: u16) -> Result<(), String> {
@@ -763,14 +802,22 @@ impl KeyLightService {
                             light.supports_color = true;
                         }
                         let disp = light.name.clone();
+                        let prod = light.product_name.clone();
                         let bri = st.brightness;
                         let k = mired_to_kelvin(st.temperature_mired);
                         let power = if st.on { "ON" } else { "OFF" };
+                        tracing::info!(
+                            "Key Light connected: '{}' ({host}:{port}, product='{}'{fw_suffix}, color={}) — {power} · {bri}% · {k}K",
+                            disp,
+                            prod,
+                            light.supports_color
+                        );
                         g.states.insert(id_bg.clone(), st);
                         g.last_status = format!("Connected '{disp}' ({host}:{port}{fw_suffix}) — {power} · {bri}% · {k}K");
                     }
                     Err(e) => {
                         let disp = light.name.clone();
+                        tracing::warn!("Key Light probe failed for '{}' ({host}:{port}): {e}", disp);
                         g.last_status = format!("Saved '{disp}' ({host}:{port}) — offline ({e})");
                     }
                 }
@@ -856,7 +903,9 @@ impl KeyLightService {
             let cmd = transform(&light, &cur);
             let mut optimistic = cur.clone();
             optimistic.on = cmd.on;
-            optimistic.brightness = cmd.brightness.clamp(MIN_BRIGHTNESS, MAX_BRIGHTNESS);
+            if let Some(bri) = cmd.brightness {
+                optimistic.brightness = bri.clamp(MIN_BRIGHTNESS, MAX_BRIGHTNESS);
+            }
             if let Some(m) = cmd.temperature_mired {
                 optimistic.temperature_mired = m.clamp(MIN_MIRED, MAX_MIRED);
                 optimistic.hue = None;
@@ -867,7 +916,33 @@ impl KeyLightService {
                 optimistic.saturation = Some(s);
             }
             g.states.insert(lid.clone(), optimistic);
-            g.pending_writes.insert(lid, cmd);
+            // Coalesce queued writes cleanly: turning OFF supersedes prior pending adjustments,
+            // while consecutive ON adjustments preserve fields from the queued write.
+            let merged = if let Some(prev) = g.pending_writes.remove(&lid) {
+                if !cmd.on {
+                    LightCommandPayload::power(false)
+                } else if prev.on {
+                    let (hue, sat, temp) = if cmd.hue.is_some() && cmd.saturation.is_some() {
+                        (cmd.hue, cmd.saturation, None)
+                    } else if cmd.temperature_mired.is_some() {
+                        (None, None, cmd.temperature_mired)
+                    } else {
+                        (prev.hue, prev.saturation, prev.temperature_mired)
+                    };
+                    LightCommandPayload {
+                        on: true,
+                        brightness: cmd.brightness.or(prev.brightness),
+                        temperature_mired: temp,
+                        hue,
+                        saturation: sat,
+                    }
+                } else {
+                    cmd
+                }
+            } else {
+                cmd
+            };
+            g.pending_writes.insert(lid, merged);
         }
         self.bump_gen();
         self.cv.notify_all();
@@ -923,7 +998,7 @@ impl KeyLightService {
                         continue;
                     }
                     match res {
-                        Ok((st, supports_color)) => {
+                        Ok(Some((st, supports_color))) => {
                             if supports_color {
                                 if let Some(l) = g.lights.iter_mut().find(|x| x.id == light.id) {
                                     if !l.supports_color {
@@ -935,7 +1010,20 @@ impl KeyLightService {
                             g.states.insert(light.id.clone(), st);
                             self.bump_gen();
                         }
-                        Err(_) => {
+                        Ok(None) => {
+                            if let Some(st) = g.states.get_mut(&light.id) {
+                                st.online = true;
+                                st.last_checked = Some(Instant::now());
+                            }
+                            self.bump_gen();
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "Key Light '{}' ({}:{}) PUT command failed: {e}",
+                                light.name,
+                                light.ip,
+                                light.port
+                            );
                             if let Some(st) = g.states.get_mut(&light.id) {
                                 if st.online {
                                     st.online = false;
@@ -982,9 +1070,15 @@ impl KeyLightService {
                                 self.bump_gen();
                             }
                         }
-                        Err(_) => {
+                        Err(e) => {
                             if let Some(st) = g.states.get_mut(&light.id) {
                                 if st.online {
+                                    tracing::warn!(
+                                        "Key Light '{}' ({}:{}) went offline during poll: {e}",
+                                        light.name,
+                                        light.ip,
+                                        light.port
+                                    );
                                     st.online = false;
                                     self.bump_gen();
                                 }
@@ -1084,17 +1178,7 @@ impl KeyLightsAction {
     fn toggle_power(&self, svc: &KeyLightService) {
         let (_, agg, _) = svc.snapshot_for_target(&self.target_id);
         let next_on = !agg.on;
-        svc.apply_to_target(&self.target_id, |_l, st| LightCommandPayload {
-            on: next_on,
-            brightness: st.brightness,
-            temperature_mired: if st.hue.is_some() {
-                None
-            } else {
-                Some(st.temperature_mired)
-            },
-            hue: st.hue,
-            saturation: st.saturation,
-        });
+        svc.apply_to_target(&self.target_id, |_l, _st| LightCommandPayload::power(next_on));
     }
 
     fn step_brightness(&self, svc: &KeyLightService, delta_pct: i32, turn_on_if_off: bool) {
@@ -1103,14 +1187,10 @@ impl KeyLightsAction {
                 .clamp(MIN_BRIGHTNESS as i32, MAX_BRIGHTNESS as i32) as u8;
             LightCommandPayload {
                 on: if turn_on_if_off { true } else { st.on },
-                brightness: next_bri,
-                temperature_mired: if st.hue.is_some() {
-                    None
-                } else {
-                    Some(st.temperature_mired)
-                },
-                hue: st.hue,
-                saturation: st.saturation,
+                brightness: Some(next_bri),
+                temperature_mired: None,
+                hue: None,
+                saturation: None,
             }
         });
     }
@@ -1121,7 +1201,7 @@ impl KeyLightsAction {
             let next_k = (cur_k + delta_k).clamp(MIN_KELVIN as i32, MAX_KELVIN as i32) as u32;
             LightCommandPayload {
                 on: if turn_on_if_off { true } else { st.on },
-                brightness: st.brightness,
+                brightness: None,
                 temperature_mired: Some(kelvin_to_mired(next_k)),
                 hue: None,
                 saturation: None,
@@ -1467,44 +1547,20 @@ impl BallistaAction for KeyLightsAction {
         match self.mode_idx {
             0 => self.toggle_power(&svc),
             1 => {
-                svc.apply_to_target(&self.target_id, |_l, st| LightCommandPayload {
-                    on: true,
-                    brightness: st.brightness,
-                    temperature_mired: if st.hue.is_some() {
-                        None
-                    } else {
-                        Some(st.temperature_mired)
-                    },
-                    hue: st.hue,
-                    saturation: st.saturation,
-                });
+                svc.apply_to_target(&self.target_id, |_l, _st| LightCommandPayload::power(true));
             }
             2 => {
-                svc.apply_to_target(&self.target_id, |_l, st| LightCommandPayload {
-                    on: false,
-                    brightness: st.brightness,
-                    temperature_mired: if st.hue.is_some() {
-                        None
-                    } else {
-                        Some(st.temperature_mired)
-                    },
-                    hue: st.hue,
-                    saturation: st.saturation,
-                });
+                svc.apply_to_target(&self.target_id, |_l, _st| LightCommandPayload::power(false));
             }
             3 => {
                 let bri = self.target_brightness;
                 let auto_on = self.turn_on_if_off;
                 svc.apply_to_target(&self.target_id, |_l, st| LightCommandPayload {
                     on: if auto_on { true } else { st.on },
-                    brightness: bri,
-                    temperature_mired: if st.hue.is_some() {
-                        None
-                    } else {
-                        Some(st.temperature_mired)
-                    },
-                    hue: st.hue,
-                    saturation: st.saturation,
+                    brightness: Some(bri),
+                    temperature_mired: None,
+                    hue: None,
+                    saturation: None,
                 });
             }
             4 => self.step_brightness(&svc, self.brightness_step, self.turn_on_if_off),
@@ -1513,7 +1569,7 @@ impl BallistaAction for KeyLightsAction {
                 let auto_on = self.turn_on_if_off;
                 svc.apply_to_target(&self.target_id, |_l, st| LightCommandPayload {
                     on: if auto_on { true } else { st.on },
-                    brightness: st.brightness,
+                    brightness: None,
                     temperature_mired: Some(mired),
                     hue: None,
                     saturation: None,
@@ -1531,7 +1587,7 @@ impl BallistaAction for KeyLightsAction {
                     if use_col && light.supports_color {
                         LightCommandPayload {
                             on: if auto_on { true } else { st.on },
-                            brightness: bri,
+                            brightness: Some(bri),
                             temperature_mired: None,
                             hue: Some(h),
                             saturation: Some(s),
@@ -1539,7 +1595,7 @@ impl BallistaAction for KeyLightsAction {
                     } else {
                         LightCommandPayload {
                             on: if auto_on { true } else { st.on },
-                            brightness: bri,
+                            brightness: Some(bri),
                             temperature_mired: Some(mired),
                             hue: None,
                             saturation: None,
@@ -2043,18 +2099,71 @@ mod tests {
             port,
             &LightCommandPayload {
                 on: true,
-                brightness: 85,
+                brightness: Some(85),
                 temperature_mired: Some(kelvin_to_mired(5600)),
                 hue: None,
                 saturation: None,
             },
         )
-        .expect("put state");
+        .expect("put state")
+        .expect("parsed state");
         assert_eq!(st1.brightness, 85);
         assert_eq!(st1.temperature_mired, kelvin_to_mired(5600));
 
         send_identify("127.0.0.1", port).expect("identify blink");
         assert_eq!(state.lock().unwrap().3, 1);
+    }
+
+    #[test]
+    fn minimal_put_payloads_and_light_strip_pro_state_parsing_work() {
+        // Turn Off must send ONLY {"on": 0} — never brightness/temperature/hue/saturation
+        let off_json: Value = serde_json::from_str(&build_put_lights_payload(&LightCommandPayload {
+            on: false,
+            brightness: Some(80),
+            temperature_mired: Some(222),
+            hue: Some(120.0),
+            saturation: Some(100.0),
+        }))
+        .unwrap();
+        let off_l0 = off_json["lights"][0].as_object().unwrap();
+        assert_eq!(off_l0.len(), 1);
+        assert_eq!(off_l0["on"], json!(0));
+
+        // Pure Turn On must send ONLY {"on": 1} to preserve active RGB/JS scenes
+        let on_json: Value =
+            serde_json::from_str(&build_put_lights_payload(&LightCommandPayload::power(true)))
+                .unwrap();
+        let on_l0 = on_json["lights"][0].as_object().unwrap();
+        assert_eq!(on_l0.len(), 1);
+        assert_eq!(on_l0["on"], json!(1));
+
+        // Brightness-only adjust must omit temperature/hue/saturation
+        let bri_json: Value = serde_json::from_str(&build_put_lights_payload(&LightCommandPayload {
+            on: true,
+            brightness: Some(65),
+            temperature_mired: None,
+            hue: None,
+            saturation: None,
+        }))
+        .unwrap();
+        let bri_l0 = bri_json["lights"][0].as_object().unwrap();
+        assert_eq!(bri_l0.len(), 2);
+        assert_eq!(bri_l0["on"], json!(1));
+        assert_eq!(bri_l0["brightness"], json!(65));
+
+        // Parse boolean `on` and Light Strip Pro scene response (`id` without `temperature`/`hue`)
+        let (st_scene, is_color) = parse_lights_state_json(
+            r#"{"numberOfLights":1,"lights":[{"on":true,"brightness":72,"id":"rainbow_scene"}]}"#,
+        )
+        .expect("parse scene state");
+        assert!(st_scene.on);
+        assert_eq!(st_scene.brightness, 72);
+        assert!(is_color);
+
+        let (st_off, _) =
+            parse_lights_state_json(r#"{"numberOfLights":1,"lights":[{"on":false,"brightness":0}]}"#)
+                .expect("parse boolean off state");
+        assert!(!st_off.on);
     }
 
     #[test]

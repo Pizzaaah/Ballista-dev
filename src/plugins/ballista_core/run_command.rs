@@ -4,7 +4,7 @@ use crate::native_sdk::plugin::{
 };
 use crate::plugins::ballista_core::system_metrics::draw_cairo_text;
 use serde_json::json;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -113,6 +113,9 @@ impl RunCommandAction {
 }
 
 fn spawn_and_reap(mut cmd: Command) -> bool {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     match cmd.spawn() {
         Ok(mut child) => {
             std::thread::spawn(move || {

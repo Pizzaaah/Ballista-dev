@@ -376,6 +376,15 @@ pub fn selected_action_to_multi_step(
             "ballista.deck_control" => Some(MultiActionStep::SwitchPage {
                 target: "next".into(),
             }),
+            "ballista.clock" => Some(MultiActionStep::PluginAction {
+                step_id: MultiActionStep::generate_step_id(),
+                plugin_id: sel.plugin_id.clone(),
+                plugin_name: sel.plugin_name.clone(),
+                action_id: sel.action_id.clone(),
+                action_name: sel.action_name.clone(),
+                icon_name: sel.icon_name.clone(),
+                settings: std::collections::HashMap::new(),
+            }),
             _ => None,
         }
     } else if sel.caps.keys && !sel.plugin_id.is_empty() && !sel.action_id.is_empty() {
@@ -419,6 +428,9 @@ pub struct PropertyInspector {
     pub btn_color_caption: Label,
     pub btn_color_picker: ColorDialogButton,
     pub btn_color_reset: Button,
+    pub theme_color_row: Box,
+    pub theme_color_picker: ColorDialogButton,
+    pub theme_color_reset: Button,
     pub text_color_picker: ColorDialogButton,
     pub icon_caption: Label,
     pub browse_icon_btn: Button,
@@ -949,6 +961,29 @@ impl PropertyInspector {
         btn_color_row.append(&btn_color_reset);
         appearance_box.append(&btn_color_row);
 
+        // 3b. Conditional Theme Color Row (shown only when a Plugin-Exclusive Icon Theme is active)
+        let theme_color_row = Box::new(Orientation::Horizontal, 10);
+        theme_color_row.set_hexpand(true);
+        theme_color_row.set_visible(false);
+        let theme_color_caption = Label::new(Some("Theme Color:"));
+        theme_color_caption.add_css_class("inspector-caption");
+        theme_color_caption.set_wrap(true);
+        theme_color_caption.set_xalign(0.0);
+
+        let tc_dialog = ColorDialog::builder().with_alpha(false).build();
+        let theme_color_picker = ColorDialogButton::new(Some(tc_dialog));
+        theme_color_picker.set_rgba(&RGBA::new(0.569, 0.275, 1.0, 1.0));
+        theme_color_picker.set_tooltip_text(Some("Recolor this slot's plugin icon theme accent"));
+
+        let theme_color_reset = Button::with_label("Reset Theme Color");
+        theme_color_reset.add_css_class("flat");
+        theme_color_reset.set_tooltip_text(Some("Restore default icon theme color for this slot"));
+
+        theme_color_row.append(&theme_color_caption);
+        theme_color_row.append(&theme_color_picker);
+        theme_color_row.append(&theme_color_reset);
+        appearance_box.append(&theme_color_row);
+
         // 6. Icon Row
         let icon_row = Box::new(Orientation::Horizontal, 10);
         icon_row.set_hexpand(true);
@@ -1212,6 +1247,9 @@ impl PropertyInspector {
             btn_color_caption,
             btn_color_picker,
             btn_color_reset,
+            theme_color_row,
+            theme_color_picker,
+            theme_color_reset,
             text_color_picker,
             icon_caption,
             browse_icon_btn,
@@ -1531,6 +1569,7 @@ impl PropertyInspector {
                 self.font_row.set_visible(false);
                 self.btn_color_row.set_visible(true);
                 self.btn_color_caption.set_text("Background Color:");
+                self.theme_color_row.set_visible(false);
                 self.icon_row.set_visible(true);
                 self.icon_caption.set_text("Wallpaper Image:");
                 self.browse_icon_btn.set_label("Browse Wallpaper...");
@@ -1993,6 +2032,21 @@ impl PropertyInspector {
             }
             self.apply_preview_bg_color(app.bg_color.as_deref());
 
+            // Show per-slot Theme Color row ONLY when a Plugin-Exclusive Icon Theme is active for this plugin
+            let has_plugin_theme = target != InspectorTarget::Touchscreen
+                && !act.plugin_id.is_empty()
+                && act.plugin_id != "system"
+                && !app.custom_icon_override
+                && crate::core::asset_packs::AssetPackManager::active_theme_for_plugin(&act.plugin_id).is_some();
+            self.theme_color_row.set_visible(has_plugin_theme);
+            if has_plugin_theme {
+                if let Some(ref tc) = act.theme_color {
+                    self.theme_color_picker.set_rgba(&hex_to_rgba(tc));
+                } else {
+                    self.theme_color_picker.set_rgba(&RGBA::new(0.569, 0.275, 1.0, 1.0));
+                }
+            }
+
             if target == InspectorTarget::Touchscreen {
                 if act.plugin_id == "system" && act.action_id == "disabled" {
                     self.swipe_dropdown.set_selected(1);
@@ -2181,6 +2235,7 @@ impl PropertyInspector {
             }
             self.refresh_preview_labels(Some(app), title_editable);
         } else {
+            self.theme_color_row.set_visible(false);
             self.preview_anim_gen.set(self.preview_anim_gen.get().wrapping_add(1));
             if let Some(src) = self.active_preview_anim.borrow_mut().take() {
                 src.remove();
@@ -4088,6 +4143,8 @@ impl PropertyInspector {
                     };
                     let sub_text = if is_active_icon {
                         format!("{base_plugin_lbl} · Using live key icon")
+                    } else if action_id == "ballista.clock" && settings.is_empty() {
+                        format!("{base_plugin_lbl} · Live clock display")
                     } else if settings.is_empty() {
                         base_plugin_lbl.to_string()
                     } else {

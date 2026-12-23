@@ -231,6 +231,17 @@ if [[ "$SKIP_BUILD" == false ]]; then
         echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
         exit 1
     fi
+    # Handle Arch Linux / distro rustup packages where the cargo/rustc shims exist
+    # in /usr/bin but no default Rust toolchain has been downloaded/activated yet.
+    if ! rustc --version >/dev/null 2>&1 || ! cargo --version >/dev/null 2>&1; then
+        if command -v rustup >/dev/null 2>&1; then
+            info "Rustup detected with no active toolchain — installing & activating stable Rust toolchain..."
+            rustup default stable
+        else
+            error "Found 'cargo' in PATH, but 'rustc' is not usable. Install a Rust toolchain via https://rustup.rs and re-run ./install.sh."
+            exit 1
+        fi
+    fi
 fi
 
 # ------------------------------------------------------------------------------

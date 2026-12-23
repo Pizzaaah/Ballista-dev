@@ -3,7 +3,7 @@ use crate::native_sdk::plugin::{
     make_row, ActionContext, BallistaAction, ConfigChange, ConfigContext, HostCommand,
 };
 use serde_json::json;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const LAUNCHER_MODES: &[&str] = &["Application", "Website URL", "File / Folder"];
 
@@ -187,6 +187,9 @@ pub fn launch_desktop_app_full(
                     .arg("launch")
                     .arg(dp)
                     .env("XDG_DATA_DIRS", &xdg_dirs)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
                     .status()
                 {
                     if status.success() {
@@ -199,7 +202,10 @@ pub fn launch_desktop_app_full(
         // 2. Try gtk-launch with enriched XDG_DATA_DIRS (includes Flatpak & Snap dirs even under systemd --user)
         if !id_owned.is_empty() {
             let mut cmd = Command::new("gtk-launch");
-            cmd.env("XDG_DATA_DIRS", &xdg_dirs);
+            cmd.env("XDG_DATA_DIRS", &xdg_dirs)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
             cmd.arg(&id_owned);
             if !args_owned.is_empty() {
                 for part in args_owned.split_whitespace() {
@@ -230,6 +236,9 @@ pub fn launch_desktop_app_full(
                     .arg("-c")
                     .arg(&cleaned)
                     .env("XDG_DATA_DIRS", &xdg_dirs)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
                     .spawn()
                 {
                     let _ = child.wait();
@@ -260,7 +269,12 @@ pub fn open_url_or_path(target: &str) {
         format!("https://{raw}")
     };
     std::thread::spawn(move || {
-        let _ = Command::new("xdg-open").arg(&normalized).status();
+        let _ = Command::new("xdg-open")
+            .arg(&normalized)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     });
 }
 

@@ -58,8 +58,8 @@ impl BoundedTextureCache {
     }
 
     fn insert(&mut self, key: TextureCacheKey, tex: gtk::gdk::Texture) {
-        if self.map.contains_key(&key) {
-            self.map.insert(key, tex);
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.map.entry(key.clone()) {
+            entry.insert(tex);
             return;
         }
         while self.map.len() >= self.max_entries {

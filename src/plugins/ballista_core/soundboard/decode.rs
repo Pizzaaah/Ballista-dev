@@ -134,26 +134,27 @@ impl StereoResampler {
 
     #[inline]
     fn frame_to_stereo(frame: &[f32]) -> (f32, f32) {
+        const INV_SQRT_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
         match frame.len() {
             0 => (0.0, 0.0),
             1 => (frame[0], frame[0]),
             2 => (frame[0], frame[1]),
             3 => {
                 // L, R, C
-                let c = frame[2] * 0.7071;
-                ((frame[0] + c) * 0.7071, (frame[1] + c) * 0.7071)
+                let c = frame[2] * INV_SQRT_2;
+                ((frame[0] + c) * INV_SQRT_2, (frame[1] + c) * INV_SQRT_2)
             }
             4 | 5 => {
                 // FL, FR, RL/C, RR/SL
-                let l = (frame[0] + frame[2] * 0.7071) * 0.7071;
-                let r = (frame[1] + frame[3] * 0.7071) * 0.7071;
+                let l = (frame[0] + frame[2] * INV_SQRT_2) * INV_SQRT_2;
+                let r = (frame[1] + frame[3] * INV_SQRT_2) * INV_SQRT_2;
                 (l, r)
             }
             _ => {
                 // 5.1 / 7.1 folddown: FL(0), FR(1), C(2), LFE(3), SL(4), SR(5)
-                let c = frame[2] * 0.7071;
-                let l = (frame[0] + c + frame[4] * 0.7071) * 0.58;
-                let r = (frame[1] + c + frame[5] * 0.7071) * 0.58;
+                let c = frame[2] * INV_SQRT_2;
+                let l = (frame[0] + c + frame[4] * INV_SQRT_2) * 0.58;
+                let r = (frame[1] + c + frame[5] * INV_SQRT_2) * 0.58;
                 (l, r)
             }
         }

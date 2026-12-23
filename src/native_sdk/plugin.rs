@@ -24,9 +24,12 @@ pub enum SlotSurface {
 
 impl SlotSurface {
     pub fn from_slot(slot: &str) -> Self {
-        if slot.starts_with("dial_") {
+        let effective = MultiActionStep::parse_virtual_multi_slot(slot)
+            .map(|(parent, _)| parent)
+            .unwrap_or(slot);
+        if effective.starts_with("dial_") {
             Self::Dial
-        } else if slot == "touchscreen" {
+        } else if effective == "touchscreen" {
             Self::Touchscreen
         } else {
             Self::Key
@@ -214,10 +217,16 @@ impl MultiActionStep {
         format!("s{ms:x}_{n}")
     }
 
+    /// Computes the unscoped virtual base slot for a Multi-Action step inside `NativePluginHost`.
+    /// Format: `"ma_{parent_slot}_{step_id}"`.
+    pub fn virtual_multi_base_slot(parent_slot: &str, step_id: &str) -> String {
+        format!("ma_{parent_slot}_{step_id}")
+    }
+
     /// Computes the device-scoped virtual bridge slot for a Multi-Action plugin step.
     /// Format: `"{device_key}::ma_{parent_slot}_{step_id}"`.
     pub fn virtual_bridge_slot(device_key: &str, parent_slot: &str, step_id: &str) -> String {
-        format!("{device_key}::ma_{parent_slot}_{step_id}")
+        format!("{device_key}::{}", Self::virtual_multi_base_slot(parent_slot, step_id))
     }
 
     /// Returns `true` when `base_slot` (the part after `"{device_key}::"`) is a virtual

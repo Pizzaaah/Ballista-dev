@@ -7,7 +7,7 @@ use serde_json::json;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::io::AsRawFd;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const HOTKEY_MODES: &[&str] = &["Hotkey", "Hotkey Toggle", "Type Text"];
@@ -554,14 +554,30 @@ pub fn fire_hotkey(combo: &str) {
         for &kc in keycodes.iter().rev() {
             args.push(format!("{kc}:0"));
         }
-        if Command::new("ydotool").args(&args).status().map(|s| s.success()).unwrap_or(false) {
+        if Command::new("ydotool")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
             return;
         }
     }
 
     // Fallback 2: xdotool (X11 / XWayland)
     let xdo_combo = format_xdotool_chord(trimmed);
-    if Command::new("xdotool").args(["key", "--clearmodifiers", &xdo_combo]).status().map(|s| s.success()).unwrap_or(false) {
+    if Command::new("xdotool")
+        .args(["key", "--clearmodifiers", &xdo_combo])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
         return;
     }
 
@@ -581,6 +597,9 @@ pub fn fire_type_text(text: &str, press_enter: bool) {
     }
     // Fallback 1: wtype (Wayland)
     let mut w = Command::new("wtype");
+    w.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     if !text.is_empty() {
         w.arg(text);
     }
@@ -595,6 +614,9 @@ pub fn fire_type_text(text: &str, press_enter: bool) {
     if !text.is_empty() {
         ydo_ok = Command::new("ydotool")
             .args(["type", "--", text])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -602,6 +624,9 @@ pub fn fire_type_text(text: &str, press_enter: bool) {
     if press_enter && (text.is_empty() || ydo_ok) {
         let enter_ok = Command::new("ydotool")
             .args(["key", "28:1", "28:0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -614,10 +639,20 @@ pub fn fire_type_text(text: &str, press_enter: bool) {
     }
     // Fallback 3: xdotool
     if !text.is_empty() {
-        let _ = Command::new("xdotool").args(["type", "--clearmodifiers", "--", text]).status();
+        let _ = Command::new("xdotool")
+            .args(["type", "--clearmodifiers", "--", text])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
     if press_enter {
-        let _ = Command::new("xdotool").args(["key", "Return"]).status();
+        let _ = Command::new("xdotool")
+            .args(["key", "Return"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }
 

@@ -504,6 +504,9 @@ pub struct KeyAction {
     pub parameters: HashMap<String, String>,
     #[serde(default)]
     pub raw_settings: HashMap<String, serde_json::Value>,
+    /// Optional per-slot accent override when a Plugin-Exclusive Icon Theme is active
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_color: Option<String>,
 }
 
 impl KeyAction {
@@ -525,6 +528,7 @@ impl KeyAction {
             appearance,
             parameters: HashMap::new(),
             raw_settings: HashMap::new(),
+            theme_color: None,
         }
     }
 
@@ -536,6 +540,11 @@ impl KeyAction {
             .collect();
         for (k, v) in &self.raw_settings {
             out.insert(k.clone(), v.clone());
+        }
+        if let Some(ref tc) = self.theme_color {
+            if !tc.trim().is_empty() {
+                out.insert("_ballista_theme_color".to_string(), serde_json::Value::String(tc.clone()));
+            }
         }
         out
     }

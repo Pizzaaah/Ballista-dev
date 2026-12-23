@@ -1,4 +1,5 @@
 pub mod animation;
+pub mod asset_packs;
 pub mod autostart;
 pub mod branding;
 pub mod hardware;

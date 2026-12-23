@@ -599,6 +599,130 @@ mod tests {
     }
 
     #[test]
+    fn clock_inside_multi_action_supports_settings_and_live_icon_mirroring() {
+        use crate::models::{KeyAction, Page};
+        use crate::native_sdk::{ConfigChange, HostCommand, MultiActionStep};
+        use crate::ui::inspector::selected_action_to_multi_step;
+        use crate::ui::sidebar::SelectedAction;
+        use std::collections::HashMap;
+
+        // 1. Sidebar drop converts Clock into a native PluginAction step
+        let clock_sel = SelectedAction {
+            plugin_id: BALLISTA_CORE_PLUGIN_ID.into(),
+            plugin_name: "Ballista".into(),
+            action_id: "ballista.clock".into(),
+            action_name: "Clock".into(),
+            icon_name: "preferences-system-time-symbolic".into(),
+            caps: TargetCaps::KEYS_AND_DIALS,
+        };
+        let clock_step =
+            selected_action_to_multi_step(&clock_sel).expect("Clock should be allowed in Multi-Action");
+        let step_id = match &clock_step {
+            MultiActionStep::PluginAction {
+                step_id,
+                plugin_id,
+                action_id,
+                ..
+            } => {
+                assert_eq!(plugin_id, BALLISTA_CORE_PLUGIN_ID);
+                assert_eq!(action_id, "ballista.clock");
+                assert!(!step_id.is_empty());
+                step_id.clone()
+            }
+            other => panic!("expected PluginAction for Clock, got {other:?}"),
+        };
+
+        // Virtual slot surface unwrapping
+        let vbase = MultiActionStep::virtual_multi_base_slot("key_0", &step_id);
+        assert_eq!(SlotSurface::from_slot(&vbase), SlotSurface::Key);
+        assert_eq!(
+            SlotSurface::from_slot(&MultiActionStep::virtual_multi_base_slot("dial_2", &step_id)),
+            SlotSurface::Dial
+        );
+
+        // 2. Mount Multi-Action with Clock + Return Home step onto a Page
+        let host = NativePluginHost::new();
+        host.register_plugin(Box::new(BallistaCorePlugin::new()));
+
+        let mut act = KeyAction::new(
+            BALLISTA_CORE_PLUGIN_ID,
+            "Ballista",
+            "ballista.multi_action",
+            "Multi-Action",
+        );
+        let steps = vec![
+            clock_step,
+            MultiActionStep::SwitchPage {
+                target: "1".into(),
+            },
+        ];
+        act.raw_settings
+            .insert("steps".into(), serde_json::to_value(&steps).unwrap());
+
+        let mut page = Page::new(1);
+        page.keys.insert(0, act);
+        let _ = host.sync_page("DECK1", &page);
+
+        // Virtual Clock slot is automatically mounted alongside parent Multi-Action
+        assert!(host.has_slot("DECK1", "key_0"));
+        assert!(host.has_slot("DECK1", &vbase));
+
+        // 3. Full Clock settings are exposed and mutable on the virtual slot
+        let rows = host
+            .config_rows("DECK1", &vbase)
+            .expect("Clock virtual slot should expose config rows");
+        assert!(rows.iter().any(|r| r.title == "Clock Style"));
+        assert!(rows.iter().any(|r| r.title == "24-Hour Format"));
+        assert!(rows.iter().any(|r| r.title == "Show Seconds"));
+        assert!(rows.iter().any(|r| r.title == "Accent Color"));
+
+        let (cmds, updated) = host.on_config_changed(
+            "DECK1",
+            &vbase,
+            0, // Clock Style -> Analog (1)
+            ConfigChange {
+                selected: Some(1),
+                ..Default::default()
+            },
+        );
+        assert!(cmds.iter().any(|c| matches!(c, HostCommand::DirtyVisual)));
+        assert!(cmds.iter().any(|c| matches!(c, HostCommand::RefreshConfigRows)));
+        assert_eq!(
+            updated.as_ref().and_then(|m| m.get("style")).and_then(|v| v.as_u64()),
+            Some(1)
+        );
+
+        // 4. Enabling "Use Action Icon" delegates parent key Cairo rendering to the live Clock!
+        let render_pixels = |h: &NativePluginHost| -> Vec<u8> {
+            let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 96, 96).unwrap();
+            {
+                let cr = cairo::Context::new(&surf).unwrap();
+                assert!(h.render_slot_visual("DECK1", "key_0", &cr, 96.0, 96.0));
+            }
+            surf.flush();
+            surf.data().unwrap().to_vec()
+        };
+
+        let multi_bars_pixels = render_pixels(&host);
+
+        let mut mirror_on = HashMap::new();
+        mirror_on.insert("icon_step".into(), serde_json::json!(step_id));
+        let _ = host.update_slot_settings("DECK1", "key_0", mirror_on);
+        let clock_pixels = render_pixels(&host);
+        assert_ne!(
+            multi_bars_pixels, clock_pixels,
+            "Multi-Action key must render the live Clock visual when Use Action Icon is enabled"
+        );
+
+        // Disabling "Use Action Icon" restores Multi-Action's default visual cleanly
+        let mut mirror_off = HashMap::new();
+        mirror_off.insert("icon_step".into(), serde_json::Value::Null);
+        let _ = host.update_slot_settings("DECK1", "key_0", mirror_off);
+        let restored_pixels = render_pixels(&host);
+        assert_eq!(multi_bars_pixels, restored_pixels);
+    }
+
+    #[test]
     fn builtin_title_editability_matches_action_surface_rules() {
         use crate::native_sdk::{ConfigChange, HostCommand};
 

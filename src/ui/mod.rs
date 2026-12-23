@@ -1,3 +1,4 @@
+pub mod asset_picker;
 pub mod canvas;
 pub mod dock;
 pub mod header;

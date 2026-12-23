@@ -249,23 +249,6 @@ impl GifAnimation {
         Some(Self { frames })
     }
 
-    #[allow(dead_code)]
-    pub fn load_touchscreen_gif(path: &str, kind: DeviceKind) -> Option<Self> {
-        let rgb_anim = Self::load_touchscreen_rgb_frames(path, kind, None)?;
-        let rot_ccw = kind.touchscreen_rotation_ccw();
-        let frames = rgb_anim
-            .frames
-            .into_iter()
-            .map(|(rgb, delay_ms)| {
-                let transformed = apply_hardware_transform(rgb, rot_ccw, false, false);
-                let encoded = encode_hardware_image(&transformed, KeyImageFormat::Jpeg, 92);
-                (encoded, delay_ms)
-            })
-            .collect();
-
-        Some(Self { frames })
-    }
-
     /// Loads an animated GIF/WebP/APNG Touch Strip wallpaper as resized logical RGB frames
     /// (pre-composited over optional `strip_bg` color) so the hardware animation loop can
     /// live-composite panoramic Touch Strip actions (e.g., TouchPulse) or per-dial overlays on top.

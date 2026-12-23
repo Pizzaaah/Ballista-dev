@@ -2,7 +2,7 @@ use crate::core::plugin_bridge::BridgeConfigRow;
 use crate::models::Page;
 use crate::native_sdk::plugin::{
     ActionContext, ActionDescriptor, BallistaAction, BallistaPlugin, ConfigChange, ConfigContext,
-    DeckDeviceInfo, HostCommand, SlotSurface, TargetCaps,
+    DeckDeviceInfo, HostCommand, MultiActionStep, SlotSurface, TargetCaps,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -78,7 +78,7 @@ impl NativePluginHost {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn register_plugin(&self, plugin: Box<dyn BallistaPlugin>) {
         let mut guard = self.inner.lock().unwrap();
         guard.plugins.push(plugin);
@@ -168,19 +168,6 @@ impl NativePluginHost {
         guard.plugins.insert(0, plugin);
         guard.active_core_stamp = new_stamp;
         true
-    }
-
-    /// Returns the active Ballista Core version (`Some(market_ver)` when running a Market override,
-    /// or `BALLISTA_CORE_BASELINE_VERSION` when running the compiled-in fallback).
-    #[allow(dead_code)]
-    pub fn active_core_version(&self) -> String {
-        let guard = self.inner.lock().unwrap();
-        guard
-            .active_core_stamp
-            .as_ref()
-            .filter(|s| !s.version.is_empty())
-            .map(|s| s.version.clone())
-            .unwrap_or_else(|| crate::native_sdk::BALLISTA_CORE_BASELINE_VERSION.to_string())
     }
 
     pub fn is_native_plugin(&self, plugin_id: &str) -> bool {
@@ -486,13 +473,49 @@ impl NativePluginHost {
         let mut desired: Vec<(String, String, String, String, HashMap<String, Value>)> = Vec::new();
         for (k, act) in &page.keys {
             if guard.plugins.iter().any(|p| p.id() == act.plugin_id) {
+                let parent_slot = format!("key_{k}");
+                let merged = act.merged_settings_json();
                 desired.push((
-                    format!("key_{k}"),
+                    parent_slot.clone(),
                     act.plugin_id.clone(),
                     act.action_id.clone(),
                     act.uuid.clone(),
-                    act.merged_settings_json(),
+                    merged.clone(),
                 ));
+                if act.action_id == "ballista.multi_action" {
+                    for seq_key in ["steps", "steps_b"] {
+                        let steps: Vec<MultiActionStep> = merged
+                            .get(seq_key)
+                            .and_then(|v| serde_json::from_value(v.clone()).ok())
+                            .unwrap_or_default();
+                        for st in steps {
+                            if let MultiActionStep::PluginAction {
+                                step_id,
+                                plugin_id,
+                                action_id,
+                                settings,
+                                ..
+                            } = st
+                            {
+                                if !step_id.is_empty()
+                                    && !action_id.is_empty()
+                                    && guard.plugins.iter().any(|p| p.id() == plugin_id)
+                                {
+                                    desired.push((
+                                        MultiActionStep::virtual_multi_base_slot(
+                                            &parent_slot,
+                                            &step_id,
+                                        ),
+                                        plugin_id,
+                                        action_id,
+                                        format!("{}::{}", act.uuid, step_id),
+                                        settings,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         let has_touch_strip = page.has_touch_strip_action();
@@ -615,6 +638,100 @@ impl NativePluginHost {
         if let Some(rt) = guard.decks.get_mut(device_key) {
             rt.instances.remove(slot);
         }
+    }
+
+    /// Ensures a live virtual native step instance (e.g. a `ballista.clock` step inside a
+    /// Multi-Action) is mounted at `(device_key, vbase_slot)`. Returns `true` if `plugin_id`
+    /// is handled natively and the virtual instance is ready.
+    pub fn ensure_virtual_slot(
+        &self,
+        device_key: &str,
+        vbase_slot: &str,
+        plugin_id: &str,
+        action_id: &str,
+        settings: HashMap<String, Value>,
+    ) -> bool {
+        let mut guard = self.inner.lock().unwrap();
+        if !guard.plugins.iter().any(|p| p.id() == plugin_id) {
+            return false;
+        }
+        let avail_decks = guard.available_decks.clone();
+        let deck = guard
+            .decks
+            .entry(device_key.to_string())
+            .or_default()
+            .deck
+            .clone();
+
+        let already_same = guard
+            .decks
+            .get(device_key)
+            .and_then(|rt| rt.instances.get(vbase_slot))
+            .map(|inst| inst.plugin_id == plugin_id && inst.action_id == action_id)
+            .unwrap_or(false);
+
+        if already_same {
+            if let Some(inst) = guard
+                .decks
+                .get_mut(device_key)
+                .and_then(|rt| rt.instances.get_mut(vbase_slot))
+            {
+                inst.settings = settings;
+                let mut ctx = ActionContext::with_decks(
+                    vbase_slot,
+                    &mut inst.settings,
+                    &deck.available_profiles,
+                    &deck.active_profile_name,
+                    deck.current_page_idx,
+                    deck.total_pages,
+                    deck.current_brightness,
+                    device_key,
+                    &avail_decks,
+                );
+                inst.action.on_load(&mut ctx);
+            }
+            return true;
+        }
+
+        let created = guard
+            .plugins
+            .iter()
+            .find(|p| p.id() == plugin_id)
+            .and_then(|p| p.create_action(action_id));
+
+        if let Some(mut action) = created {
+            let mut settings_mut = settings;
+            let mut ctx = ActionContext::with_decks(
+                vbase_slot,
+                &mut settings_mut,
+                &deck.available_profiles,
+                &deck.active_profile_name,
+                deck.current_page_idx,
+                deck.total_pages,
+                deck.current_brightness,
+                device_key,
+                &avail_decks,
+            );
+            action.on_load(&mut ctx);
+            guard
+                .decks
+                .entry(device_key.to_string())
+                .or_default()
+                .instances
+                .insert(
+                    vbase_slot.to_string(),
+                    NativeSlotInstance {
+                        plugin_id: plugin_id.to_string(),
+                        action_id: action_id.to_string(),
+                        action_uuid: format!("virtual::{vbase_slot}"),
+                        action,
+                        settings: settings_mut,
+                        last_tick: Instant::now(),
+                    },
+                );
+            return true;
+        }
+        false
     }
 
     pub fn has_slot(&self, device_key: &str, slot: &str) -> bool {
@@ -1071,17 +1188,55 @@ impl NativePluginHost {
         h: f64,
     ) -> bool {
         let guard = self.inner.lock().unwrap();
-        if let Some(inst) = guard
-            .decks
-            .get(device_key)
-            .and_then(|rt| rt.instances.get(slot))
-        {
-            inst.action
-                .render_visual_for_surface(cr, w, h, SlotSurface::from_slot(slot))
-        } else {
-            false
+        if let Some(rt) = guard.decks.get(device_key) {
+            if let Some(inst) = rt.instances.get(slot) {
+                if inst.action_id == "ballista.multi_action" {
+                    if let Some(vslot) = active_native_multi_icon_vslot(slot, &inst.settings) {
+                        if let Some(v_inst) = rt.instances.get(&vslot) {
+                            return v_inst.action.render_visual_for_surface(
+                                cr,
+                                w,
+                                h,
+                                SlotSurface::from_slot(slot),
+                            );
+                        }
+                    }
+                }
+                return inst
+                    .action
+                    .render_visual_for_surface(cr, w, h, SlotSurface::from_slot(slot));
+            }
         }
+        false
     }
+}
+
+fn active_native_multi_icon_vslot(
+    parent_slot: &str,
+    settings: &HashMap<String, Value>,
+) -> Option<String> {
+    let is_two_state = settings
+        .get("mode")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .unwrap_or(0)
+        == 1;
+    let cur_state = settings
+        .get("_multi_state")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let icon_key = if is_two_state && cur_state == 1 {
+        "icon_step_b"
+    } else {
+        "icon_step"
+    };
+    let step_id = settings
+        .get(icon_key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty() && !s.starts_with("app:"))?;
+    Some(MultiActionStep::virtual_multi_base_slot(
+        parent_slot,
+        step_id,
+    ))
 }
 
 #[cfg(test)]
