@@ -60,7 +60,7 @@ stage_source_package() {
     local extract_dir="$tmp_dir/extract"
 
     info "Downloading source package..."
-    curl -sSL --fail --max-time 300 -H "User-Agent: Ballista-Updater" -o "$zip_path" "$SOURCE_ZIP_URL"
+    curl -sSL --fail --max-time 300 -H "User-Agent: Ballista-Updater" -H "Cache-Control: no-cache" -o "$zip_path" "$SOURCE_ZIP_URL"
     if [[ ! -s "$zip_path" ]]; then
         err "Downloaded source.zip is empty. Aborting."
         exit 1
@@ -68,7 +68,7 @@ stage_source_package() {
 
     info "Verifying SHA256 checksum..."
     local remote_sha
-    remote_sha="$(curl -sSL --fail --max-time 15 -H "User-Agent: Ballista-Updater" "$SHA256_URL" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]' || true)"
+    remote_sha="$(curl -sSL --fail --max-time 15 -H "User-Agent: Ballista-Updater" -H "Cache-Control: no-cache" "$SHA256_URL" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]' || true)"
     if [[ ! "$remote_sha" =~ ^[0-9a-f]{64}$ ]]; then
         err "SHA256 hash is empty or invalid — aborting to protect installation."
         exit 1
@@ -93,6 +93,13 @@ stage_source_package() {
 
     if [[ ! -f "$content_root/Cargo.toml" ]]; then
         err "Extracted source archive is missing Cargo.toml. Aborting."
+        exit 1
+    fi
+
+    local packaged_ver
+    packaged_ver="$(cat "$content_root/version" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "${packaged_ver#v}" != "${REMOTE_VERSION#v}" ]]; then
+        err "Update package version mismatch (expected $REMOTE_VERSION, got ${packaged_ver:-<empty>}). Please retry in a moment."
         exit 1
     fi
 
@@ -126,10 +133,7 @@ check_binary_compat() {
     return 0
 }
 
-REMOTE_VERSION_URL="https://raw.githubusercontent.com/${REPO}/refs/heads/main/version"
-# Source fallback URLs
-SOURCE_ZIP_URL="https://raw.githubusercontent.com/${REPO}/refs/heads/dist/source.zip"
-SHA256_URL="https://raw.githubusercontent.com/${REPO}/refs/heads/dist/source.zip.sha256"
+REMOTE_VERSION_URL="https://raw.githubusercontent.com/${REPO}/refs/heads/dist/version"
 
 TMP_DIR=""
 cleanup() {
@@ -144,7 +148,7 @@ else
 fi
 
 info "Local version: ${LOCAL_VERSION:-<none>}"
-REMOTE_VERSION="$(curl -sSL --fail --max-time 15 -H "User-Agent: Ballista-Updater" "$REMOTE_VERSION_URL" 2>/dev/null | tr -d '[:space:]' || true)"
+REMOTE_VERSION="$(curl -sSL --fail --max-time 15 -H "User-Agent: Ballista-Updater" -H "Cache-Control: no-cache" "$REMOTE_VERSION_URL" 2>/dev/null | tr -d '[:space:]' || true)"
 if [[ -z "$REMOTE_VERSION" ]]; then
     info "Offline or cannot reach the update server. Skipping update check."
     exit 0
@@ -163,6 +167,10 @@ if [[ -n "$LOCAL_VERSION" ]] && ! is_remote_newer "$REMOTE_VERSION" "$LOCAL_VERS
 fi
 
 info "Update available: ${LOCAL_VERSION:-<none>} -> $REMOTE_VERSION"
+
+# Source fallback URLs (cache-busted by release version)
+SOURCE_ZIP_URL="https://raw.githubusercontent.com/${REPO}/refs/heads/dist/source.zip?v=${REMOTE_VERSION}"
+SHA256_URL="https://raw.githubusercontent.com/${REPO}/refs/heads/dist/source.zip.sha256?v=${REMOTE_VERSION}"
 
 # Detect architecture and libc to select appropriate pre-built binary
 ARCH="$(uname -m)"
@@ -201,15 +209,15 @@ info "Detected target: $RUST_TARGET"
 TMP_DIR="$(mktemp -d)"
 BINARY_PATH="$TMP_DIR/ballista-${RUST_TARGET}.tar.gz"
 BINARY_EXTRACT_DIR="$TMP_DIR/binary-extract"
-BINARY_URL="https://raw.githubusercontent.com/${REPO}/refs/heads/dist/ballista-${RUST_TARGET}.tar.gz"
-BINARY_SHA256_URL="https://raw.githubusercontent.com/${REPO}/refs/heads/dist/ballista-${RUST_TARGET}.tar.gz.sha256"
+BINARY_URL="https://raw.githubusercontent.com/${REPO}/refs/heads/dist/ballista-${RUST_TARGET}.tar.gz?v=${REMOTE_VERSION}"
+BINARY_SHA256_URL="https://raw.githubusercontent.com/${REPO}/refs/heads/dist/ballista-${RUST_TARGET}.tar.gz.sha256?v=${REMOTE_VERSION}"
 
 # --- Try downloading pre-built binary first ---
 if [[ -n "$RUST_TARGET" ]]; then
     info "Attempting to download pre-built binary for $RUST_TARGET..."
-    if curl -sSL --fail --max-time 120 -H "User-Agent: Ballista-Updater" -o "$BINARY_PATH" "$BINARY_URL" 2>/dev/null && [[ -s "$BINARY_PATH" ]]; then
+    if curl -sSL --fail --max-time 120 -H "User-Agent: Ballista-Updater" -H "Cache-Control: no-cache" -o "$BINARY_PATH" "$BINARY_URL" 2>/dev/null && [[ -s "$BINARY_PATH" ]]; then
         info "Pre-built binary downloaded. Verifying SHA256..."
-        REMOTE_BIN_SHA="$(curl -sSL --fail --max-time 15 -H "User-Agent: Ballista-Updater" "$BINARY_SHA256_URL" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]' || true)"
+        REMOTE_BIN_SHA="$(curl -sSL --fail --max-time 15 -H "User-Agent: Ballista-Updater" -H "Cache-Control: no-cache" "$BINARY_SHA256_URL" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]' || true)"
         if [[ "$REMOTE_BIN_SHA" =~ ^[0-9a-f]{64}$ ]]; then
             LOCAL_BIN_SHA="$(sha256sum "$BINARY_PATH" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
             if [[ "$LOCAL_BIN_SHA" == "$REMOTE_BIN_SHA" ]]; then

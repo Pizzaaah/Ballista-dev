@@ -86,12 +86,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Create ZIP and SHA256
+      - name: Create ZIP, Version, and SHA256
         run: |
           mkdir -p output
           REPO_NAME="${GITHUB_REPOSITORY#*/}"
           git archive --format=zip --prefix="${REPO_NAME}-main/" --output=output/source.zip HEAD
           sha256sum output/source.zip | cut -d " " -f 1 > output/source.zip.sha256
+          tr -d '[:space:]' < version > output/version
+          printf '\n' >> output/version
+          test -s output/version || { echo "Missing or empty version file" >&2; exit 1; }
 
       - name: Upload source artifacts
         uses: actions/upload-artifact@v4
@@ -117,6 +120,7 @@ jobs:
           cp -r artifacts/. output/
           ls -la output/
           for f in \
+            version \
             source.zip source.zip.sha256 \
             ballista-x86_64-gnu.tar.gz ballista-x86_64-gnu.tar.gz.sha256 \
             ballista-aarch64-gnu.tar.gz ballista-aarch64-gnu.tar.gz.sha256; do

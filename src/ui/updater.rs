@@ -109,6 +109,50 @@ pub fn is_newer_version(remote: &str, local: &str) -> bool {
     false
 }
 
+/// Returns `true` when `a` and `b` represent the same numeric SemVer version.
+fn versions_equal(a: &str, b: &str) -> bool {
+    let (Some(pa), Some(pb)) = (parse_version_parts(a), parse_version_parts(b)) else {
+        return false;
+    };
+    let len = pa.len().max(pb.len());
+    (0..len).all(|i| pa.get(i).copied().unwrap_or(0) == pb.get(i).copied().unwrap_or(0))
+}
+
+/// Builds the `dist` branch version URL (published atomically alongside release artifacts).
+fn dist_version_url(repo: &str) -> String {
+    format!("https://raw.githubusercontent.com/{repo}/refs/heads/dist/version")
+}
+
+/// Builds a cache-busted `dist` branch artifact URL keyed to `version_tag` so GitHub Raw
+/// edge caches cannot serve stale binaries or archives from a previous release.
+fn dist_artifact_url(repo: &str, filename: &str, version_tag: &str) -> String {
+    let ver = version_tag.trim();
+    if ver.is_empty() {
+        format!("https://raw.githubusercontent.com/{repo}/refs/heads/dist/{filename}")
+    } else {
+        format!("https://raw.githubusercontent.com/{repo}/refs/heads/dist/{filename}?v={ver}")
+    }
+}
+
+/// Verifies that an extracted `source.zip` tree matches the expected `dist` release version.
+fn verify_extracted_package_version(content_root: &Path, expected_version: &str) -> Result<(), String> {
+    let ver_path = content_root.join("version");
+    let raw = fs::read_to_string(&ver_path)
+        .map_err(|_| "Downloaded update package is missing its version file.".to_string())?;
+    let packaged = raw.trim();
+    if !versions_equal(packaged, expected_version) {
+        let got = if packaged.is_empty() {
+            "<empty>"
+        } else {
+            packaged
+        };
+        return Err(format!(
+            "Update package version mismatch (expected {expected_version}, got {got}). Please retry in a moment."
+        ));
+    }
+    Ok(())
+}
+
 /// Builds the GitHub web URL for viewing the full changelog in the user's browser.
 pub fn changelog_web_url(repo: &str) -> String {
     format!("https://github.com/{repo}/blob/main/changelogs.md")
@@ -175,9 +219,19 @@ fn find_cargo_binary() -> Option<PathBuf> {
 }
 
 fn fetch_remote_version(repo: &str) -> Result<String, String> {
-    let remote_url = format!("https://raw.githubusercontent.com/{repo}/refs/heads/main/version");
+    let remote_url = dist_version_url(repo);
     let out = Command::new("curl")
-        .args(["-sSL", "--fail", "--max-time", "12", "-H", "User-Agent: Ballista", &remote_url])
+        .args([
+            "-sSL",
+            "--fail",
+            "--max-time",
+            "12",
+            "-H",
+            "User-Agent: Ballista",
+            "-H",
+            "Cache-Control: no-cache",
+            &remote_url,
+        ])
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("Could not run curl: {e}"))?;
@@ -186,8 +240,8 @@ fn fetch_remote_version(repo: &str) -> Result<String, String> {
         return Err("Unable to reach GitHub update server.".to_string());
     }
     let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if ver.is_empty() {
-        return Err("Update server returned an empty version.".to_string());
+    if ver.is_empty() || parse_version_parts(&ver).is_none() {
+        return Err("Update server returned an invalid version.".to_string());
     }
     Ok(ver)
 }
@@ -954,6 +1008,8 @@ fn verify_sha256_against_remote(
             "20",
             "-H",
             "User-Agent: Ballista-Updater",
+            "-H",
+            "Cache-Control: no-cache",
             sha_url,
         ])
         .stdin(Stdio::null())
@@ -1006,6 +1062,7 @@ fn verify_sha256_against_remote(
 /// compiling from source.
 fn try_prepare_prebuilt_binary(
     repo: &str,
+    remote_version: &str,
     tmp_dir: &Path,
     tx: &async_channel::Sender<WorkerEvent>,
     log: &mut UpdaterLogger,
@@ -1016,10 +1073,11 @@ fn try_prepare_prebuilt_binary(
     };
     log.line(&format!("[Ballista Updater] Detected target: {rust_target}"));
 
-    let binary_url =
-        format!("https://raw.githubusercontent.com/{repo}/refs/heads/dist/ballista-{rust_target}.tar.gz");
-    let binary_sha_url = format!("{binary_url}.sha256");
-    let binary_path = tmp_dir.join(format!("ballista-{rust_target}.tar.gz"));
+    let archive_name = format!("ballista-{rust_target}.tar.gz");
+    let sha_name = format!("{archive_name}.sha256");
+    let binary_url = dist_artifact_url(repo, &archive_name, remote_version);
+    let binary_sha_url = dist_artifact_url(repo, &sha_name, remote_version);
+    let binary_path = tmp_dir.join(&archive_name);
     let binary_extract_dir = tmp_dir.join("binary-extract");
 
     let expected_bytes = probe_content_length(&binary_url);
@@ -1111,12 +1169,12 @@ fn run_update_pipeline_inner(
     let _guard = TempGuard(tmp_dir.clone());
 
     // 1. Try pre-built binary first (falls back cleanly to source build if unavailable or incompatible)
-    let prebuilt_bin = try_prepare_prebuilt_binary(repo, &tmp_dir, tx, log);
+    let prebuilt_bin = try_prepare_prebuilt_binary(repo, remote_version, &tmp_dir, tx, log);
 
     // 2. Download & strictly verify source.zip (needed for bridge, icons, desktop metadata,
     //    and as compilation source if pre-built binary was unavailable/incompatible)
-    let zip_url = format!("https://raw.githubusercontent.com/{repo}/refs/heads/dist/source.zip");
-    let sha_url = format!("https://raw.githubusercontent.com/{repo}/refs/heads/dist/source.zip.sha256");
+    let zip_url = dist_artifact_url(repo, "source.zip", remote_version);
+    let sha_url = dist_artifact_url(repo, "source.zip.sha256", remote_version);
     let zip_path = tmp_dir.join("source.zip");
 
     let expected_bytes = probe_content_length(&zip_url);
@@ -1165,6 +1223,7 @@ fn run_update_pipeline_inner(
     if !content_root.join("Cargo.toml").is_file() {
         return Err("Update package is missing Cargo.toml.".to_string());
     }
+    verify_extracted_package_version(&content_root, remote_version)?;
     let _ = tx.send_blocking(WorkerEvent::InstallProgress(0.11));
 
     // 4. Sync into isolated build cache (`~/.cache/ballista/updater-src`) preserving `target/`
@@ -1219,7 +1278,16 @@ fn run_update_pipeline_inner(
 
 fn probe_content_length(url: &str) -> Option<u64> {
     let out = Command::new("curl")
-        .args(["-sSLI", "--max-time", "12", "-H", "User-Agent: Ballista-Updater", url])
+        .args([
+            "-sSLI",
+            "--max-time",
+            "12",
+            "-H",
+            "User-Agent: Ballista-Updater",
+            "-H",
+            "Cache-Control: no-cache",
+            url,
+        ])
         .stdin(Stdio::null())
         .output()
         .ok()?;
@@ -1256,6 +1324,8 @@ fn download_with_progress(
             "300",
             "-H",
             "User-Agent: Ballista-Updater",
+            "-H",
+            "Cache-Control: no-cache",
             "-o",
         ])
         .arg(dest)
@@ -1738,7 +1808,10 @@ exec "$2"
 
 #[cfg(test)]
 mod tests {
-    use super::{changelog_web_url, is_ldd_output_compatible, is_newer_version};
+    use super::{
+        changelog_web_url, dist_artifact_url, dist_version_url, is_ldd_output_compatible,
+        is_newer_version, verify_extracted_package_version, versions_equal,
+    };
 
     #[test]
     fn semver_update_check_only_prompts_when_remote_is_strictly_newer() {
@@ -1753,6 +1826,53 @@ mod tests {
         assert!(!is_newer_version("0.0.9", "0.1.4"));
         assert!(!is_newer_version("", "0.1.4"));
         assert!(!is_newer_version("not-a-version", "0.1.4"));
+    }
+
+    #[test]
+    fn dist_urls_target_dist_branch_and_cache_bust_artifacts_without_breaking_sha_suffix() {
+        assert_eq!(
+            dist_version_url("oparada1988/Ballista"),
+            "https://raw.githubusercontent.com/oparada1988/Ballista/refs/heads/dist/version"
+        );
+        assert_eq!(
+            dist_artifact_url("oparada1988/Ballista", "ballista-x86_64-gnu.tar.gz", "0.5.1"),
+            "https://raw.githubusercontent.com/oparada1988/Ballista/refs/heads/dist/ballista-x86_64-gnu.tar.gz?v=0.5.1"
+        );
+        assert_eq!(
+            dist_artifact_url("oparada1988/Ballista", "ballista-x86_64-gnu.tar.gz.sha256", "0.5.1"),
+            "https://raw.githubusercontent.com/oparada1988/Ballista/refs/heads/dist/ballista-x86_64-gnu.tar.gz.sha256?v=0.5.1"
+        );
+        assert_eq!(
+            dist_artifact_url("oparada1988/Ballista", "source.zip", ""),
+            "https://raw.githubusercontent.com/oparada1988/Ballista/refs/heads/dist/source.zip"
+        );
+    }
+
+    #[test]
+    fn verify_extracted_package_version_accepts_match_and_rejects_stale_or_missing() {
+        assert!(versions_equal("0.5.1", "v0.5.1"));
+        assert!(!versions_equal("0.5.0", "0.5.1"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ballista-updater-ver-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Missing version file fails
+        assert!(verify_extracted_package_version(&tmp, "0.5.1").is_err());
+
+        // Stale package version fails
+        std::fs::write(tmp.join("version"), "0.5.0\n").unwrap();
+        let err = verify_extracted_package_version(&tmp, "0.5.1").unwrap_err();
+        assert!(err.contains("expected 0.5.1, got 0.5.0"));
+
+        // Exact matching version passes
+        std::fs::write(tmp.join("version"), "0.5.1\n").unwrap();
+        assert!(verify_extracted_package_version(&tmp, "0.5.1").is_ok());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

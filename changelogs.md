@@ -1,5 +1,14 @@
 # Changelogs
 
+## 0.5.1
+- **Ballista Store "Update All" Batch Updater**:
+  - Added a glowing amber **`Update All (N)`** button in the **Installed Plugins** header whenever 2 or more plugin/pack updates are available (and updated the header bar CTA to display **`Updates Available (N)`** with immediate badge sync to the main window).
+  - Runs sequential updates off-thread across native plugins, `Ballista Core`, StreamController plugins, Icon Packs, and Wallpaper Packs with an inline live progress banner (`Updating <Plugin> (vX → vY)...`), concurrency locks against overlapping clicks, a single atomic rescan/hot-reload upon completion, and clear partial-failure reporting if any single download fails.
+- **Atomic `dist/version` Release Check & Stale-Cache Protection** (reported by `@Pizzaaah`):
+  - Updated `.github/workflows/build-zip.yml` to publish `version` atomically onto the `dist` branch alongside `source.zip`, pre-built `x86_64`/`aarch64` tarballs, and `.sha256` checksums.
+  - Switched both the GUI updater (`src/ui/updater.rs`) and CLI `updater.sh` to check **`refs/heads/dist/version`** instead of `main/version` so users are never prompted to update while CI is still building new release packages.
+  - Added `?v=<version>` cache-busting, `Cache-Control: no-cache`, and extracted `source.zip` version verification before replacing `~/.local/bin/ballista` to guard against CDN edge cache skew.
+
 ## 0.5.0
 - **Pre-Built Binary Updater & Automated CI Builds** (contribution by `@Pizzaaah`):
   - Added automated `x86_64` and `aarch64` Linux release binary builds (`ubuntu-24.04` / `ubuntu-24.04-arm`) to the `dist` updater workflow alongside `source.zip`.

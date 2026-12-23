@@ -1063,6 +1063,19 @@ window.ballista-floating-dock {
     border-radius: 12px;
 }
 
+.store-batch-update-card {
+    background-color: @ballista_card_bg;
+    border: 1px solid rgba(217, 119, 6, 0.42);
+    border-radius: 10px;
+    padding: 10px 14px;
+}
+
+.store-batch-update-status {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: @ballista_fg;
+}
+
 .store-search-entry {
     background-color: @ballista_card_bg;
     border: 1px solid @ballista_border;

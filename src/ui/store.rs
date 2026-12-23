@@ -205,6 +205,113 @@ pub struct PluginUpdateSummary {
     pub latest_version: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingCatalogUpdate {
+    id: String,
+    name: String,
+    installed_version: String,
+    latest_version: String,
+    runtime: PluginRuntime,
+    download_url: String,
+}
+
+enum BatchUpdateEvent {
+    Starting {
+        index: usize,
+        total: usize,
+        name: String,
+        installed_version: String,
+        latest_version: String,
+    },
+    ItemFinished {
+        index: usize,
+        total: usize,
+        id: String,
+        name: String,
+        result: Result<(), String>,
+    },
+    AllDone {
+        succeeded: usize,
+        failures: Vec<(String, String)>,
+    },
+}
+
+fn collect_pending_catalog_updates(
+    catalog: &[PluginInfo],
+    installed_version: impl Fn(&str) -> Option<String>,
+) -> Vec<PendingCatalogUpdate> {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut updates = Vec::new();
+    for item in catalog {
+        if item.id.trim().is_empty() {
+            continue;
+        }
+        let Some(url) = item
+            .download_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        else {
+            continue;
+        };
+        let Some(inst_ver) = installed_version(&item.id) else {
+            continue;
+        };
+        if is_newer_version(&item.version, &inst_ver) && seen.insert(item.id.as_str()) {
+            updates.push(PendingCatalogUpdate {
+                id: item.id.clone(),
+                name: item.name.clone(),
+                installed_version: inst_ver,
+                latest_version: item.version.clone(),
+                runtime: item.runtime.clone(),
+                download_url: url.to_string(),
+            });
+        }
+    }
+    updates.sort_by(|a, b| {
+        is_protected_core_pack(&b.id)
+            .cmp(&is_protected_core_pack(&a.id))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    updates
+}
+
+fn should_show_update_all(pending_count: usize) -> bool {
+    pending_count >= 2
+}
+
+fn format_update_all_label(pending_count: usize) -> String {
+    format!("Update All ({pending_count})")
+}
+
+fn format_header_updates_label(pending_count: usize) -> String {
+    match pending_count {
+        0 => "My Plugins".to_string(),
+        1 => "Updates Available".to_string(),
+        n => format!("Updates Available ({n})"),
+    }
+}
+
+fn format_batch_update_error_summary(succeeded: usize, failures: &[(String, String)]) -> String {
+    let fail_count = failures.len();
+    let fail_noun = if fail_count == 1 { "update" } else { "updates" };
+    let header = if succeeded > 0 {
+        let ok_noun = if succeeded == 1 { "plugin" } else { "plugins" };
+        format!("Updated {succeeded} {ok_noun}, but {fail_count} {fail_noun} failed:")
+    } else {
+        let noun = if fail_count == 1 { "plugin" } else { "plugins" };
+        format!("Failed to update {fail_count} {noun}:")
+    };
+    let mut lines = Vec::with_capacity(failures.len() + 2);
+    lines.push(header);
+    lines.push(String::new());
+    for (name, err) in failures {
+        lines.push(format!("• {name}: {err}"));
+    }
+    lines.join("\n")
+}
+
 pub fn format_store_updates_tooltip(updates: &[PluginUpdateSummary]) -> String {
     if updates.is_empty() {
         return "Plugin Store / Marketplace".to_string();
@@ -1488,7 +1595,11 @@ pub fn create_store_window_at_category(
 
     let installed_content = Box::new(Orientation::Vertical, 14);
 
+    let installed_header_row = Box::new(Orientation::Horizontal, 12);
+    installed_header_row.set_hexpand(true);
+
     let installed_header_box = Box::new(Orientation::Vertical, 2);
+    installed_header_box.set_hexpand(true);
     let inst_title = Label::new(Some("Installed Plugins"));
     inst_title.add_css_class("store-section-title");
     inst_title.set_xalign(0.0);
@@ -1499,7 +1610,52 @@ pub fn create_store_window_at_category(
 
     installed_header_box.append(&inst_title);
     installed_header_box.append(&inst_sub);
-    installed_content.append(&installed_header_box);
+
+    let update_all_btn = Button::new();
+    update_all_btn.add_css_class("store-updates-amber-btn");
+    update_all_btn.set_valign(gtk::Align::Center);
+    update_all_btn.set_halign(gtk::Align::End);
+    update_all_btn.set_visible(false);
+
+    let update_all_btn_box = Box::new(Orientation::Horizontal, 6);
+    update_all_btn_box.set_halign(gtk::Align::Center);
+    update_all_btn_box.set_valign(gtk::Align::Center);
+    let update_all_ico = Image::from_icon_name("software-update-available-symbolic");
+    update_all_ico.set_pixel_size(14);
+    let update_all_btn_lbl = Label::new(Some("Update All"));
+    update_all_btn_box.append(&update_all_ico);
+    update_all_btn_box.append(&update_all_btn_lbl);
+    update_all_btn.set_child(Some(&update_all_btn_box));
+
+    installed_header_row.append(&installed_header_box);
+    installed_header_row.append(&update_all_btn);
+    installed_content.append(&installed_header_row);
+
+    let batch_progress_box = Box::new(Orientation::Vertical, 6);
+    batch_progress_box.add_css_class("store-batch-update-card");
+    batch_progress_box.set_visible(false);
+
+    let batch_status_row = Box::new(Orientation::Horizontal, 8);
+    let batch_status_ico = Image::from_icon_name("software-update-available-symbolic");
+    batch_status_ico.set_pixel_size(14);
+    let batch_status_lbl = Label::new(Some("Preparing plugin updates..."));
+    batch_status_lbl.add_css_class("store-batch-update-status");
+    batch_status_lbl.set_xalign(0.0);
+    batch_status_lbl.set_hexpand(true);
+    batch_status_lbl.set_ellipsize(pango::EllipsizeMode::End);
+    let batch_counter_lbl = Label::new(None);
+    batch_counter_lbl.add_css_class("dim-label");
+    batch_status_row.append(&batch_status_ico);
+    batch_status_row.append(&batch_status_lbl);
+    batch_status_row.append(&batch_counter_lbl);
+
+    let batch_pbar = gtk::ProgressBar::new();
+    batch_pbar.add_css_class("store-pbar");
+    batch_pbar.set_hexpand(true);
+
+    batch_progress_box.append(&batch_status_row);
+    batch_progress_box.append(&batch_pbar);
+    installed_content.append(&batch_progress_box);
 
     let installed_list_box = Box::new(Orientation::Vertical, 10);
     installed_content.append(&installed_list_box);
@@ -1507,37 +1663,89 @@ pub fn create_store_window_at_category(
     installed_scrolled.set_child(Some(&installed_content));
     installed_page_box.append(&installed_scrolled);
 
+    // Concurrency guards so single-row and batch updates never overlap
+    let batch_updating: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let active_single_updates: Rc<Cell<usize>> = Rc::new(Cell::new(0));
+
     // Helper to refresh the Installed Plugins view
     let pm_inst_refresh = plugin_manager.clone();
     let on_inst_refresh_cb = on_plugin_installed.clone();
     let list_box_ref = installed_list_box.clone();
 
-    // Helper to refresh header status ("My Plugins" vs "Updates Available" in amber)
+    // Helper to refresh header status ("My Plugins" vs "Updates Available" in amber) and "Update All" CTA
     let my_plugins_btn_ref = my_plugins_btn.clone();
+    let update_all_btn_hdr = update_all_btn.clone();
+    let update_all_lbl_hdr = update_all_btn_lbl.clone();
+    let batch_updating_hdr = batch_updating.clone();
+    let active_single_hdr = active_single_updates.clone();
     let pm_hdr = plugin_manager.clone();
     let cat_hdr = plugins_catalog.clone();
+    let on_updates_hdr = on_updates_changed.clone();
     let refresh_header_status = Rc::new(move || {
-        let pm_b = pm_hdr.borrow();
-        let cat_b = cat_hdr.borrow();
-        let mut has_update = false;
-        for c in cat_b.iter() {
-            if let Some(inst_ver) = effective_installed_version(&pm_b, &c.id) {
-                if is_newer_version(&c.version, &inst_ver) {
-                    has_update = true;
-                    break;
+        let (all_update_summaries, pending_downloadable_count) = {
+            let pm_b = pm_hdr.borrow();
+            let cat_b = cat_hdr.borrow();
+            let mut summaries: Vec<PluginUpdateSummary> = Vec::new();
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for c in cat_b.iter() {
+                if let Some(inst_ver) = effective_installed_version(&pm_b, &c.id) {
+                    if is_newer_version(&c.version, &inst_ver) && seen.insert(c.id.as_str()) {
+                        summaries.push(PluginUpdateSummary {
+                            id: c.id.clone(),
+                            name: c.name.clone(),
+                            installed_version: inst_ver,
+                            latest_version: c.version.clone(),
+                        });
+                    }
                 }
             }
-        }
-        if has_update {
-            my_plugins_btn_ref.set_label("Updates Available");
+            summaries.sort_by(|a, b| {
+                a.name
+                    .to_lowercase()
+                    .cmp(&b.name.to_lowercase())
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let downloadable =
+                collect_pending_catalog_updates(&cat_b, |id| effective_installed_version(&pm_b, id))
+                    .len();
+            (summaries, downloadable)
+        };
+
+        let update_count = all_update_summaries.len();
+        my_plugins_btn_ref.set_label(&format_header_updates_label(update_count));
+        if update_count > 0 {
             my_plugins_btn_ref.remove_css_class("store-updates-btn");
             my_plugins_btn_ref.add_css_class("store-updates-amber-btn");
-            my_plugins_btn_ref.set_tooltip_text(Some("Plugin updates are available. Click to review."));
+            let tip = if update_count == 1 {
+                "1 plugin update available. Click to review.".to_string()
+            } else {
+                format!("{update_count} plugin updates available. Click to review or Update All.")
+            };
+            my_plugins_btn_ref.set_tooltip_text(Some(&tip));
         } else {
-            my_plugins_btn_ref.set_label("My Plugins");
             my_plugins_btn_ref.remove_css_class("store-updates-amber-btn");
             my_plugins_btn_ref.add_css_class("store-updates-btn");
             my_plugins_btn_ref.set_tooltip_text(Some("Manage installed plugins"));
+        }
+
+        if batch_updating_hdr.get() {
+            update_all_btn_hdr.set_visible(true);
+            update_all_btn_hdr.set_sensitive(false);
+        } else if should_show_update_all(pending_downloadable_count) {
+            update_all_lbl_hdr.set_text(&format_update_all_label(pending_downloadable_count));
+            update_all_btn_hdr.remove_css_class("btn-downloading");
+            update_all_btn_hdr.add_css_class("store-updates-amber-btn");
+            update_all_btn_hdr.set_sensitive(active_single_hdr.get() == 0);
+            update_all_btn_hdr.set_tooltip_text(Some(&format!(
+                "Download and install all {pending_downloadable_count} available plugin updates"
+            )));
+            update_all_btn_hdr.set_visible(true);
+        } else {
+            update_all_btn_hdr.set_visible(false);
+        }
+
+        if let Some(ref cb) = on_updates_hdr {
+            cb(all_update_summaries);
         }
     });
 
@@ -1560,11 +1768,16 @@ pub fn create_store_window_at_category(
         let self_cell = render_installed_list_cell.clone();
         let on_settings_inner = on_open_plugin_settings.clone();
         let win_inst = window.clone();
+        let batch_updating_list = batch_updating.clone();
+        let active_single_list = active_single_updates.clone();
+        let update_all_btn_list = update_all_btn.clone();
 
         Rc::new(move || {
             while let Some(child) = list_box_inner.first_child() {
                 list_box_inner.remove(&child);
             }
+
+            let is_batch_running = batch_updating_list.get();
 
             let pm = pm_inner.borrow();
             let cat_b = catalog_copy.borrow();
@@ -1777,6 +1990,7 @@ pub fn create_store_window_at_category(
                             let update_btn = Button::with_label(&update_lbl);
                             update_btn.add_css_class("store-updates-amber-btn");
                             update_btn.set_valign(gtk::Align::Center);
+                            update_btn.set_sensitive(!is_batch_running);
 
                             let btn_up_clone = update_btn.clone();
                             let pm_up = pm_inner.clone();
@@ -1786,8 +2000,16 @@ pub fn create_store_window_at_category(
                             let refresh_cta_click = refresh_det_cta.clone();
                             let self_cell_clone = self_cell.clone();
                             let rt_up = cat_item.runtime.clone();
+                            let batch_guard = batch_updating_list.clone();
+                            let single_guard = active_single_list.clone();
+                            let upd_all_btn_guard = update_all_btn_list.clone();
 
                             update_btn.connect_clicked(move |_| {
+                                if batch_guard.get() {
+                                    return;
+                                }
+                                single_guard.set(single_guard.get() + 1);
+                                upd_all_btn_guard.set_sensitive(false);
                                 btn_up_clone.set_label("Updating...");
                                 btn_up_clone.set_sensitive(false);
 
@@ -1809,9 +2031,11 @@ pub fn create_store_window_at_category(
                                 let ref_cat = refresh_cat_click.clone();
                                 let ref_cta = refresh_cta_click.clone();
                                 let self_done = self_cell_clone.clone();
+                                let single_done = single_guard.clone();
 
                                 glib::spawn_future_local(async move {
                                     if let Ok(res) = rx.recv().await {
+                                        single_done.set(single_done.get().saturating_sub(1));
                                         match res {
                                             Ok(()) => {
                                                 pm_done.borrow_mut().rescan_plugins();
@@ -1831,6 +2055,7 @@ pub fn create_store_window_at_category(
                                                 tracing::error!("Failed to update Ballista Core: {e}");
                                                 btn_done.set_label("Retry Update");
                                                 btn_done.set_sensitive(true);
+                                                ref_hdr();
                                             }
                                         }
                                     }
@@ -1839,6 +2064,7 @@ pub fn create_store_window_at_category(
                             btn_box.append(&update_btn);
                         } else {
                             let update_split = build_update_split_button(&update_lbl, make_uninstall_handler);
+                            update_split.set_sensitive(!is_batch_running);
 
                             let split_up_clone = update_split.clone();
                             let pm_up = pm_inner.clone();
@@ -1848,8 +2074,16 @@ pub fn create_store_window_at_category(
                             let refresh_cta_click = refresh_det_cta.clone();
                             let self_cell_clone = self_cell.clone();
                             let rt_up = cat_item.runtime.clone();
+                            let batch_guard = batch_updating_list.clone();
+                            let single_guard = active_single_list.clone();
+                            let upd_all_btn_guard = update_all_btn_list.clone();
 
                             update_split.connect_clicked(move |_| {
+                                if batch_guard.get() {
+                                    return;
+                                }
+                                single_guard.set(single_guard.get() + 1);
+                                upd_all_btn_guard.set_sensitive(false);
                                 split_up_clone.set_label("Updating...");
                                 split_up_clone.set_sensitive(false);
 
@@ -1871,9 +2105,11 @@ pub fn create_store_window_at_category(
                                 let ref_cat = refresh_cat_click.clone();
                                 let ref_cta = refresh_cta_click.clone();
                                 let self_done = self_cell_clone.clone();
+                                let single_done = single_guard.clone();
 
                                 glib::spawn_future_local(async move {
                                     if let Ok(res) = rx.recv().await {
+                                        single_done.set(single_done.get().saturating_sub(1));
                                         match res {
                                             Ok(()) => {
                                                 pm_done.borrow_mut().rescan_plugins();
@@ -1893,6 +2129,7 @@ pub fn create_store_window_at_category(
                                                 tracing::error!("Failed to update plugin: {e}");
                                                 split_done.set_label("Retry Update");
                                                 split_done.set_sensitive(true);
+                                                ref_hdr();
                                             }
                                         }
                                     }
@@ -1909,6 +2146,7 @@ pub fn create_store_window_at_category(
                         btn_box.append(&core_badge);
                     } else {
                         let installed_menu = build_installed_menu_button(make_uninstall_handler);
+                        installed_menu.set_sensitive(!is_batch_running);
                         btn_box.append(&installed_menu);
                     }
 
@@ -1950,6 +2188,205 @@ pub fn create_store_window_at_category(
         })
     };
     *render_installed_list_cell.borrow_mut() = Some(render_installed_list.clone());
+
+    // Wire "Update All" sequential batch updater (shown only when >= 2 plugin updates are pending)
+    {
+        let btn_click = update_all_btn.clone();
+        let lbl_click = update_all_btn_lbl.clone();
+        let prog_box_click = batch_progress_box.clone();
+        let status_lbl_click = batch_status_lbl.clone();
+        let counter_lbl_click = batch_counter_lbl.clone();
+        let pbar_click = batch_pbar.clone();
+        let batch_flag_click = batch_updating.clone();
+        let single_flag_click = active_single_updates.clone();
+        let pm_batch = plugin_manager.clone();
+        let cat_batch = plugins_catalog.clone();
+        let on_done_batch = on_plugin_installed.clone();
+        let on_updates_batch = on_updates_changed.clone();
+        let ref_hdr_batch = refresh_header_status.clone();
+        let ref_cat_batch = refresh_main_catalog_cell.clone();
+        let ref_cta_batch = refresh_detail_cta_cell.clone();
+        let ref_inst_batch = render_installed_list_cell.clone();
+        let win_weak_batch = window.downgrade();
+
+        update_all_btn.connect_clicked(move |_| {
+            if batch_flag_click.get() || single_flag_click.get() > 0 {
+                return;
+            }
+            let (targets, p_dir) = {
+                let pm_b = pm_batch.borrow();
+                let cat_b = cat_batch.borrow();
+                let list = collect_pending_catalog_updates(&cat_b, |id| {
+                    effective_installed_version(&pm_b, id)
+                });
+                (list, pm_b.plugins_dir.clone())
+            };
+            if targets.is_empty() {
+                ref_hdr_batch();
+                return;
+            }
+
+            let total = targets.len();
+            batch_flag_click.set(true);
+            btn_click.set_sensitive(false);
+            btn_click.remove_css_class("store-updates-amber-btn");
+            btn_click.add_css_class("btn-downloading");
+            lbl_click.set_text(&format!("Updating 1/{total}..."));
+            status_lbl_click.set_text("Preparing plugin updates...");
+            counter_lbl_click.set_text(&format!("0 / {total}"));
+            pbar_click.set_fraction(0.0);
+            prog_box_click.set_visible(true);
+
+            // Re-render installed rows so individual Update / Uninstall buttons disable while batch runs
+            if let Some(ref r) = *ref_inst_batch.borrow() {
+                r();
+            }
+            if let Some(ref cta) = *ref_cta_batch.borrow() {
+                cta();
+            }
+
+            let (tx, rx) = async_channel::unbounded::<BatchUpdateEvent>();
+            std::thread::spawn(move || {
+                let mut succeeded = 0usize;
+                let mut failures: Vec<(String, String)> = Vec::new();
+                for (index, item) in targets.iter().enumerate() {
+                    tracing::info!(
+                        "Update All ({}/{}): updating '{}' ({} -> {})",
+                        index + 1,
+                        total,
+                        item.id,
+                        item.installed_version,
+                        item.latest_version,
+                    );
+                    let _ = tx.send_blocking(BatchUpdateEvent::Starting {
+                        index,
+                        total,
+                        name: item.name.clone(),
+                        installed_version: item.installed_version.clone(),
+                        latest_version: item.latest_version.clone(),
+                    });
+                    let result = download_and_install_catalog_item(
+                        &item.runtime,
+                        &p_dir,
+                        &item.id,
+                        &item.download_url,
+                    );
+                    match &result {
+                        Ok(()) => succeeded += 1,
+                        Err(e) => failures.push((item.name.clone(), e.clone())),
+                    }
+                    let _ = tx.send_blocking(BatchUpdateEvent::ItemFinished {
+                        index,
+                        total,
+                        id: item.id.clone(),
+                        name: item.name.clone(),
+                        result,
+                    });
+                }
+                let _ = tx.send_blocking(BatchUpdateEvent::AllDone {
+                    succeeded,
+                    failures,
+                });
+            });
+
+            let lbl_rx = lbl_click.clone();
+            let prog_box_rx = prog_box_click.clone();
+            let status_lbl_rx = status_lbl_click.clone();
+            let counter_lbl_rx = counter_lbl_click.clone();
+            let pbar_rx = pbar_click.clone();
+            let batch_flag_rx = batch_flag_click.clone();
+            let pm_rx = pm_batch.clone();
+            let on_done_rx = on_done_batch.clone();
+            let on_updates_rx = on_updates_batch.clone();
+            let ref_hdr_rx = ref_hdr_batch.clone();
+            let ref_cat_rx = ref_cat_batch.clone();
+            let ref_cta_rx = ref_cta_batch.clone();
+            let ref_inst_rx = ref_inst_batch.clone();
+            let win_weak_rx = win_weak_batch.clone();
+
+            glib::spawn_future_local(async move {
+                while let Ok(evt) = rx.recv().await {
+                    match evt {
+                        BatchUpdateEvent::Starting {
+                            index,
+                            total,
+                            name,
+                            installed_version,
+                            latest_version,
+                        } => {
+                            if win_weak_rx.upgrade().is_some() {
+                                let step = index + 1;
+                                lbl_rx.set_text(&format!("Updating {step}/{total}..."));
+                                status_lbl_rx.set_text(&format!(
+                                    "Updating {name} ({} → {})...",
+                                    format_version_tag(&installed_version),
+                                    format_version_tag(&latest_version)
+                                ));
+                                counter_lbl_rx.set_text(&format!("{step} / {total}"));
+                                let frac = ((index as f64) + 0.1) / (total.max(1) as f64);
+                                pbar_rx.set_fraction(frac.clamp(0.0, 0.98));
+                            }
+                        }
+                        BatchUpdateEvent::ItemFinished {
+                            index,
+                            total,
+                            id,
+                            name,
+                            result,
+                        } => {
+                            if let Err(e) = result {
+                                tracing::error!(
+                                    "Failed to update plugin '{}' ({}) during Update All: {e}",
+                                    name,
+                                    id
+                                );
+                            }
+                            if win_weak_rx.upgrade().is_some() {
+                                let frac = ((index + 1) as f64) / (total.max(1) as f64);
+                                pbar_rx.set_fraction(frac.clamp(0.0, 1.0));
+                            }
+                        }
+                        BatchUpdateEvent::AllDone {
+                            succeeded,
+                            failures,
+                        } => {
+                            batch_flag_rx.set(false);
+                            if succeeded > 0 {
+                                pm_rx.borrow_mut().rescan_plugins();
+                                on_done_rx();
+                            }
+                            if let Some(win) = win_weak_rx.upgrade() {
+                                prog_box_rx.set_visible(false);
+                                ref_hdr_rx();
+                                if let Some(ref rc) = *ref_cat_rx.borrow() {
+                                    rc();
+                                }
+                                if let Some(ref cta) = *ref_cta_rx.borrow() {
+                                    cta();
+                                }
+                                if let Some(ref r) = *ref_inst_rx.borrow() {
+                                    r();
+                                }
+                                if !failures.is_empty() {
+                                    let title = if succeeded > 0 {
+                                        "Some Updates Failed"
+                                    } else {
+                                        "Updates Failed"
+                                    };
+                                    let summary =
+                                        format_batch_update_error_summary(succeeded, &failures);
+                                    show_plugin_install_error_dialog(&win, title, &summary);
+                                }
+                            } else if let Some(ref cb) = on_updates_rx {
+                                cb(check_cached_plugin_updates(&pm_rx.borrow()));
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        });
+    }
 
     // =========================================================================
     // Connect Navigation & Transitions
@@ -2002,11 +2439,13 @@ pub fn create_store_window_at_category(
         let pbar = detail_pbar.clone();
         let ver_lbl = detail_version_lbl.clone();
         let ver_arrow = detail_version_arrow.clone();
+        let batch_cta = batch_updating.clone();
 
         Rc::new(move || {
             let Some(plugin) = cur_plugin.borrow().clone() else {
                 return;
             };
+            let is_batch_running = batch_cta.get();
             let pm_b = pm_cta.borrow();
             let is_core_pack = is_protected_core_pack(&plugin.id);
             let installed_ver = effective_installed_version(&pm_b, &plugin.id);
@@ -2051,7 +2490,7 @@ pub fn create_store_window_at_category(
                 if has_update {
                     action_btn.set_label(&format!("Update {}", format_version_tag(&plugin.version)));
                     action_btn.add_css_class("store-updates-amber-btn");
-                    action_btn.set_sensitive(true);
+                    action_btn.set_sensitive(!is_batch_running);
                 } else {
                     action_btn.set_label("✓ Built-in");
                     action_btn.add_css_class("btn-installed");
@@ -2061,20 +2500,20 @@ pub fn create_store_window_at_category(
             } else if is_installed && has_update {
                 action_btn.set_visible(false);
                 update_split.set_label(&format!("Update {}", format_version_tag(&plugin.version)));
-                update_split.set_sensitive(true);
+                update_split.set_sensitive(!is_batch_running);
                 update_split.set_visible(true);
                 installed_menu.set_visible(false);
                 settings_btn.set_visible(has_settings);
             } else if is_installed {
                 action_btn.set_visible(false);
                 update_split.set_visible(false);
-                installed_menu.set_sensitive(true);
+                installed_menu.set_sensitive(!is_batch_running);
                 installed_menu.set_visible(true);
                 settings_btn.set_visible(has_settings);
             } else {
                 action_btn.set_label("Install");
                 action_btn.add_css_class("btn-install");
-                action_btn.set_sensitive(true);
+                action_btn.set_sensitive(!is_batch_running);
                 action_btn.set_visible(true);
                 update_split.set_visible(false);
                 installed_menu.set_visible(false);
@@ -2294,8 +2733,12 @@ pub fn create_store_window_at_category(
         let ref_cta_action = refresh_detail_cta_cell.clone();
         let ref_act_action = render_detail_actions_cell.clone();
         let ref_inst_list_action = render_installed_list_cell.clone();
+        let batch_detail_guard = batch_updating.clone();
 
         Rc::new(move || {
+            if batch_detail_guard.get() {
+                return;
+            }
             let Some(plugin) = cur_plugin_click.borrow().clone() else {
                 return;
             };
@@ -4904,5 +5347,139 @@ mod tests {
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].id, crate::native_sdk::BALLISTA_CORE_MARKET_ID);
         assert_eq!(updates[0].latest_version, "1.0.1");
+    }
+
+    #[test]
+    fn collect_pending_catalog_updates_filters_dedups_and_sorts_core_first() {
+        let make_item = |id: &str, name: &str, ver: &str, rt: PluginRuntime, url: Option<&str>| {
+            let mut p = dummy_plugin(id);
+            p.name = name.to_string();
+            p.version = ver.to_string();
+            p.runtime = rt;
+            p.download_url = url.map(|u| u.to_string());
+            p
+        };
+
+        let catalog = vec![
+            make_item(
+                "com_oparada_BallistaWeather",
+                "Ballista Weather",
+                "0.2.0",
+                PluginRuntime::Ballista,
+                Some("https://example.com/weather.zip"),
+            ),
+            make_item(
+                crate::native_sdk::BALLISTA_CORE_MARKET_ID,
+                "Ballista Core",
+                "1.0.3",
+                PluginRuntime::Ballista,
+                Some("https://example.com/core.zip"),
+            ),
+            make_item(
+                "com_oparada_BallistaOBS",
+                "OBS Studio",
+                "0.3.0",
+                PluginRuntime::Ballista,
+                Some("https://example.com/obs.zip"),
+            ),
+            // Duplicate catalog ID must be ignored
+            make_item(
+                "com_oparada_BallistaOBS",
+                "OBS Studio",
+                "0.3.0",
+                PluginRuntime::Ballista,
+                Some("https://example.com/obs-dup.zip"),
+            ),
+            // Missing download_url cannot be batch-updated
+            make_item(
+                "com_oparada_NoUrl",
+                "No URL Plugin",
+                "2.0.0",
+                PluginRuntime::Ballista,
+                Some("   "),
+            ),
+            // Already up to date
+            make_item(
+                "com_oparada_MusicAssistant",
+                "Music Assistant",
+                "0.1.2",
+                PluginRuntime::Ballista,
+                Some("https://example.com/ma.zip"),
+            ),
+            // Not installed
+            make_item(
+                "com_other_Uninstalled",
+                "Uninstalled",
+                "5.0.0",
+                PluginRuntime::StreamController,
+                Some("https://example.com/uninst.zip"),
+            ),
+            // Asset pack with newer version
+            make_item(
+                "pack_neon_icons",
+                "Neon Icons",
+                "1.1.0",
+                PluginRuntime::IconPack,
+                Some("https://example.com/neon.zip"),
+            ),
+        ];
+
+        let mut installed = std::collections::HashMap::new();
+        installed.insert(
+            crate::native_sdk::BALLISTA_CORE_MARKET_ID.to_string(),
+            "1.0.2".to_string(),
+        );
+        installed.insert("com_oparada_BallistaWeather".to_string(), "0.1.9".to_string());
+        installed.insert("com_oparada_BallistaOBS".to_string(), "0.2.5".to_string());
+        installed.insert("com_oparada_NoUrl".to_string(), "1.0.0".to_string());
+        installed.insert("com_oparada_MusicAssistant".to_string(), "0.1.2".to_string());
+        installed.insert("pack_neon_icons".to_string(), "1.0.0".to_string());
+
+        let pending = collect_pending_catalog_updates(&catalog, |id| installed.get(id).cloned());
+        let ids: Vec<&str> = pending.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                crate::native_sdk::BALLISTA_CORE_MARKET_ID,
+                "com_oparada_BallistaWeather",
+                "pack_neon_icons",
+                "com_oparada_BallistaOBS",
+            ]
+        );
+        assert_eq!(pending[2].runtime, PluginRuntime::IconPack);
+        assert_eq!(pending[0].installed_version, "1.0.2");
+        assert_eq!(pending[0].latest_version, "1.0.3");
+    }
+
+    #[test]
+    fn update_all_threshold_and_labels_require_multiple_updates() {
+        assert!(!should_show_update_all(0));
+        assert!(!should_show_update_all(1));
+        assert!(should_show_update_all(2));
+        assert!(should_show_update_all(5));
+
+        assert_eq!(format_update_all_label(2), "Update All (2)");
+        assert_eq!(format_update_all_label(4), "Update All (4)");
+
+        assert_eq!(format_header_updates_label(0), "My Plugins");
+        assert_eq!(format_header_updates_label(1), "Updates Available");
+        assert_eq!(format_header_updates_label(3), "Updates Available (3)");
+    }
+
+    #[test]
+    fn batch_update_error_summary_formats_partial_and_total_failures() {
+        let single_fail = vec![("OBS Studio".to_string(), "HTTP 502".to_string())];
+        let partial = format_batch_update_error_summary(2, &single_fail);
+        assert!(partial.starts_with("Updated 2 plugins, but 1 update failed:"));
+        assert!(partial.contains("• OBS Studio: HTTP 502"));
+
+        let multi_fail = vec![
+            ("OBS Studio".to_string(), "timeout".to_string()),
+            ("Weather".to_string(), "bad zip".to_string()),
+        ];
+        let total = format_batch_update_error_summary(0, &multi_fail);
+        assert!(total.starts_with("Failed to update 2 plugins:"));
+        assert!(total.contains("• OBS Studio: timeout"));
+        assert!(total.contains("• Weather: bad zip"));
     }
 }
