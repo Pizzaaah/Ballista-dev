@@ -2,10 +2,8 @@
 # ==============================================================================
 # Ballista CLI Self-Updater (Standalone Fallback)
 #
-# Checks GitHub for a newer version, verifies source.zip via SHA256, builds in
-# an isolated cache directory (~/.cache/ballista/updater-src) so user plugins,
-# profiles, settings, and venv in ~/.local/share/ballista are never touched,
-# runs install.sh without sudo prompts, and restarts Ballista cleanly.
+# Checks GitHub for a newer version, downloads pre-built binary (with source.zip
+# fallback), verifies via SHA256, installs atomically, and restarts Ballista.
 #
 # Usage:
 #   ./updater.sh           # normal automatic check
@@ -51,8 +49,10 @@ done
 
 info() { echo "[Ballista Updater] $*"; }
 err()  { echo "[Ballista Updater] $*" >&2; }
+warn() { echo "[Ballista Updater] WARNING: $*" >&2; }
 
 REMOTE_VERSION_URL="https://raw.githubusercontent.com/${REPO}/refs/heads/main/version"
+# Source fallback URLs
 SOURCE_ZIP_URL="https://raw.githubusercontent.com/${REPO}/refs/heads/dist/source.zip"
 SHA256_URL="https://raw.githubusercontent.com/${REPO}/refs/heads/dist/source.zip.sha256"
 
@@ -89,59 +89,167 @@ fi
 
 info "Update available: ${LOCAL_VERSION:-<none>} -> $REMOTE_VERSION"
 
-TMP_DIR="$(mktemp -d)"
-ZIP_PATH="$TMP_DIR/source.zip"
-EXTRACT_DIR="$TMP_DIR/extract"
+# Detect architecture and libc to select appropriate pre-built binary
+ARCH="$(uname -m)"
+case "$ARCH" in
+    x86_64|amd64)
+        RUST_ARCH="x86_64"
+        ;;
+    aarch64|arm64)
+        RUST_ARCH="aarch64"
+        ;;
+    *)
+        warn "Unsupported architecture: $ARCH. Will build from source."
+        RUST_ARCH=""
+        ;;
+esac
 
-info "Downloading source package..."
-curl -sSL --fail --max-time 300 -H "User-Agent: Ballista-Updater" -o "$ZIP_PATH" "$SOURCE_ZIP_URL"
-if [[ ! -s "$ZIP_PATH" ]]; then
-    err "Downloaded source.zip is empty. Aborting."
-    exit 1
+# Detect libc (glibc vs musl) - relevant for both x86_64 and aarch64
+LIBC="gnu"
+if [[ -n "$RUST_ARCH" ]]; then
+    # Check if we're on a musl-based system (Alpine, etc.)
+    if ldd --version 2>&1 | grep -q musl; then
+        LIBC="musl"
+    fi
 fi
 
-info "Verifying SHA256 checksum..."
-REMOTE_SHA="$(curl -sSL --fail --max-time 15 -H "User-Agent: Ballista-Updater" "$SHA256_URL" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]' || true)"
-if [[ -z "$REMOTE_SHA" ]]; then
-    err "SHA256 hash is empty — aborting to protect installation."
-    exit 1
-fi
-
-LOCAL_SHA="$(sha256sum "$ZIP_PATH" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
-if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
-    err "SHA256 mismatch! Expected $REMOTE_SHA, got $LOCAL_SHA"
-    exit 1
-fi
-info "SHA256 verified."
-
-mkdir -p "$EXTRACT_DIR" "$BUILD_DIR"
-unzip -o -q "$ZIP_PATH" -d "$EXTRACT_DIR"
-
-CONTENT_ROOT="$EXTRACT_DIR"
-TOP_ENTRIES=("$EXTRACT_DIR"/*)
-if [[ ${#TOP_ENTRIES[@]} -eq 1 && -d "${TOP_ENTRIES[0]}" ]]; then
-    CONTENT_ROOT="${TOP_ENTRIES[0]}"
-fi
-
-# Preserve incremental target cache across updates in ~/.cache/ballista/updater-src
-if [[ ! -d "$BUILD_DIR/target" && -d "$DATA_DIR/target" ]]; then
-    mv "$DATA_DIR/target" "$BUILD_DIR/target" 2>/dev/null || true
-fi
-
-info "Staging source into $BUILD_DIR..."
-if command -v rsync >/dev/null 2>&1; then
-    rsync -a --delete --exclude='target' --exclude='.git' "$CONTENT_ROOT/" "$BUILD_DIR/"
+# Construct short target name for binary artifacts (e.g., x86_64-gnu, aarch64-gnu, x86_64-musl, aarch64-musl)
+if [[ -n "$RUST_ARCH" ]]; then
+    RUST_TARGET="${RUST_ARCH}-${LIBC}"
 else
-    find "$BUILD_DIR" -mindepth 1 -maxdepth 1 ! -name 'target' ! -name '.git' -exec rm -rf {} +
-    cp -a "$CONTENT_ROOT"/. "$BUILD_DIR/"
+    RUST_TARGET=""
 fi
+
+info "Detected target: $RUST_TARGET"
+
+TMP_DIR="$(mktemp -d)"
+BINARY_PATH="$TMP_DIR/ballista-${RUST_TARGET}.tar.gz"
+BINARY_EXTRACT_DIR="$TMP_DIR/binary-extract"
+BINARY_URL="https://raw.githubusercontent.com/${REPO}/refs/heads/dist/ballista-${RUST_TARGET}.tar.gz"
+BINARY_SHA256_URL="https://raw.githubusercontent.com/${REPO}/refs/heads/dist/ballista-${RUST_TARGET}.tar.gz.sha256"
+
+# --- Try downloading pre-built binary first ---
+if [[ -n "$RUST_TARGET" ]]; then
+    info "Attempting to download pre-built binary for $RUST_TARGET..."
+    if curl -sSL --fail --max-time 120 -H "User-Agent: Ballista-Updater" -o "$BINARY_PATH" "$BINARY_URL" 2>/dev/null && [[ -s "$BINARY_PATH" ]]; then
+        info "Pre-built binary downloaded. Verifying SHA256..."
+        REMOTE_BIN_SHA="$(curl -sSL --fail --max-time 15 -H "User-Agent: Ballista-Updater" "$BINARY_SHA256_URL" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]' || true)"
+        if [[ -n "$REMOTE_BIN_SHA" ]]; then
+            LOCAL_BIN_SHA="$(sha256sum "$BINARY_PATH" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+            if [[ "$LOCAL_BIN_SHA" == "$REMOTE_BIN_SHA" ]]; then
+                info "Pre-built binary SHA256 verified. Checking compatibility..."
+
+                # Extract to temp for ldd compatibility check
+                mkdir -p "$BINARY_EXTRACT_DIR"
+                tar -xzf "$BINARY_PATH" -C "$BINARY_EXTRACT_DIR"
+
+                if [[ -f "$BINARY_EXTRACT_DIR/ballista" ]]; then
+                    # Compatibility check: run ldd to ensure binary works on this system
+                    if ldd "$BINARY_EXTRACT_DIR/ballista" >/dev/null 2>&1; then
+                        info "Binary compatibility check passed."
+
+                        # Stage source.zip into cache dir (same as GUI updater)
+                        info "Staging source package for bridge, icons, and metadata..."
+                        stage_source_package "$TMP_DIR" "$BUILD_DIR"
+
+                        # Copy verified pre-built binary into build dir
+                        chmod +x "$BINARY_EXTRACT_DIR/ballista"
+                        DEST_BIN="$BUILD_DIR/target/release/ballista"
+                        mkdir -p "$(dirname "$DEST_BIN")"
+                        cp "$BINARY_EXTRACT_DIR/ballista" "$DEST_BIN"
+                        chmod +x "$DEST_BIN"
+
+                        info "Installing Ballista $REMOTE_VERSION using pre-built binary..."
+                        chmod +x "$BUILD_DIR/install.sh"
+                        (cd "$BUILD_DIR" && ./install.sh --skip-deps --skip-udev --skip-boot-splash --skip-build)
+
+                        info "Update complete (Ballista $REMOTE_VERSION) using pre-built binary for $RUST_TARGET."
+                        exit 0
+                    else
+                        warn "Binary compatibility check failed (missing libraries). Falling back to source build."
+                    fi
+                else
+                    warn "Pre-built binary archive missing ballista executable. Falling back to source build."
+                fi
+            else
+                warn "Pre-built binary SHA256 mismatch (expected $REMOTE_BIN_SHA, got $LOCAL_BIN_SHA). Falling back to source build."
+            fi
+        else
+            warn "Could not fetch pre-built binary SHA256 for $RUST_TARGET. Falling back to source build."
+        fi
+    else
+        info "Pre-built binary for $RUST_TARGET not available on server. Falling back to source build."
+    fi
+else
+    info "No pre-built binary available for this architecture ($ARCH). Falling back to source build."
+fi
+
+# --- Fallback: Source build ---
+info "Falling back to source build..."
+
+# Download and stage source.zip for fallback build
+stage_source_package "$TMP_DIR" "$BUILD_DIR"
 
 # Ensure cargo is discoverable even under minimal systemd/desktop PATH
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 
-info "Building and installing Ballista $REMOTE_VERSION..."
+info "Building and installing Ballista $REMOTE_VERSION from source..."
 chmod +x "$BUILD_DIR/install.sh"
 (cd "$BUILD_DIR" && ./install.sh --skip-deps --skip-udev --skip-boot-splash)
 
-info "Update complete (Ballista $REMOTE_VERSION)."
+# stage_source_package: Download and stage source.zip into BUILD_DIR
+# Args: $1 = tmp_dir, $2 = build_dir
+stage_source_package() {
+    local tmp_dir="$1"
+    local build_dir="$2"
+    local zip_path="$tmp_dir/source.zip"
+    local extract_dir="$tmp_dir/extract"
+
+    info "Downloading source package..."
+    curl -sSL --fail --max-time 300 -H "User-Agent: Ballista-Updater" -o "$zip_path" "$SOURCE_ZIP_URL"
+    if [[ ! -s "$zip_path" ]]; then
+        err "Downloaded source.zip is empty. Aborting."
+        exit 1
+    fi
+
+    info "Verifying SHA256 checksum..."
+    local remote_sha
+    remote_sha="$(curl -sSL --fail --max-time 15 -H "User-Agent: Ballista-Updater" "$SHA256_URL" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]' || true)"
+    if [[ -z "$remote_sha" ]]; then
+        err "SHA256 hash is empty — aborting to protect installation."
+        exit 1
+    fi
+
+    local local_sha
+    local_sha="$(sha256sum "$zip_path" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+    if [[ "$local_sha" != "$remote_sha" ]]; then
+        err "SHA256 mismatch! Expected $remote_sha, got $local_sha"
+        exit 1
+    fi
+    info "SHA256 verified."
+
+    mkdir -p "$extract_dir" "$build_dir"
+    unzip -o -q "$zip_path" -d "$extract_dir"
+
+    local content_root="$extract_dir"
+    local top_entries=("$extract_dir"/*)
+    if [[ ${#top_entries[@]} -eq 1 && -d "${top_entries[0]}" ]]; then
+        content_root="${top_entries[0]}"
+    fi
+
+    # Preserve incremental target cache across updates in ~/.cache/ballista/updater-src
+    if [[ ! -d "$build_dir/target" && -d "$DATA_DIR/target" ]]; then
+        mv "$DATA_DIR/target" "$build_dir/target" 2>/dev/null || true
+    fi
+
+    info "Staging source into $build_dir..."
+    if command -v rsync >/dev/null 2>&1; then
+        rsync -a --delete --exclude='target' --exclude='.git' "$content_root/" "$build_dir/"
+    else
+        find "$build_dir" -mindepth 1 -maxdepth 1 ! -name 'target' ! -name '.git' -exec rm -rf {} +
+        cp -a "$content_root"/. "$build_dir/"
+    fi
+}
+
+info "Update complete (Ballista $REMOTE_VERSION) from source."
 exit 0

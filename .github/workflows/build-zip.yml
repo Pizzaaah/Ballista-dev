@@ -9,7 +9,78 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  build-x86_64:
+    name: Build x86_64 (glibc)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          target: x86_64-unknown-linux-gnu
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config \
+            libgtk-4-dev libadwaita-1-dev libusb-1.0-0-dev
+
+      - name: Build release binary
+        run: |
+          cargo build --release --target x86_64-unknown-linux-gnu
+
+      - name: Create binary archive and SHA256
+        run: |
+          mkdir -p output
+          tar -czf output/ballista-x86_64-gnu.tar.gz -C target/x86_64-unknown-linux-gnu/release ballista
+          sha256sum output/ballista-x86_64-gnu.tar.gz | cut -d " " -f 1 > output/ballista-x86_64-gnu.tar.gz.sha256
+
+      - name: Upload x86_64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ballista-x86_64-gnu
+          path: output/
+          retention-days: 1
+
+  build-aarch64:
+    name: Build aarch64 (glibc)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config \
+            libgtk-4-dev libadwaita-1-dev libusb-1.0-0-dev
+
+      - name: Build release binary
+        run: |
+          cargo build --release
+
+      - name: Create binary archive and SHA256
+        run: |
+          mkdir -p output
+          tar -czf output/ballista-aarch64-gnu.tar.gz -C target/release ballista
+          sha256sum output/ballista-aarch64-gnu.tar.gz | cut -d " " -f 1 > output/ballista-aarch64-gnu.tar.gz.sha256
+
+      - name: Upload aarch64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ballista-aarch64-gnu
+          path: output/
+          retention-days: 1
+
+  build-source:
+    name: Create Source ZIP
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -21,6 +92,31 @@ jobs:
           REPO_NAME="${GITHUB_REPOSITORY#*/}"
           git archive --format=zip --prefix="${REPO_NAME}-main/" --output=output/source.zip HEAD
           sha256sum output/source.zip | cut -d " " -f 1 > output/source.zip.sha256
+
+      - name: Upload source artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ballista-source
+          path: output/
+          retention-days: 1
+
+  publish:
+    name: Publish to dist branch
+    needs: [build-x86_64, build-aarch64, build-source]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Prepare output directory
+        run: |
+          mkdir -p output
+          cp -r artifacts/* output/ 2>/dev/null || true
+          # Ensure we have all expected files
+          ls -la output/
 
       - name: Publish to dist branch
         uses: peaceiris/actions-gh-pages@v4
