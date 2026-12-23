@@ -146,6 +146,23 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 ### Installation & Setup
 
+#### Immutable Distros (Bazzite, Fedora Silverblue / Kinoite, Bluefin, Aurora, openSUSE Aeon) — One-Line Install
+
+On immutable systems (or any `x86_64` / `aarch64` Linux desktop that already has GTK4, Libadwaita, and `libusb-1.0`), install the verified pre-built release binary directly into `~/.local` with **no `dnf`/`apt`/`pacman`, no compiler, and no Rust toolchain required**:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/oparada1988/Ballista/main/install-immutable.sh | bash
+```
+
+- Automatically checks host runtime libraries (`GTK4`, `Libadwaita`, `libusb-1.0`) up front and, if any library is missing on minimal/KDE immutable images, tells you the exact `rpm-ostree install ...` or `transactional-update pkg install ...` command to layer it before retrying.
+- Installs `~/.local/bin/ballista`, desktop icons/launcher, 17-PID Elgato `udev` rules, and `systemd --user ballista.service` — future updates run automatically through Ballista's built-in in-app pre-built binary updater.
+- To pass options (such as `--skip-udev`, `--no-autostart`, or `--uninstall`):
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/oparada1988/Ballista/main/install-immutable.sh | bash -s -- --skip-udev
+  ```
+
+#### Standard Linux Distros (Source Build via `install.sh`)
+
 Clone the repository and run the cross-distro installer script:
 
 ```bash

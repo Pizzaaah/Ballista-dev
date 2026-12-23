@@ -360,15 +360,29 @@ fi
 
 if [[ "$VENV_OK" == true ]] && [[ -f "$SCRIPT_DIR/resources/requirements-bridge.txt" ]]; then
     info "Installing StreamController plugin runtime packages into $VENV_DIR..."
+    PIP_BRIDGE_OK=false
     if [[ -x "$VENV_DIR/bin/pip" ]]; then
         $SUDO_CMD "$VENV_DIR/bin/pip" install --upgrade --quiet pip >/dev/null 2>&1 || true
-        $SUDO_CMD "$VENV_DIR/bin/pip" install --quiet -r "$SCRIPT_DIR/resources/requirements-bridge.txt"
+        if $SUDO_CMD "$VENV_DIR/bin/pip" install --quiet --only-binary=:all: -r "$SCRIPT_DIR/resources/requirements-bridge.txt" >/dev/null 2>&1 \
+            || $SUDO_CMD "$VENV_DIR/bin/pip" install --quiet -r "$SCRIPT_DIR/resources/requirements-bridge.txt"; then
+            PIP_BRIDGE_OK=true
+        fi
     elif command -v pip3 >/dev/null 2>&1; then
-        $SUDO_CMD pip3 --python "$VENV_DIR/bin/python3" install --quiet -r "$SCRIPT_DIR/resources/requirements-bridge.txt"
+        if $SUDO_CMD pip3 --python "$VENV_DIR/bin/python3" install --quiet --only-binary=:all: -r "$SCRIPT_DIR/resources/requirements-bridge.txt" >/dev/null 2>&1 \
+            || $SUDO_CMD pip3 --python "$VENV_DIR/bin/python3" install --quiet -r "$SCRIPT_DIR/resources/requirements-bridge.txt"; then
+            PIP_BRIDGE_OK=true
+        fi
     elif command -v pip >/dev/null 2>&1; then
-        $SUDO_CMD pip --python "$VENV_DIR/bin/python3" install --quiet -r "$SCRIPT_DIR/resources/requirements-bridge.txt"
+        if $SUDO_CMD pip --python "$VENV_DIR/bin/python3" install --quiet --only-binary=:all: -r "$SCRIPT_DIR/resources/requirements-bridge.txt" >/dev/null 2>&1 \
+            || $SUDO_CMD pip --python "$VENV_DIR/bin/python3" install --quiet -r "$SCRIPT_DIR/resources/requirements-bridge.txt"; then
+            PIP_BRIDGE_OK=true
+        fi
     else
         warn "pip3 not found; skipping Python bridge package installation (plugins will use system Python packages)."
+        PIP_BRIDGE_OK=true
+    fi
+    if [[ "$PIP_BRIDGE_OK" == false ]]; then
+        warn "Some optional Python bridge packages failed to install — Ballista and native Rust plugins will still work normally."
     fi
 fi
 
