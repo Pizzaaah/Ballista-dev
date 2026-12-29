@@ -314,13 +314,13 @@ fn format_batch_update_error_summary(succeeded: usize, failures: &[(String, Stri
 
 pub fn format_store_updates_tooltip(updates: &[PluginUpdateSummary]) -> String {
     if updates.is_empty() {
-        return "Plugin Store / Marketplace".to_string();
+        return "Ballista Market".to_string();
     }
     let header_line = if updates.len() == 1 {
-        "Plugin Store — 1 plugin update available".to_string()
+        "Ballista Market — 1 plugin update available".to_string()
     } else {
         format!(
-            "Plugin Store — {} plugin updates available",
+            "Ballista Market — {} plugin updates available",
             updates.len()
         )
     };
@@ -5309,7 +5309,7 @@ mod tests {
 
         let single_tip = format_store_updates_tooltip(&updates[..1]);
         assert!(single_tip.contains("1 plugin update available"));
-        assert_eq!(format_store_updates_tooltip(&[]), "Plugin Store / Marketplace");
+        assert_eq!(format_store_updates_tooltip(&[]), "Ballista Market");
         assert!(find_plugin_updates_from_catalog_json("not json", &installed).is_empty());
     }
 

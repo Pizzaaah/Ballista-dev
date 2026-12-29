@@ -83,7 +83,7 @@ impl Header {
 
         let store_button = Button::new();
         store_button.set_child(Some(&store_overlay));
-        store_button.set_tooltip_text(Some("Plugin Store / Marketplace"));
+        store_button.set_tooltip_text(Some("Ballista Market"));
         store_button.add_css_class("flat");
         store_button.add_css_class("header-store-btn");
 
@@ -113,7 +113,7 @@ impl Header {
             self.store_badge.set_label("");
             self.store_badge.set_visible(false);
             self.store_button
-                .set_tooltip_text(Some("Plugin Store / Marketplace"));
+                .set_tooltip_text(Some("Ballista Market"));
         } else {
             self.store_button.add_css_class("has-updates");
             let count_text = if updates.len() > 9 {
