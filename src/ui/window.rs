@@ -2248,15 +2248,40 @@ impl MainWindow {
                 if is_gui_deck && need_refresh_rows && gui_window_open {
                     let cur_t = *insp_nat.current_target.borrow();
                     if format_target_slot(cur_t) == slot {
-                        if let Some(rows) = nh_nat.config_rows(&device_key, &slot) {
-                            insp_nat.render_live_config_rows(&slot, &rows);
-                        }
-                        let prof = prof_nat.borrow();
-                        if let Some(act) = get_target_ref(&prof, cur_t) {
-                            if act.action_id == "ballista.multi_action" {
-                                insp_nat.render_multi_action_editor(&slot, act);
+                        // Defer Inspector live-config & Multi-Action container rebuilds to the next
+                        // GLib idle tick so native ComboRow/SwitchRow/ButtonRow/ExpanderRow callbacks
+                        // finish unwinding GTK4 popover & gesture state before widgets are replaced.
+                        let insp_idle = insp_nat.clone();
+                        let nh_idle = nh_nat.clone();
+                        let prof_idle = prof_nat.clone();
+                        let win_idle = win_nat.clone();
+                        let devs_idle = devs_nat.clone();
+                        let act_idx_idle = act_nat.clone();
+                        let dkey_idle = device_key.clone();
+                        let slot_idle = slot.clone();
+                        glib::idle_add_local_once(move || {
+                            if !win_idle.is_visible() || !win_idle.is_mapped() {
+                                return;
                             }
-                        }
+                            let prof = prof_idle.borrow();
+                            let active_gui_key =
+                                active_device_key_for(&devs_idle, &act_idx_idle, prof.device_kind);
+                            if active_gui_key != dkey_idle {
+                                return;
+                            }
+                            let cur_t_now = *insp_idle.current_target.borrow();
+                            if format_target_slot(cur_t_now) != slot_idle {
+                                return;
+                            }
+                            if let Some(rows) = nh_idle.config_rows(&dkey_idle, &slot_idle) {
+                                insp_idle.render_live_config_rows(&slot_idle, &rows);
+                            }
+                            if let Some(act) = get_target_ref(&prof, cur_t_now) {
+                                if act.action_id == "ballista.multi_action" {
+                                    insp_idle.render_multi_action_editor(&slot_idle, act);
+                                }
+                            }
+                        });
                     }
                 }
 
@@ -6316,6 +6341,9 @@ impl MainWindow {
         }
 
         // Connect Header Profile Dropdown switching
+        // Defer profile sync to the next GLib idle tick (coalesced) so GTK4 finishes closing
+        // `GtkDropDown`'s popover and unwinding `GtkListView` selection/activation before
+        // `sync_all` touches the dropdown model, canvas, or inspector (prevents GTK4 SIGSEGV).
         let profs_dd = profiles.clone();
         let act_id_dd = active_profile_id.clone();
         let devs_dd = connected_devices.clone();
@@ -6325,15 +6353,24 @@ impl MainWindow {
         let sync_prof_dd_guard = syncing_profile_dropdown.clone();
         let manual_ov_dd = manual_override_by_device.clone();
         let last_ext_dd = last_external_focused_window.clone();
+        let pending_prof_switch: Rc<RefCell<Option<(String, String)>>> =
+            Rc::new(RefCell::new(None));
         header.profile_dropdown.connect_selected_notify(move |dd| {
             if sync_prof_dd_guard.get() {
                 return;
             }
-            let sel = dd.selected() as usize;
+            let raw_sel = dd.selected();
+            if raw_sel == gtk::INVALID_LIST_POSITION {
+                return;
+            }
+            let sel = raw_sel as usize;
             let devs = devs_dd.borrow();
             let cur_idx = *act_idx_dd.borrow();
             let cur_dev = devs.get(cur_idx).cloned();
-            let dev_kind = cur_dev.as_ref().map(|d| d.kind).unwrap_or(DeviceKind::StreamDeckPlus);
+            let dev_kind = cur_dev
+                .as_ref()
+                .map(|d| d.kind)
+                .unwrap_or(DeviceKind::StreamDeckPlus);
             let dev_key = cur_dev
                 .as_ref()
                 .map(|d| d.stable_key())
@@ -6342,20 +6379,44 @@ impl MainWindow {
 
             let profs_b = profs_dd.borrow();
             let matching: Vec<_> = profs_b.iter().filter(|p| p.device_kind == dev_kind).collect();
-            if let Some(target) = matching.get(sel) {
-                if target.id != *act_id_dd.borrow() {
-                    let target_id = target.id.clone();
-                    drop(profs_b);
-                    if let Some(ref ext_win) = *last_ext_dd.borrow() {
+            let Some(target) = matching.get(sel) else {
+                return;
+            };
+            let target_id = target.id.clone();
+            drop(profs_b);
+
+            if target_id == *act_id_dd.borrow() {
+                return;
+            }
+
+            let should_schedule = pending_prof_switch
+                .borrow_mut()
+                .replace((dev_key, target_id))
+                .is_none();
+            if should_schedule {
+                let pending_run = pending_prof_switch.clone();
+                let act_id_run = act_id_dd.clone();
+                let manual_ov_run = manual_ov_dd.clone();
+                let last_ext_run = last_ext_dd.clone();
+                let persist_run = persist_dd.clone();
+                let sync_run = sync_dd.clone();
+                glib::idle_add_local_once(move || {
+                    let Some((dev_key, target_id)) = pending_run.borrow_mut().take() else {
+                        return;
+                    };
+                    if target_id == *act_id_run.borrow() {
+                        return;
+                    }
+                    if let Some(ref ext_win) = *last_ext_run.borrow() {
                         let tok = normalize_app_token(&ext_win.preferred_link_id());
                         if !tok.is_empty() {
-                            manual_ov_dd.borrow_mut().insert(dev_key, tok);
+                            manual_ov_run.borrow_mut().insert(dev_key, tok);
                         }
                     }
-                    persist_dd();
-                    *act_id_dd.borrow_mut() = target_id;
-                    sync_dd();
-                }
+                    persist_run();
+                    *act_id_run.borrow_mut() = target_id;
+                    sync_run();
+                });
             }
         });
 
@@ -6376,42 +6437,81 @@ impl MainWindow {
         let dm_dev = dock_manager.clone();
         let syncing_device_dropdown = Rc::new(Cell::new(false));
         let sync_dd_guard = syncing_device_dropdown.clone();
+        let pending_dev_switch: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(None));
 
         header.device_dropdown.connect_selected_notify(move |dd| {
             if sync_dd_guard.get() {
                 return;
             }
-            let sel_idx = dd.selected() as usize;
-            // Save edits on the previous device before switching active canvas view
-            persist_dev();
-            let dev_opt = devs_select.borrow().get(sel_idx).cloned();
-            if let Some(dev) = dev_opt {
-                *active_idx_switch.borrow_mut() = sel_idx;
+            let raw_sel = dd.selected();
+            if raw_sel == gtk::INVALID_LIST_POSITION {
+                return;
+            }
+            let sel_idx = raw_sel as usize;
+            if sel_idx == *active_idx_switch.borrow() {
+                return;
+            }
+            let should_schedule = pending_dev_switch
+                .borrow_mut()
+                .replace(sel_idx)
+                .is_none();
+            if should_schedule {
+                let pending_run = pending_dev_switch.clone();
+                let persist_run = persist_dev.clone();
+                let devs_run = devs_select.clone();
+                let active_idx_run = active_idx_switch.clone();
+                let act_by_dev_run = act_by_dev_sw.clone();
+                let act_id_run = act_id_dev.clone();
+                let canvas_run = canvas_dev.clone();
+                let dm_run = dm_dev.clone();
+                let inspector_run = inspector_dev.clone();
+                let sync_run = sync_dev_change.clone();
+                let profile_run = profile_dev.clone();
+                let pm_run = pm_dev.clone();
+                let nh_run = nh_dev.clone();
+                let disp_run = disp_dev.clone();
+                let hw_run = hw_dev_switch.clone();
+                glib::idle_add_local_once(move || {
+                    let Some(sel_idx) = pending_run.borrow_mut().take() else {
+                        return;
+                    };
+                    if sel_idx == *active_idx_run.borrow() {
+                        return;
+                    }
+                    // Save edits on the previous device before switching active canvas view
+                    persist_run();
+                    let dev_opt = devs_run.borrow().get(sel_idx).cloned();
+                    if let Some(dev) = dev_opt {
+                        *active_idx_run.borrow_mut() = sel_idx;
 
-                if let Some(saved_pid) = act_by_dev_sw.borrow().get(&dev.stable_key()).cloned() {
-                    *act_id_dev.borrow_mut() = saved_pid;
-                }
+                        if let Some(saved_pid) =
+                            act_by_dev_run.borrow().get(&dev.stable_key()).cloned()
+                        {
+                            *act_id_run.borrow_mut() = saved_pid;
+                        }
 
-                // 1. Rebuild canvas grid, touchscreen, and dials for the selected device
-                canvas_dev.build_hardware_layout(dev.kind);
-                let (aw, ah) = dm_dev.compute_canvas_bounds();
-                canvas_dev.update_scale_in_bounds(aw, ah);
-                canvas_dev.select_key(0);
-                inspector_dev.set_target(InspectorTarget::Key(0));
-                sync_dev_change();
+                        // 1. Rebuild canvas grid, touchscreen, and dials for the selected device
+                        canvas_run.build_hardware_layout(dev.kind);
+                        let (aw, ah) = dm_run.compute_canvas_bounds();
+                        canvas_run.update_scale_in_bounds(aw, ah);
+                        canvas_run.select_key(0);
+                        inspector_run.set_target(InspectorTarget::Key(0));
+                        sync_run();
 
-                // 2. Rebind click events to newly created buttons and dials
-                Self::bind_canvas_events(
-                    &canvas_dev,
-                    &inspector_dev,
-                    &profile_dev,
-                    &pm_dev,
-                    &nh_dev,
-                    &disp_dev,
-                    &devs_select,
-                    &active_idx_switch,
-                    &hw_dev_switch,
-                );
+                        // 2. Rebind click events to newly created buttons and dials
+                        Self::bind_canvas_events(
+                            &canvas_run,
+                            &inspector_run,
+                            &profile_run,
+                            &pm_run,
+                            &nh_run,
+                            &disp_run,
+                            &devs_run,
+                            &active_idx_run,
+                            &hw_run,
+                        );
+                    }
+                });
             }
         });
 
@@ -7511,8 +7611,11 @@ impl MainWindow {
         let reeval_smart_settings = reeval_smart_focus_cell.clone();
         let pm_settings_upd = plugin_manager.clone();
         let hdr_settings_upd = header.clone();
+        let persist_settings_open = persist_profiles.clone();
 
         header.settings_button.connect_clicked(move |_| {
+            // Flush any active in-memory edits into `profiles` before Preferences reads or switches profiles.
+            persist_settings_open();
             let cur_idx = *active_idx_settings.borrow();
             let rescan_cb = {
                 let r = rescan_settings.clone();

@@ -1850,7 +1850,11 @@ self.rendered_font_pickers.borrow_mut().clear();
                                     let param_key = row.key.clone();
                                     let opts_clone = options.clone();
                                     dropdown.connect_selected_notify(move |dd| {
-                                        let idx = dd.selected() as usize;
+                                        let raw_sel = dd.selected();
+                                        if raw_sel == gtk::INVALID_LIST_POSITION {
+                                            return;
+                                        }
+                                        let idx = raw_sel as usize;
                                         if idx < opts_clone.len() {
                                             if let Some(ref cb) = *on_param.borrow() {
                                                 cb(param_key.clone(), opts_clone[idx].clone());
@@ -2912,7 +2916,11 @@ self.rendered_font_pickers.borrow_mut().clear();
                         if sync_flag.get() {
                             return;
                         }
-                        let sel = combo.selected() as usize;
+                        let raw_sel = combo.selected();
+                        if raw_sel == gtk::INVALID_LIST_POSITION {
+                            return;
+                        }
+                        let sel = raw_sel as usize;
                         if let Some(ref cb) = *on_row_changed.borrow() {
                             cb(slot_clone.clone(), row_idx, Some(sel), None, None, None, None);
                         }

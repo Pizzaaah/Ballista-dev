@@ -151,15 +151,41 @@ impl Header {
             }
         }
 
-        let str_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-        let list = StringList::new(&str_refs);
-        self.device_dropdown.set_model(Some(&list));
+        if !dropdown_string_list_matches(&self.device_dropdown, &names) {
+            let str_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+            let list = StringList::new(&str_refs);
+            self.device_dropdown.set_model(Some(&list));
+        }
     }
 
     pub fn update_profiles(&self, names: &[String], selected_idx: usize) {
-        let str_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-        let list = StringList::new(&str_refs);
-        self.profile_dropdown.set_model(Some(&list));
-        self.profile_dropdown.set_selected(selected_idx as u32);
+        if !dropdown_string_list_matches(&self.profile_dropdown, names) {
+            let str_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+            let list = StringList::new(&str_refs);
+            self.profile_dropdown.set_model(Some(&list));
+        }
+        let target_pos = selected_idx as u32;
+        if selected_idx < names.len() && self.profile_dropdown.selected() != target_pos {
+            self.profile_dropdown.set_selected(target_pos);
+        }
     }
+}
+
+/// Returns `true` when `dd`'s current `StringList` model already contains the exact same strings
+/// in the exact same order, avoiding unnecessary `GtkDropDown::set_model` swaps (which tear down
+/// internal `GtkSingleSelection` / popover `GtkListView` state).
+fn dropdown_string_list_matches(dd: &DropDown, expected: &[String]) -> bool {
+    let Some(model) = dd.model() else {
+        return false;
+    };
+    let Some(list) = model.downcast_ref::<StringList>() else {
+        return false;
+    };
+    if list.n_items() as usize != expected.len() {
+        return false;
+    }
+    expected
+        .iter()
+        .enumerate()
+        .all(|(i, want)| list.string(i as u32).as_deref() == Some(want.as_str()))
 }

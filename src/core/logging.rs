@@ -134,6 +134,54 @@ impl<'a> MakeWriter<'a> for DualLogMakeWriter {
     }
 }
 
+/// Formats a Rust panic record for `ballista.log`.
+fn format_panic_record(thread_name: &str, location: &str, payload: &str, backtrace: &str) -> String {
+    if backtrace.is_empty() {
+        format!("[PANIC] thread '{thread_name}' panicked at {location}: {payload}\n")
+    } else {
+        format!("[PANIC] thread '{thread_name}' panicked at {location}: {payload}\n{backtrace}\n")
+    }
+}
+
+/// Installs a one-time process-wide panic hook that mirrors Rust panics (thread, location,
+/// payload, and backtrace when `RUST_BACKTRACE=1`) into `ballista.log` before running the
+/// default stderr panic handler. Uses `try_lock()` to guarantee it can never deadlock if a
+/// panic occurs inside logging itself.
+fn install_panic_hook() {
+    static HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
+    HOOK_INSTALLED.get_or_init(|| {
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let thread_name = std::thread::current()
+                .name()
+                .unwrap_or("unnamed")
+                .to_string();
+            let location = info
+                .location()
+                .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+                .unwrap_or_else(|| "unknown".to_string());
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "non-string panic payload".to_string()
+            };
+            let bt = std::backtrace::Backtrace::capture();
+            let bt_text = if bt.status() == std::backtrace::BacktraceStatus::Captured {
+                bt.to_string()
+            } else {
+                String::new()
+            };
+            let line = format_panic_record(&thread_name, &location, &payload, &bt_text);
+            if let Ok(mut guard) = global_file_log().try_lock() {
+                guard.write_bytes(line.as_bytes());
+            }
+            prev_hook(info);
+        }));
+    });
+}
+
 /// Initializes Ballista's tracing subscriber to tee plain-text logs to both `stderr`
 /// (captured by systemd/journald or terminal) and `~/.local/share/ballista/logs/ballista.log`.
 pub fn init_logging() {
@@ -142,6 +190,7 @@ pub fn init_logging() {
         .with_ansi(false)
         .with_writer(DualLogMakeWriter)
         .try_init();
+    install_panic_hook();
 }
 
 /// Appends a line emitted by a child process (Python compatibility bridge or native plugin)
@@ -160,9 +209,22 @@ pub fn append_child_stderr_line(source: &str, line: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::FileLogState;
+    use super::{format_panic_record, FileLogState};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn formats_panic_record_with_and_without_backtrace() {
+        let plain = format_panic_record("main", "src/ui/window.rs:42:9", "already borrowed", "");
+        assert_eq!(
+            plain,
+            "[PANIC] thread 'main' panicked at src/ui/window.rs:42:9: already borrowed\n"
+        );
+
+        let with_bt = format_panic_record("worker", "src/main.rs:10:5", "boom", "   0: backtrace_fn");
+        assert!(with_bt.starts_with("[PANIC] thread 'worker' panicked at src/main.rs:10:5: boom\n"));
+        assert!(with_bt.contains("0: backtrace_fn"));
+    }
 
     #[test]
     fn rotates_log_file_when_threshold_exceeded() {

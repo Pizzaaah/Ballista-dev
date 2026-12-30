@@ -552,11 +552,15 @@ fn open_live_settings_dialog(
                         if sync_guard.get() {
                             return;
                         }
+                        let raw_sel = c.selected();
+                        if raw_sel == gtk::INVALID_LIST_POSITION {
+                            return;
+                        }
                         send_change(
                             &pm_cb,
                             &tgt_cb,
                             row_idx,
-                            Some(c.selected() as usize),
+                            Some(raw_sel as usize),
                             None,
                             None,
                             None,
@@ -718,18 +722,49 @@ fn open_live_settings_dialog(
         syncing_ref.set(false);
     });
 
-    // Register live callback so incoming BridgeEvent updates this dialog live!
+    // Register live callback so incoming BridgeEvent / native action changes update this dialog
+    // cleanly on the next GLib idle tick (coalesced), never mutating ComboRow models or removing
+    // dialog widgets synchronously inside their own signal/popover unwind paths.
     let render_for_registry = render_rows.clone();
+    let pending_live_rows: Rc<RefCell<Option<Vec<BridgeConfigRow>>>> =
+        Rc::new(RefCell::new(None));
+    let dialog_alive = Rc::new(Cell::new(true));
+    let alive_reg = dialog_alive.clone();
+    let pending_reg = pending_live_rows.clone();
     *active_dialog_cb.borrow_mut() = Some((
         registry_key,
         std::boxed::Box::new(move |rows: &[BridgeConfigRow]| {
-            render_for_registry(rows);
+            if !alive_reg.get() {
+                return;
+            }
+            let should_schedule = pending_reg
+                .borrow_mut()
+                .replace(rows.to_vec())
+                .is_none();
+            if should_schedule {
+                let pending_idle = pending_reg.clone();
+                let alive_idle = alive_reg.clone();
+                let render_idle = render_for_registry.clone();
+                glib::idle_add_local_once(move || {
+                    let next_rows = pending_idle.borrow_mut().take();
+                    if !alive_idle.get() {
+                        return;
+                    }
+                    if let Some(r) = next_rows {
+                        render_idle(&r);
+                    }
+                });
+            }
         }),
     ));
 
-    // Clear registry entry on window close
+    // Clear registry entry and cancel pending idle redraws on window close
     let reg_close = active_dialog_cb.clone();
+    let alive_close = dialog_alive.clone();
+    let pending_close = pending_live_rows.clone();
     window.connect_close_request(move |_| {
+        alive_close.set(false);
+        *pending_close.borrow_mut() = None;
         *reg_close.borrow_mut() = None;
         glib::Propagation::Proceed
     });

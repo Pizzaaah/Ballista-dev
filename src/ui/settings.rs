@@ -2031,7 +2031,11 @@ pub fn create_settings_window(
                     let p_id_op = p_id.clone();
                     let on_upd_op = on_update_cb.clone();
                     page_dd.connect_selected_notify(move |dd| {
-                        let sel = dd.selected() as usize;
+                        let raw_sel = dd.selected();
+                        if raw_sel == gtk::INVALID_LIST_POSITION {
+                            return;
+                        }
+                        let sel = raw_sel as usize;
                         let next_open = if sel == 0 { None } else { Some(sel - 1) };
                         let mut pr = profs_op.borrow_mut();
                         let mut changed = false;
