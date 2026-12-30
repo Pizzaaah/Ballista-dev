@@ -820,9 +820,9 @@ pub fn create_settings_window(
         let devs_lock = connected_devices.borrow();
         if devs_lock.is_empty() {
             vec![(
-                DeviceKind::StreamDeckPlus,
-                format!("{:?}", DeviceKind::StreamDeckPlus),
-                "Simulated Stream Deck +".into(),
+                main_window_dev_kind,
+                format!("{main_window_dev_kind:?}"),
+                format!("Simulated {}", main_window_dev_kind.name()),
             )]
         } else {
             let labels = build_device_display_labels(&devs_lock);
@@ -1938,13 +1938,13 @@ pub fn create_settings_window(
                                 ctx.focus_monitor
                                     .borrow()
                                     .as_ref()
-                                    .map(|fm| (fm.list_open_windows(), fm.status().is_operational()))
+                                    .map(|fm| (fm.list_open_windows(), fm.status().is_active()))
                             })
                             .unwrap_or_default();
 
                         if windows.is_empty() {
                             let msg = if !is_active {
-                                "Activate the Window Focus Monitor above to inspect open windows."
+                                "Enable Automatic Profile Switching above to inspect open windows."
                             } else {
                                 "No other open desktop windows detected right now."
                             };

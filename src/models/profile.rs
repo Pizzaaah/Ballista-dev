@@ -2001,10 +2001,8 @@ impl AsyncProfileSaver {
 /// (trimmed, lowercased, trailing `.desktop` removed).
 pub fn normalize_app_token(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
-    trimmed
-        .strip_suffix(".desktop")
-        .unwrap_or(&trimmed)
-        .to_string()
+    let base = trimmed.rsplit('/').next().unwrap_or(&trimmed);
+    base.strip_suffix(".desktop").unwrap_or(base).to_string()
 }
 
 /// Returns `true` when the focused window belongs to Ballista itself so opening Ballista
@@ -3180,6 +3178,10 @@ mod tests {
 
     #[test]
     fn smart_profile_matcher_handles_exact_aliases_reverse_dns_and_self_immunity() {
+        assert_eq!(
+            normalize_app_token("/usr/share/applications/org.kde.dolphin.desktop"),
+            "org.kde.dolphin"
+        );
         let mut obs = Profile::new_for_device("OBS", DeviceKind::StreamDeckPlus);
         obs.set_linked_app(Some("com.obsproject.Studio".into()), Some("OBS Studio".into()));
 

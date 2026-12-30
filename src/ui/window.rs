@@ -7069,9 +7069,27 @@ impl MainWindow {
                     let mut best_matched_subtitle: Option<String> = None;
                     let mut any_deck_changed = false;
 
-                    for (idx, dev) in devs.iter().enumerate() {
-                        let skey = dev.stable_key();
-                        let is_gui_deck = idx == cur_gui_idx;
+                    // Evaluate every connected physical deck, or the active Simulated Deck when no
+                    // physical USB hardware is attached (e.g., offline layout authoring or VM testing).
+                    let eval_targets: Vec<(String, DeviceKind, Option<std::path::PathBuf>, bool)> =
+                        if devs.is_empty() {
+                            let sim_kind = prof_sm.borrow().device_kind;
+                            vec![(format!("{sim_kind:?}"), sim_kind, None, true)]
+                        } else {
+                            devs.iter()
+                                .enumerate()
+                                .map(|(idx, dev)| {
+                                    (
+                                        dev.stable_key(),
+                                        dev.kind,
+                                        Some(dev.dev_path.clone()),
+                                        idx == cur_gui_idx,
+                                    )
+                                })
+                                .collect()
+                        };
+
+                    for (skey, dev_kind, dev_path, is_gui_deck) in eval_targets {
                         let smart_enabled = ws.smart_profiles_enabled_for(&skey);
                         let return_to_default = ws.smart_profiles_return_to_default_for(&skey);
                         let is_deck_sleeping =
@@ -7087,7 +7105,7 @@ impl MainWindow {
                                 &list,
                                 &act_by_dev_sm.borrow(),
                                 &skey,
-                                dev.kind,
+                                dev_kind,
                             )
                             .and_then(|pi| list.get(pi).map(|p| p.id.clone()))
                             .unwrap_or_default()
@@ -7096,7 +7114,7 @@ impl MainWindow {
                         let manual_ov = manual_ov_sm.borrow().get(&skey).cloned();
                         let outcome = evaluate_smart_profile_switch(
                             &profs_sm.borrow(),
-                            dev.kind,
+                            dev_kind,
                             &current_profile_id,
                             &focused,
                             &swm_snap,
@@ -7128,7 +7146,7 @@ impl MainWindow {
                                 let mut profs_b = profs_sm.borrow_mut();
                                 if let Some(p) = profs_b
                                     .iter_mut()
-                                    .find(|p| p.id == profile_id && p.device_kind == dev.kind)
+                                    .find(|p| p.id == profile_id && p.device_kind == dev_kind)
                                 {
                                     if let Some(pg_idx) = opening_page {
                                         let _ = p.set_page(pg_idx);
@@ -7153,12 +7171,12 @@ impl MainWindow {
                                     let profs_b = profs_sm.borrow();
                                     let names: Vec<String> = profs_b
                                         .iter()
-                                        .filter(|p| p.device_kind == dev.kind)
+                                        .filter(|p| p.device_kind == dev_kind)
                                         .map(|p| p.name.clone())
                                         .collect();
                                     let pos = profs_b
                                         .iter()
-                                        .filter(|p| p.device_kind == dev.kind)
+                                        .filter(|p| p.device_kind == dev_kind)
                                         .position(|p| p.id == next_p.id)
                                         .unwrap_or(0);
                                     (names, pos)
@@ -7173,12 +7191,14 @@ impl MainWindow {
                                     &pm_sm.borrow(),
                                     &nh_sm,
                                 );
-                                hw_sm.borrow().sync_hardware_page(
-                                    &dev.dev_path,
-                                    &skey,
-                                    dev.kind,
-                                    &next_p,
-                                );
+                                if let Some(ref path) = dev_path {
+                                    hw_sm.borrow().sync_hardware_page(
+                                        path,
+                                        &skey,
+                                        dev_kind,
+                                        &next_p,
+                                    );
+                                }
 
                                 if is_gui_deck {
                                     let gui_open = win_sm.is_visible() && win_sm.is_mapped();

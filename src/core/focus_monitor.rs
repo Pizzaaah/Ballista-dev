@@ -28,6 +28,10 @@ const BALLISTA_FOCUS_IFACE: &str = "io.github.oparada1988.Ballista.WindowFocus";
 const KWIN_BUS: &str = "org.kde.KWin";
 const KWIN_SCRIPTING_PATH: &str = "/Scripting";
 const KWIN_SCRIPTING_IFACE: &str = "org.kde.kwin.Scripting";
+const KWIN_SCRIPT_IFACE: &str = "org.kde.kwin.Script";
+const DBUS_BUS_NAME: &str = "org.freedesktop.DBus";
+const DBUS_BUS_PATH: &str = "/org/freedesktop/DBus";
+const DBUS_BUS_IFACE: &str = "org.freedesktop.DBus";
 const KWIN_BRIDGE_NAME: &str = "io.github.oparada1988.Ballista.KWinBridge";
 const KWIN_BRIDGE_PATH: &str = "/io/github/oparada1988/Ballista/KWinBridge";
 const KWIN_BRIDGE_IFACE: &str = "io.github.oparada1988.Ballista.KWinBridge";
@@ -53,7 +57,8 @@ impl FocusedWindow {
     pub fn preferred_link_id(&self) -> String {
         let aid = self.app_id.trim();
         if !aid.is_empty() {
-            return aid.strip_suffix(".desktop").unwrap_or(aid).to_string();
+            let base = aid.rsplit('/').next().unwrap_or(aid);
+            return base.strip_suffix(".desktop").unwrap_or(base).to_string();
         }
         self.wm_class.trim().to_string()
     }
@@ -616,6 +621,47 @@ pub(crate) fn parse_sway_window_event(payload: &str) -> Option<FocusedWindow> {
     })
 }
 
+pub(crate) fn kwin_script_object_paths(script_id: i32) -> [String; 2] {
+    [format!("/Scripting/Script{script_id}"), format!("/{script_id}")]
+}
+
+pub(crate) fn parse_kwin_window_list_json(raw: &str) -> Vec<FocusedWindow> {
+    let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(raw) else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .filter_map(|item| {
+            let wm_class = item
+                .get("wm_class")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let title = item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let app_id = item
+                .get("app_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if wm_class.is_empty() && app_id.is_empty() && title.is_empty() {
+                None
+            } else {
+                Some(FocusedWindow {
+                    wm_class,
+                    title,
+                    app_id,
+                })
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn parse_x11_active_window_id(line: &str) -> Option<String> {
     // Example: `_NET_ACTIVE_WINDOW(WINDOW): window id # 0x3a00004`
     let after = line.split('#').nth(1)?;
@@ -761,8 +807,12 @@ pub struct FocusMonitor {
     session_bus: Option<gio::DBusConnection>,
     subscriptions: RefCell<Vec<gio::SignalSubscription>>,
     kwin_reg_id: RefCell<Option<gio::RegistrationId>>,
-    kwin_bus_owner: RefCell<Option<gio::OwnerId>>,
+    kwin_name_owned: Cell<bool>,
+    kwin_script_id: Cell<Option<i32>>,
     kwin_script_loaded: Cell<bool>,
+    kwin_last_focused: Rc<RefCell<Option<FocusedWindow>>>,
+    kwin_open_windows: Rc<RefCell<Vec<FocusedWindow>>>,
+    kwin_logged_first_event: Rc<Cell<bool>>,
     worker: RefCell<Option<WorkerHandle>>,
     monitoring_active: Cell<bool>,
     last_status: Rc<RefCell<FocusMonitorStatus>>,
@@ -813,8 +863,12 @@ impl FocusMonitor {
             session_bus,
             subscriptions: RefCell::new(Vec::new()),
             kwin_reg_id: RefCell::new(None),
-            kwin_bus_owner: RefCell::new(None),
+            kwin_name_owned: Cell::new(false),
+            kwin_script_id: Cell::new(None),
             kwin_script_loaded: Cell::new(false),
+            kwin_last_focused: Rc::new(RefCell::new(None)),
+            kwin_open_windows: Rc::new(RefCell::new(Vec::new())),
+            kwin_logged_first_event: Rc::new(Cell::new(false)),
             worker: RefCell::new(None),
             monitoring_active: Cell::new(false),
             last_status: Rc::new(RefCell::new(initial_status)),
@@ -950,6 +1004,7 @@ impl FocusMonitor {
                     app_id,
                 })
             }
+            DesktopBackend::KdeWayland => self.kwin_last_focused.borrow().clone(),
             DesktopBackend::Hyprland => {
                 let out = Command::new("hyprctl")
                     .args(["-j", "activewindow"])
@@ -1000,6 +1055,7 @@ impl FocusMonitor {
     pub fn list_open_windows(&self) -> Vec<FocusedWindow> {
         let mut raw = match &self.backend {
             DesktopBackend::GnomeWayland => self.list_gnome_open_windows(),
+            DesktopBackend::KdeWayland => self.kwin_open_windows.borrow().clone(),
             DesktopBackend::Hyprland => self.list_hyprland_open_windows(),
             DesktopBackend::Sway | DesktopBackend::I3 => self.list_sway_i3_open_windows(),
             DesktopBackend::X11 => self.list_x11_open_windows(),
@@ -1227,6 +1283,7 @@ impl FocusMonitor {
 
     fn start_kde_kwin_bridge(&self) {
         let Some(ref bus) = self.session_bus else {
+            tracing::warn!("KDE KWin Smart Profiles bridge unavailable: no session D-Bus");
             return;
         };
         if self.kwin_script_loaded.get() {
@@ -1241,76 +1298,171 @@ impl FocusMonitor {
       <arg type="s" direction="in" name="title"/>
       <arg type="s" direction="in" name="app_id"/>
     </method>
+    <method name="NotifyWindows">
+      <arg type="s" direction="in" name="windows_json"/>
+    </method>
   </interface>
 </node>"#;
 
         if self.kwin_reg_id.borrow().is_none() {
-            if let Ok(node) = gio::DBusNodeInfo::for_xml(BRIDGE_XML) {
-                if let Some(iface) = node.lookup_interface(KWIN_BRIDGE_IFACE) {
-                    let cb = self.callback.clone();
-                    if let Ok(reg) = bus
-                        .register_object(KWIN_BRIDGE_PATH, &iface)
-                        .method_call(move |_conn, _sender, _path, _iface, method, params, inv| {
-                            if method == "NotifyFocus" {
-                                if let Ok((wm_class, title, app_id)) =
-                                    params.try_get::<(String, String, String)>()
-                                {
-                                    cb(FocusEvent::WindowFocused(FocusedWindow {
-                                        wm_class,
-                                        title,
-                                        app_id,
-                                    }));
+            match gio::DBusNodeInfo::for_xml(BRIDGE_XML) {
+                Ok(node) => {
+                    if let Some(iface) = node.lookup_interface(KWIN_BRIDGE_IFACE) {
+                        let cb = self.callback.clone();
+                        let last_foc = self.kwin_last_focused.clone();
+                        let open_wins = self.kwin_open_windows.clone();
+                        let logged_first = self.kwin_logged_first_event.clone();
+                        match bus
+                            .register_object(KWIN_BRIDGE_PATH, &iface)
+                            .method_call(move |_conn, _sender, _path, _iface, method, params, inv| {
+                                if method == "NotifyFocus" {
+                                    if let Ok((wm_class, title, app_id)) =
+                                        params.try_get::<(String, String, String)>()
+                                    {
+                                        let win = FocusedWindow {
+                                            wm_class,
+                                            title,
+                                            app_id,
+                                        };
+                                        if !logged_first.replace(true) {
+                                            tracing::info!(
+                                                "Received first KDE KWin focus event (wm_class='{}', app_id='{}')",
+                                                win.wm_class,
+                                                win.app_id
+                                            );
+                                        }
+                                        *last_foc.borrow_mut() = Some(win.clone());
+                                        cb(FocusEvent::WindowFocused(win));
+                                    }
+                                } else if method == "NotifyWindows" {
+                                    if let Ok((json,)) = params.try_get::<(String,)>() {
+                                        *open_wins.borrow_mut() = parse_kwin_window_list_json(&json);
+                                    }
                                 }
+                                inv.return_value(None);
+                            })
+                            .build()
+                        {
+                            Ok(reg) => {
+                                *self.kwin_reg_id.borrow_mut() = Some(reg);
                             }
-                            inv.return_value(None);
-                        })
-                        .build()
-                    {
-                        *self.kwin_reg_id.borrow_mut() = Some(reg);
+                            Err(e) => {
+                                tracing::warn!("Failed to register KDE KWin bridge object: {e}");
+                                return;
+                            }
+                        }
                     }
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to parse KDE KWin bridge introspection XML: {e}");
+                    return;
                 }
             }
         }
 
-        if self.kwin_bus_owner.borrow().is_none() {
-            let owner = gio::bus_own_name_on_connection(
-                bus,
-                KWIN_BRIDGE_NAME,
-                gio::BusNameOwnerFlags::REPLACE,
-                |_, _| {},
-                |_, _| {},
-            );
-            *self.kwin_bus_owner.borrow_mut() = Some(owner);
+        // Acquire the well-known D-Bus name synchronously BEFORE starting the KWin script so the
+        // script's initial `callDBus` fires against an already-owned service name (no race).
+        if !self.kwin_name_owned.get() {
+            const DBUS_NAME_FLAGS: u32 = 0x1 | 0x2; // ALLOW_REPLACEMENT | REPLACE_EXISTING
+            match bus.call_sync(
+                Some(DBUS_BUS_NAME),
+                DBUS_BUS_PATH,
+                DBUS_BUS_IFACE,
+                "RequestName",
+                Some(&(KWIN_BRIDGE_NAME, DBUS_NAME_FLAGS).to_variant()),
+                None,
+                gio::DBusCallFlags::NONE,
+                1000,
+                gio::Cancellable::NONE,
+            ) {
+                Ok(_) => self.kwin_name_owned.set(true),
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to acquire KDE KWin bridge D-Bus name '{}': {}",
+                        KWIN_BRIDGE_NAME,
+                        e
+                    );
+                    return;
+                }
+            }
         }
 
         let script_dir = glib::user_cache_dir().join("ballista");
         let _ = std::fs::create_dir_all(&script_dir);
         let script_path = script_dir.join("kwin_focus_bridge.js");
         let js = format!(
-            r#"function notifyBallista(w) {{
+            r#"function extractWindow(w) {{
     if (!w) {{
-        callDBus("{KWIN_BRIDGE_NAME}", "{KWIN_BRIDGE_PATH}", "{KWIN_BRIDGE_IFACE}", "NotifyFocus", "", "", "");
-        return;
+        return {{ wm_class: "", title: "", app_id: "" }};
     }}
-    var cls = (w.resourceClass || w.resourceName || "") + "";
-    var title = (w.caption || "") + "";
-    var desk = (w.desktopFileName || cls || "") + "";
-    callDBus("{KWIN_BRIDGE_NAME}", "{KWIN_BRIDGE_PATH}", "{KWIN_BRIDGE_IFACE}", "NotifyFocus", cls, title, desk);
+    var cls = String(w.resourceClass || w.resourceName || "");
+    var title = String(w.caption || "");
+    var desk = String(w.desktopFileName || cls || "");
+    return {{ wm_class: cls, title: title, app_id: desk }};
 }}
-if (workspace.windowActivated) {{
-    workspace.windowActivated.connect(notifyBallista);
+function notifyBallista(w) {{
+    try {{
+        var info = extractWindow(w);
+        callDBus("{KWIN_BRIDGE_NAME}", "{KWIN_BRIDGE_PATH}", "{KWIN_BRIDGE_IFACE}", "NotifyFocus", info.wm_class, info.title, info.app_id);
+    }} catch (e) {{}}
+}}
+function notifyWindowList() {{
+    try {{
+        var raw = (typeof workspace.windowList === "function")
+            ? workspace.windowList()
+            : ((typeof workspace.clientList === "function") ? workspace.clientList() : []);
+        var out = [];
+        for (var i = 0; i < raw.length; i++) {{
+            var w = raw[i];
+            if (!w) continue;
+            if (w.skipTaskbar || w.desktopWindow || w.dock || w.specialWindow) continue;
+            if (w.normalWindow === false) continue;
+            var info = extractWindow(w);
+            if (!info.wm_class && !info.app_id && !info.title) continue;
+            out.push(info);
+        }}
+        callDBus("{KWIN_BRIDGE_NAME}", "{KWIN_BRIDGE_PATH}", "{KWIN_BRIDGE_IFACE}", "NotifyWindows", JSON.stringify(out));
+    }} catch (e) {{}}
+}}
+if (workspace.windowActivated && workspace.windowActivated.connect) {{
+    workspace.windowActivated.connect(function(w) {{
+        notifyBallista(w);
+        notifyWindowList();
+    }});
+    if (workspace.windowAdded && workspace.windowAdded.connect) {{
+        workspace.windowAdded.connect(function() {{ notifyWindowList(); }});
+    }}
+    if (workspace.windowRemoved && workspace.windowRemoved.connect) {{
+        workspace.windowRemoved.connect(function() {{ notifyWindowList(); }});
+    }}
+    notifyWindowList();
     if (workspace.activeWindow) notifyBallista(workspace.activeWindow);
-}} else if (workspace.clientActivated) {{
-    workspace.clientActivated.connect(notifyBallista);
+}} else if (workspace.clientActivated && workspace.clientActivated.connect) {{
+    workspace.clientActivated.connect(function(w) {{
+        notifyBallista(w);
+        notifyWindowList();
+    }});
+    if (workspace.clientAdded && workspace.clientAdded.connect) {{
+        workspace.clientAdded.connect(function() {{ notifyWindowList(); }});
+    }}
+    if (workspace.clientRemoved && workspace.clientRemoved.connect) {{
+        workspace.clientRemoved.connect(function() {{ notifyWindowList(); }});
+    }}
+    notifyWindowList();
     if (workspace.activeClient) notifyBallista(workspace.activeClient);
 }}
 "#
         );
-        if std::fs::write(&script_path, js).is_err() {
+        if let Err(e) = std::fs::write(&script_path, js) {
+            tracing::warn!(
+                "Failed to write KDE KWin focus bridge script '{}': {}",
+                script_path.display(),
+                e
+            );
             return;
         }
 
-        // Unload any stale copy first, then load & start
+        // Unload any stale copy first
         let _ = bus.call_sync(
             Some(KWIN_BUS),
             KWIN_SCRIPTING_PATH,
@@ -1322,37 +1474,119 @@ if (workspace.windowActivated) {{
             400,
             gio::Cancellable::NONE,
         );
-        if bus
-            .call_sync(
-                Some(KWIN_BUS),
-                KWIN_SCRIPTING_PATH,
-                KWIN_SCRIPTING_IFACE,
-                "loadScript",
-                Some(&(&script_path.to_string_lossy().as_ref(), KWIN_SCRIPT_PLUGIN_NAME).to_variant()),
-                None,
-                gio::DBusCallFlags::NO_AUTO_START,
-                600,
-                gio::Cancellable::NONE,
-            )
-            .is_ok()
-        {
-            let _ = bus.call_sync(
-                Some(KWIN_BUS),
-                KWIN_SCRIPTING_PATH,
-                KWIN_SCRIPTING_IFACE,
-                "start",
-                None,
-                None,
-                gio::DBusCallFlags::NO_AUTO_START,
-                600,
-                gio::Cancellable::NONE,
+
+        let path_str = script_path.to_string_lossy().into_owned();
+        let load_reply = bus.call_sync(
+            Some(KWIN_BUS),
+            KWIN_SCRIPTING_PATH,
+            KWIN_SCRIPTING_IFACE,
+            "loadScript",
+            Some(&(&path_str, KWIN_SCRIPT_PLUGIN_NAME).to_variant()),
+            None,
+            gio::DBusCallFlags::NO_AUTO_START,
+            600,
+            gio::Cancellable::NONE,
+        );
+
+        let script_id = match load_reply {
+            Ok(reply) => reply.try_get::<(i32,)>().map(|(id,)| id).unwrap_or(-1),
+            Err(e) => {
+                tracing::warn!("KDE KWin Scripting.loadScript D-Bus call failed: {e}");
+                return;
+            }
+        };
+
+        if script_id < 0 {
+            tracing::warn!(
+                "KDE KWin Scripting.loadScript returned invalid script id {} for '{}'",
+                script_id,
+                path_str
             );
+            return;
+        }
+
+        // KDE Plasma 6 exposes loaded scripts at `/Scripting/Script<id>` (Plasma 5 at `/<id>`)
+        // and requires calling `org.kde.kwin.Script.run` on that object to start execution.
+        let mut started_via: Option<String> = None;
+        for obj_path in kwin_script_object_paths(script_id) {
+            if bus
+                .call_sync(
+                    Some(KWIN_BUS),
+                    &obj_path,
+                    KWIN_SCRIPT_IFACE,
+                    "run",
+                    None,
+                    None,
+                    gio::DBusCallFlags::NO_AUTO_START,
+                    600,
+                    gio::Cancellable::NONE,
+                )
+                .is_ok()
+            {
+                started_via = Some(obj_path);
+                break;
+            }
+        }
+
+        if started_via.is_none() {
+            // Final fallback for older KWin builds that only start via Scripting.start()
+            if bus
+                .call_sync(
+                    Some(KWIN_BUS),
+                    KWIN_SCRIPTING_PATH,
+                    KWIN_SCRIPTING_IFACE,
+                    "start",
+                    None,
+                    None,
+                    gio::DBusCallFlags::NO_AUTO_START,
+                    600,
+                    gio::Cancellable::NONE,
+                )
+                .is_ok()
+            {
+                started_via = Some(format!("{KWIN_SCRIPTING_PATH}.start"));
+            }
+        }
+
+        if let Some(via) = started_via {
+            self.kwin_script_id.set(Some(script_id));
             self.kwin_script_loaded.set(true);
-            tracing::info!("Loaded on-demand KDE KWin Smart Profiles focus bridge");
+            tracing::info!(
+                "Loaded and started KDE KWin Smart Profiles focus bridge (script_id={}, via={})",
+                script_id,
+                via
+            );
+        } else {
+            tracing::warn!(
+                "Loaded KDE KWin script_id={} but failed to start it via Script.run or Scripting.start",
+                script_id
+            );
         }
     }
 
     fn stop_kde_kwin_bridge(&self) {
+        if let Some(script_id) = self.kwin_script_id.take() {
+            if let Some(ref bus) = self.session_bus {
+                for obj_path in kwin_script_object_paths(script_id) {
+                    if bus
+                        .call_sync(
+                            Some(KWIN_BUS),
+                            &obj_path,
+                            KWIN_SCRIPT_IFACE,
+                            "stop",
+                            None,
+                            None,
+                            gio::DBusCallFlags::NO_AUTO_START,
+                            400,
+                            gio::Cancellable::NONE,
+                        )
+                        .is_ok()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
         if self.kwin_script_loaded.replace(false) {
             if let Some(ref bus) = self.session_bus {
                 let _ = bus.call_sync(
@@ -1368,13 +1602,28 @@ if (workspace.windowActivated) {{
                 );
             }
         }
+        *self.kwin_last_focused.borrow_mut() = None;
+        self.kwin_open_windows.borrow_mut().clear();
+        self.kwin_logged_first_event.set(false);
         if let Some(reg) = self.kwin_reg_id.borrow_mut().take() {
             if let Some(ref bus) = self.session_bus {
                 let _ = bus.unregister_object(reg);
             }
         }
-        if let Some(owner) = self.kwin_bus_owner.borrow_mut().take() {
-            gio::bus_unown_name(owner);
+        if self.kwin_name_owned.replace(false) {
+            if let Some(ref bus) = self.session_bus {
+                let _ = bus.call_sync(
+                    Some(DBUS_BUS_NAME),
+                    DBUS_BUS_PATH,
+                    DBUS_BUS_IFACE,
+                    "ReleaseName",
+                    Some(&(KWIN_BRIDGE_NAME,).to_variant()),
+                    None,
+                    gio::DBusCallFlags::NONE,
+                    400,
+                    gio::Cancellable::NONE,
+                );
+            }
         }
     }
 
@@ -1785,5 +2034,16 @@ mod tests {
         );
         assert_eq!(x11.wm_class, "obs");
         assert_eq!(x11.title, "OBS 31.0");
+
+        // KDE KWin Plasma 6 & Plasma 5 script object paths + NotifyWindows JSON
+        assert_eq!(
+            kwin_script_object_paths(7),
+            ["/Scripting/Script7".to_string(), "/7".to_string()]
+        );
+        let kwin_wins = parse_kwin_window_list_json(
+            r#"[{"wm_class":"org.kde.dolphin","title":"Home — Dolphin","app_id":"/usr/share/applications/org.kde.dolphin.desktop"},{"wm_class":"","title":"","app_id":""}]"#,
+        );
+        assert_eq!(kwin_wins.len(), 1);
+        assert_eq!(kwin_wins[0].preferred_link_id(), "org.kde.dolphin");
     }
 }
