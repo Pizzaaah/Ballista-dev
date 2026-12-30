@@ -95,3 +95,21 @@ preferenceswindow.ballista-modal .boxed-list > row:last-child,
 window.ballista-modal .boxed-list > row:last-child {
     border-bottom: none;
 }
+
+preferenceswindow.ballista-modal .boxed-list > row.expander list.nested,
+window.ballista-modal .boxed-list > row.expander list.nested {
+    background-color: #15151c;
+    border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+preferenceswindow.ballista-modal .boxed-list > row.expander list.nested > row,
+window.ballista-modal .boxed-list > row.expander list.nested > row {
+    background-color: transparent;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+    color: #e4e4e7;
+}
+
+preferenceswindow.ballista-modal .boxed-list > row.expander list.nested > row:last-child,
+window.ballista-modal .boxed-list > row.expander list.nested > row:last-child {
+    border-bottom: none;
+}

@@ -216,6 +216,18 @@ pub struct Profile {
     /// so slot 1 can hold a regular action, exiting via touch strip swipe on Stream Deck + / + XL).
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub swipe_exit_folders: HashSet<String>,
+    /// Optional Smart Profile application binding (desktop ID or WM_CLASS, e.g. `"com.obsproject.Studio"` or `"code"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_app_id: Option<String>,
+    /// Friendly display name of the linked Smart Profile application (e.g. `"OBS Studio"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_app_name: Option<String>,
+    /// Optional 0-based top-level page index activated when this Smart Profile auto-switches (`None` = Last Used).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart_opening_page: Option<usize>,
+    /// Marks this profile as the explicit Default fallback profile for its `DeviceKind`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_default: bool,
     /// Transient runtime folder navigation stack: Vec<(folder_id, display_name)>
     #[serde(skip)]
     pub folder_stack: Vec<(String, String)>,
@@ -266,9 +278,45 @@ impl Profile {
             folders: HashMap::new(),
             folder_extra_pages: HashMap::new(),
             swipe_exit_folders: HashSet::new(),
+            linked_app_id: None,
+            linked_app_name: None,
+            smart_opening_page: None,
+            is_default: false,
             folder_stack: Vec::new(),
             folder_page_indices: HashMap::new(),
         }
+    }
+
+    /// Returns `true` when this profile has a non-empty linked Smart Profile application.
+    pub fn has_smart_link(&self) -> bool {
+        self.linked_app_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    /// Sets or clears the Smart Profile application link (trimming whitespace and dropping empty strings).
+    pub fn set_linked_app(&mut self, app_id: Option<String>, app_name: Option<String>) {
+        let clean_id = app_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(id) = clean_id {
+            let clean_name = app_name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| id.clone());
+            self.linked_app_id = Some(id);
+            self.linked_app_name = Some(clean_name);
+        } else {
+            self.linked_app_id = None;
+            self.linked_app_name = None;
+            self.smart_opening_page = None;
+        }
+    }
+
+    /// Returns a validated 0-based top-level opening page index when configured and in bounds.
+    pub fn effective_opening_page(&self) -> Option<usize> {
+        self.smart_opening_page.filter(|&idx| idx < self.pages.len())
     }
 
     fn current_folder_id(&self) -> Option<&str> {
@@ -777,6 +825,15 @@ impl Profile {
         } else {
             cur.min(self.pages.len().saturating_sub(1))
         };
+        if let Some(open_idx) = self.smart_opening_page {
+            self.smart_opening_page = if open_idx == idx {
+                None
+            } else if open_idx > idx {
+                Some(open_idx - 1)
+            } else {
+                Some(open_idx)
+            };
+        }
         self.normalize_pages();
         for old_fid in old_folder_ids {
             self.prune_folder_tree_if_unreferenced(&old_fid);
@@ -1069,6 +1126,13 @@ impl Profile {
         self.pages.insert(to, moved);
         let cur = self.current_page_idx.min(count - 1);
         self.current_page_idx = remap_page_index(cur, from, to);
+        if let Some(open_idx) = self.smart_opening_page {
+            if open_idx < count {
+                self.smart_opening_page = Some(remap_page_index(open_idx, from, to));
+            } else {
+                self.smart_opening_page = None;
+            }
+        }
         self.normalize_pages();
         true
     }
@@ -1931,6 +1995,170 @@ impl AsyncProfileSaver {
         });
         saver
     }
+}
+
+/// Normalizes a desktop ID or WM_CLASS token for case-insensitive Smart Profile matching
+/// (trimmed, lowercased, trailing `.desktop` removed).
+pub fn normalize_app_token(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    trimmed
+        .strip_suffix(".desktop")
+        .unwrap_or(&trimmed)
+        .to_string()
+}
+
+/// Returns `true` when the focused window belongs to Ballista itself so opening Ballista
+/// Studio to configure a profile never triggers an unwanted Smart Profile fallback.
+pub fn is_self_ballista_window(wm_class: &str, app_id: &str) -> bool {
+    let cls = normalize_app_token(wm_class);
+    let aid = normalize_app_token(app_id);
+    matches!(cls.as_str(), "ballista" | "io.github.oparada1988.ballista")
+        || matches!(aid.as_str(), "ballista" | "io.github.oparada1988.ballista")
+}
+
+/// Resolves the Default fallback profile ID for `kind`:
+/// prefers the profile explicitly marked `is_default == true`, otherwise falls back
+/// to the first profile belonging to `kind`.
+pub fn resolve_default_profile_id(profiles: &[Profile], kind: DeviceKind) -> Option<String> {
+    profiles
+        .iter()
+        .find(|p| p.device_kind == kind && p.is_default)
+        .or_else(|| profiles.iter().find(|p| p.device_kind == kind))
+        .map(|p| p.id.clone())
+}
+
+/// Marks `profile_id` as the sole Default profile for its `DeviceKind`, clearing `is_default`
+/// on all sibling profiles of the same `DeviceKind`. Returns `true` if the profile was found.
+pub fn set_default_profile(profiles: &mut [Profile], profile_id: &str) -> bool {
+    let Some(kind) = profiles
+        .iter()
+        .find(|p| p.id == profile_id)
+        .map(|p| p.device_kind)
+    else {
+        return false;
+    };
+    for p in profiles.iter_mut().filter(|p| p.device_kind == kind) {
+        p.is_default = p.id == profile_id;
+    }
+    true
+}
+
+/// Guarantees that if `profiles` contains at least one profile for `kind`, exactly one
+/// profile is marked `is_default == true` (preserving an existing selection when valid).
+pub fn ensure_default_profile_for_device(profiles: &mut [Profile], kind: DeviceKind) {
+    let mut found_default = false;
+    for p in profiles.iter_mut().filter(|p| p.device_kind == kind) {
+        if p.is_default {
+            if found_default {
+                p.is_default = false;
+            } else {
+                found_default = true;
+            }
+        }
+    }
+    if !found_default {
+        if let Some(first) = profiles.iter_mut().find(|p| p.device_kind == kind) {
+            first.is_default = true;
+        }
+    }
+}
+
+fn reverse_dns_tail(token: &str) -> Option<&str> {
+    if !token.contains('.') {
+        return None;
+    }
+    token.rsplit('.').next().filter(|seg| seg.len() >= 3)
+}
+
+/// Matches a focused window `(wm_class, app_id)` against linked Smart Profiles for `device_kind`.
+/// Priority order:
+/// 1. Exact normalized match against `app_id` or `wm_class`.
+/// 2. `.desktop` `StartupWMClass` alias match (`startup_wm_classes`: normalized `desktop_id -> startup_wm_class`).
+/// 3. Reverse-DNS trailing segment fallback (e.g. `org.mozilla.firefox` <-> `firefox`).
+/// Always returns `None` for Ballista's own window (self-focus immunity).
+pub fn match_smart_profile_for_window<'a>(
+    profiles: &'a [Profile],
+    device_kind: DeviceKind,
+    wm_class: &str,
+    app_id: &str,
+    startup_wm_classes: &HashMap<String, String>,
+) -> Option<&'a Profile> {
+    if is_self_ballista_window(wm_class, app_id) {
+        return None;
+    }
+    let win_cls = normalize_app_token(wm_class);
+    let win_app = normalize_app_token(app_id);
+    if win_cls.is_empty() && win_app.is_empty() {
+        return None;
+    }
+
+    let candidates: Vec<(&'a Profile, String)> = profiles
+        .iter()
+        .filter(|p| p.device_kind == device_kind)
+        .filter_map(|p| {
+            let linked = normalize_app_token(p.linked_app_id.as_deref()?);
+            if linked.is_empty() {
+                None
+            } else {
+                Some((p, linked))
+            }
+        })
+        .collect();
+
+    // Pass 1: Exact normalized match
+    if let Some((p, _)) = candidates.iter().find(|(_, linked)| {
+        (!win_app.is_empty() && linked == &win_app) || (!win_cls.is_empty() && linked == &win_cls)
+    }) {
+        return Some(*p);
+    }
+
+    // Pass 2: StartupWMClass alias match (handles Flatpaks / Electron apps cleanly)
+    let win_app_alias = (!win_app.is_empty())
+        .then(|| startup_wm_classes.get(&win_app))
+        .flatten();
+    if let Some((p, _)) = candidates.iter().find(|(_, linked)| {
+        if let Some(linked_alias) = startup_wm_classes.get(linked) {
+            if (!win_cls.is_empty() && linked_alias == &win_cls)
+                || (!win_app.is_empty() && linked_alias == &win_app)
+            {
+                return true;
+            }
+        }
+        if let Some(wa) = win_app_alias {
+            if linked == wa {
+                return true;
+            }
+        }
+        false
+    }) {
+        return Some(*p);
+    }
+
+    // Pass 3: Reverse-DNS tail match (e.g. `org.mozilla.firefox` <-> `firefox`)
+    let win_app_tail = reverse_dns_tail(&win_app);
+    let win_cls_tail = reverse_dns_tail(&win_cls);
+    candidates
+        .iter()
+        .find(|(_, linked)| {
+            let linked_tail = reverse_dns_tail(linked);
+            if let Some(lt) = linked_tail {
+                if (!win_cls.is_empty() && lt == win_cls) || (!win_app.is_empty() && lt == win_app) {
+                    return true;
+                }
+            }
+            if let Some(wt) = win_app_tail {
+                if linked == wt {
+                    return true;
+                }
+            }
+            if let Some(ct) = win_cls_tail {
+                if linked == ct {
+                    return true;
+                }
+            }
+            false
+        })
+        .map(|(p, _)| *p)
 }
 
 #[cfg(test)]
@@ -2866,5 +3094,157 @@ mod tests {
         // Unhiding restores visible title immediately
         assert!(restored.set_page_hide_name_label_at(0, false));
         assert_eq!(restored.active_page_visible_title(0).as_deref(), Some("OBS"));
+    }
+
+    #[test]
+    fn smart_profile_fields_round_trip_and_preserve_legacy_json() {
+        let mut prof = Profile::new_for_device("OBS Studio", DeviceKind::StreamDeckPlus);
+        prof.add_page();
+        prof.add_page();
+
+        // Default unset Smart Profile fields stay omitted from JSON
+        let clean_json = serde_json::to_string(&prof).unwrap();
+        assert!(!clean_json.contains("linked_app_id"));
+        assert!(!clean_json.contains("linked_app_name"));
+        assert!(!clean_json.contains("smart_opening_page"));
+        assert!(!clean_json.contains("is_default"));
+
+        prof.set_linked_app(
+            Some("  com.obsproject.Studio.desktop  ".into()),
+            Some(" OBS Studio ".into()),
+        );
+        prof.smart_opening_page = Some(2);
+        prof.is_default = true;
+        assert!(prof.has_smart_link());
+        assert_eq!(prof.effective_opening_page(), Some(2));
+
+        let serialized = serde_json::to_string(&prof).unwrap();
+        let mut restored: Profile = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(
+            restored.linked_app_id.as_deref(),
+            Some("com.obsproject.Studio.desktop")
+        );
+        assert_eq!(restored.linked_app_name.as_deref(), Some("OBS Studio"));
+        assert_eq!(restored.smart_opening_page, Some(2));
+        assert!(restored.is_default);
+
+        // Moving page 2 -> 0 remaps smart_opening_page cleanly
+        assert!(restored.move_page(2, 0));
+        assert_eq!(restored.smart_opening_page, Some(0));
+
+        // Removing the opening page clears smart_opening_page back to None ("Last Used")
+        assert!(restored.remove_page_at(0));
+        assert_eq!(restored.smart_opening_page, None);
+
+        // Clearing the linked app also resets linked_app_name and smart_opening_page
+        restored.smart_opening_page = Some(0);
+        restored.set_linked_app(Some("   ".into()), None);
+        assert!(!restored.has_smart_link());
+        assert_eq!(restored.linked_app_id, None);
+        assert_eq!(restored.linked_app_name, None);
+        assert_eq!(restored.smart_opening_page, None);
+    }
+
+    #[test]
+    fn default_profile_invariants_are_scoped_per_device_kind() {
+        let mut p1 = Profile::new_for_device("Default Plus", DeviceKind::StreamDeckPlus);
+        let p2 = Profile::new_for_device("OBS Plus", DeviceKind::StreamDeckPlus);
+        let p3 = Profile::new_for_device("Default XL", DeviceKind::StreamDeckXL);
+        let p1_id = p1.id.clone();
+        let p2_id = p2.id.clone();
+        let p3_id = p3.id.clone();
+        p1.is_default = false;
+
+        let mut profiles = vec![p1, p2, p3];
+        // Implicit fallback returns first profile of that DeviceKind
+        assert_eq!(
+            resolve_default_profile_id(&profiles, DeviceKind::StreamDeckPlus).as_deref(),
+            Some(p1_id.as_str())
+        );
+
+        // Setting p2 as default only affects StreamDeckPlus, not StreamDeckXl
+        assert!(set_default_profile(&mut profiles, &p2_id));
+        assert_eq!(
+            resolve_default_profile_id(&profiles, DeviceKind::StreamDeckPlus).as_deref(),
+            Some(p2_id.as_str())
+        );
+        ensure_default_profile_for_device(&mut profiles, DeviceKind::StreamDeckXL);
+        assert_eq!(
+            resolve_default_profile_id(&profiles, DeviceKind::StreamDeckXL).as_deref(),
+            Some(p3_id.as_str())
+        );
+        assert!(!profiles[0].is_default);
+        assert!(profiles[1].is_default);
+        assert!(profiles[2].is_default);
+    }
+
+    #[test]
+    fn smart_profile_matcher_handles_exact_aliases_reverse_dns_and_self_immunity() {
+        let mut obs = Profile::new_for_device("OBS", DeviceKind::StreamDeckPlus);
+        obs.set_linked_app(Some("com.obsproject.Studio".into()), Some("OBS Studio".into()));
+
+        let mut code = Profile::new_for_device("VS Code", DeviceKind::StreamDeckPlus);
+        code.set_linked_app(Some("code".into()), Some("Visual Studio Code".into()));
+
+        let mut firefox = Profile::new_for_device("Firefox", DeviceKind::StreamDeckPlus);
+        firefox.set_linked_app(Some("org.mozilla.firefox.desktop".into()), Some("Firefox".into()));
+
+        let mut xl_obs = Profile::new_for_device("OBS XL", DeviceKind::StreamDeckXL);
+        xl_obs.set_linked_app(Some("com.obsproject.Studio".into()), Some("OBS Studio".into()));
+
+        let profiles = vec![obs, code, firefox, xl_obs];
+        let mut aliases = HashMap::new();
+        aliases.insert("com.obsproject.studio".into(), "obs".into());
+
+        // 1. Exact Flatpak app_id match (case-insensitive, .desktop stripped)
+        let m1 = match_smart_profile_for_window(
+            &profiles,
+            DeviceKind::StreamDeckPlus,
+            "obs",
+            "com.obsproject.Studio.desktop",
+            &aliases,
+        );
+        assert_eq!(m1.map(|p| p.name.as_str()), Some("OBS"));
+
+        // 2. StartupWMClass alias match when compositor only reports WM_CLASS ("obs")
+        let m2 = match_smart_profile_for_window(
+            &profiles,
+            DeviceKind::StreamDeckPlus,
+            "obs",
+            "",
+            &aliases,
+        );
+        assert_eq!(m2.map(|p| p.name.as_str()), Some("OBS"));
+
+        // 3. Reverse-DNS tail match (`org.mozilla.firefox.desktop` matches `wm_class = "firefox"`)
+        let m3 = match_smart_profile_for_window(
+            &profiles,
+            DeviceKind::StreamDeckPlus,
+            "firefox",
+            "",
+            &aliases,
+        );
+        assert_eq!(m3.map(|p| p.name.as_str()), Some("Firefox"));
+
+        // 4. Device isolation: XL gets its own OBS profile
+        let m4 = match_smart_profile_for_window(
+            &profiles,
+            DeviceKind::StreamDeckXL,
+            "obs",
+            "com.obsproject.Studio.desktop",
+            &aliases,
+        );
+        assert_eq!(m4.map(|p| p.name.as_str()), Some("OBS XL"));
+
+        // 5. Self-focus immunity: Ballista itself never triggers a Smart Profile switch
+        assert!(is_self_ballista_window("ballista", "io.github.oparada1988.Ballista.desktop"));
+        let m_self = match_smart_profile_for_window(
+            &profiles,
+            DeviceKind::StreamDeckPlus,
+            "ballista",
+            "io.github.oparada1988.Ballista.desktop",
+            &aliases,
+        );
+        assert!(m_self.is_none());
     }
 }

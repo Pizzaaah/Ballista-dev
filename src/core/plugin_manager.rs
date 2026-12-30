@@ -102,6 +102,26 @@ pub struct InstalledApp {
     pub desktop_path: String,
     #[serde(default)]
     pub source: String,
+    /// Optional `StartupWMClass` parsed from `[Desktop Entry]` for accurate Smart Profile matching.
+    #[serde(default)]
+    pub startup_wm_class: Option<String>,
+}
+
+impl InstalledApp {
+    /// Builds a normalized `desktop_id -> startup_wm_class` lookup table for Smart Profile window matching.
+    pub fn build_startup_wm_class_map(apps: &[InstalledApp]) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        for app in apps {
+            if let Some(ref wm) = app.startup_wm_class {
+                let key = crate::models::normalize_app_token(&app.desktop_id);
+                let val = crate::models::normalize_app_token(wm);
+                if !key.is_empty() && !val.is_empty() {
+                    map.insert(key, val);
+                }
+            }
+        }
+        map
+    }
 }
 
 #[derive(Clone)]
@@ -360,6 +380,7 @@ impl PluginManager {
                 let mut exec: Option<String> = None;
                 let mut icon: Option<String> = None;
                 let mut entry_type: Option<String> = None;
+                let mut startup_wm_class: Option<String> = None;
                 let mut no_display = false;
                 let mut hidden = false;
 
@@ -393,6 +414,10 @@ impl PluginManager {
                         }
                     } else if let Some(val) = line.strip_prefix("Type=") {
                         entry_type = Some(val.trim().to_string());
+                    } else if let Some(val) = line.strip_prefix("StartupWMClass=") {
+                        if startup_wm_class.is_none() && !val.trim().is_empty() {
+                            startup_wm_class = Some(val.trim().to_string());
+                        }
                     } else if line.eq_ignore_ascii_case("NoDisplay=true") {
                         no_display = true;
                     } else if line.eq_ignore_ascii_case("Hidden=true") {
@@ -443,6 +468,7 @@ impl PluginManager {
                         icon: icon.unwrap_or_else(|| "application-x-executable".into()),
                         desktop_path: path_str,
                         source: source.to_string(),
+                        startup_wm_class,
                     });
                 }
             }

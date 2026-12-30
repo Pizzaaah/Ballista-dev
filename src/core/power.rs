@@ -21,8 +21,13 @@ pub enum PowerEvent {
     Suspending,
     Resumed,
     ShuttingDown,
+    SessionEnding,
     ScreenLocked,
     ScreenUnlocked,
+}
+
+pub(crate) fn is_logind_session_closing_state(state: &str) -> bool {
+    state.trim().eq_ignore_ascii_case("closing")
 }
 
 /// Monitors system power & session lifecycle across D-Bus:
@@ -217,7 +222,21 @@ impl PowerMonitor {
             ));
 
             if let Some(sess_path) = Self::resolve_display_session_path(sys_bus) {
-                tracing::info!("Monitoring systemd-logind session lock signals on {sess_path}");
+                tracing::info!(
+                    "Monitoring systemd-logind session lock & lifecycle signals on {sess_path}"
+                );
+
+                let session_ending_emitted = Rc::new(Cell::new(false));
+                let emit_session_ending = {
+                    let cb_se = cb.clone();
+                    let flag = session_ending_emitted.clone();
+                    Rc::new(move |source: &'static str| {
+                        if !flag.replace(true) {
+                            tracing::info!("Desktop session ending detected ({source})");
+                            cb_se(PowerEvent::SessionEnding);
+                        }
+                    })
+                };
 
                 let emit_lock = emit_lock_state.clone();
                 subs.push(sys_bus.subscribe_to_signal(
@@ -242,6 +261,7 @@ impl PowerMonitor {
                 ));
 
                 let emit_prop = emit_lock_state.clone();
+                let emit_se_prop = emit_session_ending.clone();
                 subs.push(sys_bus.subscribe_to_signal(
                     Some(LOGIND_BUS_NAME),
                     Some(DBUS_PROPS_IFACE),
@@ -258,6 +278,33 @@ impl PowerMonitor {
                                 if let Some(locked) = v.get::<bool>() {
                                     emit_prop(locked, "logind.LockedHint");
                                 }
+                            }
+                            if let Some(state) =
+                                changed.get("State").and_then(|v| v.get::<String>())
+                            {
+                                if is_logind_session_closing_state(&state) {
+                                    emit_se_prop("logind.Session.State=closing");
+                                }
+                            }
+                        }
+                    },
+                ));
+
+                let sess_path_removed = sess_path.clone();
+                let emit_se_removed = emit_session_ending.clone();
+                subs.push(sys_bus.subscribe_to_signal(
+                    Some(LOGIND_BUS_NAME),
+                    Some(LOGIND_MANAGER_IFACE),
+                    Some("SessionRemoved"),
+                    Some(LOGIND_OBJECT_PATH),
+                    None,
+                    gio::DBusSignalFlags::NONE,
+                    move |signal| {
+                        if let Ok((_sess_id, obj_path)) =
+                            signal.parameters.try_get::<(String, glib::variant::ObjectPath)>()
+                        {
+                            if obj_path.as_str() == sess_path_removed {
+                                emit_se_removed("logind.SessionRemoved");
                             }
                         }
                     },
@@ -449,5 +496,20 @@ impl PowerMonitor {
         self.release_sleep_inhibitor();
         self.release_shutdown_inhibitor();
         self.subscriptions.borrow_mut().clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_logind_session_closing_state;
+
+    #[test]
+    fn recognizes_logind_closing_session_state_only() {
+        assert!(is_logind_session_closing_state("closing"));
+        assert!(is_logind_session_closing_state("Closing"));
+        assert!(is_logind_session_closing_state("  closing "));
+        assert!(!is_logind_session_closing_state("active"));
+        assert!(!is_logind_session_closing_state("online"));
+        assert!(!is_logind_session_closing_state(""));
     }
 }

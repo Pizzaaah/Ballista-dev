@@ -5,18 +5,20 @@ use super::canvas::{
 use super::dock::{DockManager, DockPanelId};
 use super::header::Header;
 use super::inspector::{rgba_to_hex, InspectorTarget, PropertyInspector};
-use super::settings::create_settings_window;
+use super::settings::{create_settings_window, SmartProfilesSettingsContext};
 use super::sidebar::Sidebar;
 use super::store::{
     check_cached_plugin_updates, create_store_window_at_category, refresh_plugin_updates_async,
 };
 use crate::core::{
-    ConnectedDevice, HardwareEvent, HardwareManager, PluginManager, PowerEvent, PowerMonitor,
-    TrayCommand, TrayController,
+    ConnectedDevice, FocusEvent, FocusMonitor, FocusedWindow, HardwareEvent, HardwareManager,
+    InstalledApp, PluginManager, PowerEvent, PowerMonitor, TrayCommand, TrayController,
 };
 use crate::models::{
-    action_display_label, action_folder_id, CloseBehavior, DeviceKind, KeyAction, KeyAppearance,
-    PageClipboardEntry, Profile, ProfileStore, SlotClipboardEntry, TextVerticalAlign, WindowState,
+    action_display_label, action_folder_id, is_self_ballista_window,
+    match_smart_profile_for_window, normalize_app_token, resolve_default_profile_id, CloseBehavior,
+    DeviceKind, KeyAction, KeyAppearance, PageClipboardEntry, Profile, ProfileStore,
+    SlotClipboardEntry, TextVerticalAlign, WindowState,
 };
 use crate::native_sdk::{
     BrightnessOp, ConfigChange, HostCommand, LabelPos, MultiActionStep, NativePluginHost, PageNav,
@@ -205,6 +207,7 @@ pub struct MainWindow {
     pub active_device_idx: Rc<RefCell<usize>>,
     pub tray: Rc<RefCell<TrayController>>,
     pub power_monitor: Rc<RefCell<Option<Rc<PowerMonitor>>>>,
+    pub focus_monitor: Rc<RefCell<Option<Rc<FocusMonitor>>>>,
 }
 
 impl MainWindow {
@@ -473,11 +476,27 @@ impl MainWindow {
         // Full Graceful Quit Helper (triggered by Tray "Quit Ballista", Ctrl+Q, Close Dialog "Quit",
         // or SIGTERM/SIGINT on logout/service stop)
         let power_monitor_cell: Rc<RefCell<Option<Rc<PowerMonitor>>>> = Rc::new(RefCell::new(None));
+        let focus_monitor_cell: Rc<RefCell<Option<Rc<FocusMonitor>>>> = Rc::new(RefCell::new(None));
+        let smart_profiles_status_hook: Rc<RefCell<Option<Rc<dyn Fn()>>>> =
+            Rc::new(RefCell::new(None));
+        let sync_smart_profiles_runtime_cell: Rc<RefCell<Option<Rc<dyn Fn()>>>> =
+            Rc::new(RefCell::new(None));
+        let reeval_smart_focus_cell: Rc<RefCell<Option<Rc<dyn Fn()>>>> =
+            Rc::new(RefCell::new(None));
+        let startup_wm_classes: Rc<RefCell<HashMap<String, String>>> =
+            Rc::new(RefCell::new(HashMap::new()));
+        let manual_override_by_device: Rc<RefCell<HashMap<String, String>>> =
+            Rc::new(RefCell::new(HashMap::new()));
+        let last_external_focused_window: Rc<RefCell<Option<FocusedWindow>>> =
+            Rc::new(RefCell::new(None));
+        let syncing_profile_dropdown = Rc::new(Cell::new(false));
+        let smart_debounce_timer: Rc<RefCell<Option<glib::SourceId>>> =
+            Rc::new(RefCell::new(None));
         let usb_hotplug_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let settings_refresh_hook: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
         let is_quitting = Rc::new(Cell::new(false));
         let shutdown_transition_done = Rc::new(Cell::new(false));
-        let perform_graceful_exit: Rc<dyn Fn(bool)> = {
+        let perform_graceful_exit: Rc<dyn Fn(bool, bool)> = {
             let quitting = is_quitting.clone();
             let shut_done = shutdown_transition_done.clone();
             let dm_q = dock_manager.clone();
@@ -485,11 +504,13 @@ impl MainWindow {
             let hw_q = hardware_manager.clone();
             let tray_q = tray.clone();
             let power_q = power_monitor_cell.clone();
+            let focus_q = focus_monitor_cell.clone();
+            let debounce_q = smart_debounce_timer.clone();
             let hotplug_stop_q = usb_hotplug_stop.clone();
             let persist_q = persist_profiles.clone();
             let hold_q = hold_guard.clone();
             let app_q = app.clone();
-            Rc::new(move |fade_to_zero_after_hold: bool| {
+            Rc::new(move |fade_to_zero_after_hold: bool, call_app_quit: bool| {
                 if quitting.replace(true) {
                     return;
                 }
@@ -497,6 +518,15 @@ impl MainWindow {
                     "Shutting down Ballista cleanly (fade_to_zero={fade_to_zero_after_hold})..."
                 );
                 hotplug_stop_q.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Some(id) = debounce_q.borrow_mut().take() {
+                    id.remove();
+                }
+                if let Some(fm) = focus_q.borrow_mut().take() {
+                    if fm.status().is_active() {
+                        fm.set_gnome_quick_toggle_state(false, "Offline");
+                    }
+                    drop(fm);
+                }
                 let mut s = WindowState::load_cached();
                 dm_q.snapshot_into_window_state(&mut s);
                 dm_q.prepare_for_quit();
@@ -515,23 +545,56 @@ impl MainWindow {
                 tray_q.borrow().shutdown();
                 pm_q.borrow().bridge.shutdown();
                 *hold_q.borrow_mut() = None;
-                app_q.quit();
+                if call_app_quit {
+                    app_q.quit();
+                }
             })
         };
         let perform_full_quit: Rc<dyn Fn()> = {
             let exit_cb = perform_graceful_exit.clone();
-            Rc::new(move || exit_cb(true))
+            Rc::new(move || exit_cb(true, true))
         };
         let perform_restart_quit: Rc<dyn Fn()> = {
             let exit_cb = perform_graceful_exit.clone();
-            Rc::new(move || exit_cb(false))
+            Rc::new(move || exit_cb(false, true))
         };
         // Expose restart callback so the enclosed updater modal can cleanly restart Ballista.
         RESTART_QUIT_CB.with(|cell| {
             cell.borrow_mut().replace(perform_restart_quit);
         });
 
-        // Handle SIGTERM / SIGINT cleanly with ZERO idle polling (async-signal-safe self-pipe -> async_channel):
+        // Handle desktop session logout cleanly when GTK4's xdg-desktop-portal Inhibit monitor
+        // receives StateChanged(ENDING) and calls g_application_quit(app) directly (which exits
+        // before systemd sends SIGTERM to ballista.service). Leaves Ballista branding lit for GDM.
+        {
+            let exit_shutdown = perform_graceful_exit.clone();
+            let quitting_shutdown = is_quitting.clone();
+            app.connect_shutdown(move |_| {
+                if !quitting_shutdown.get() {
+                    tracing::info!(
+                        "Application shutting down (desktop session ended) — running graceful Ballista branding exit"
+                    );
+                    exit_shutdown(false, false);
+                }
+            });
+        }
+
+        // Defense-in-depth for non-portal Wayland/X11 compositors: if the display server closes
+        // before SIGTERM arrives, fade into Ballista branding for the login screen immediately.
+        if let Some(display) = gtk::gdk::Display::default() {
+            let exit_disp = perform_graceful_exit.clone();
+            let quitting_disp = is_quitting.clone();
+            display.connect_closed(move |_, is_error| {
+                if !quitting_disp.get() {
+                    tracing::info!(
+                        "Display server connection closed (is_error={is_error}) — running graceful Ballista branding exit"
+                    );
+                    exit_disp(false, true);
+                }
+            });
+        }
+
+        // Handle SIGTERM / SIGHUP / SIGINT cleanly with ZERO idle polling (async-signal-safe self-pipe -> async_channel):
         // - If PrepareForShutdown already ran Option A (fade -> logo -> 0%), exit immediately.
         // - Otherwise (e.g. desktop logout to GDM or service restart), fade into Ballista branding
         //   and keep it lit for the GDM login screen before closing USB handles.
@@ -542,7 +605,11 @@ impl MainWindow {
             extern "C" fn handle_exit_signal(sig: libc::c_int) {
                 let fd = SIG_PIPE_WRITE_FD.load(Ordering::Relaxed);
                 if fd >= 0 {
-                    let byte: u8 = if sig == libc::SIGINT { b'I' } else { b'T' };
+                    let byte: u8 = match sig {
+                        libc::SIGINT => b'I',
+                        libc::SIGHUP => b'H',
+                        _ => b'T',
+                    };
                     unsafe {
                         let _ = libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
                     }
@@ -564,6 +631,7 @@ impl MainWindow {
                     sa.sa_flags = libc::SA_RESTART;
                     libc::sigemptyset(&mut sa.sa_mask);
                     libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+                    libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
                     libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
                 }
 
@@ -598,12 +666,25 @@ impl MainWindow {
                 let exit_sig = perform_graceful_exit.clone();
                 glib::spawn_future_local(async move {
                     if let Ok(code) = sig_rx.recv().await {
-                        if code == b'I' {
-                            tracing::info!("Received SIGINT — running graceful Ballista branding exit");
-                            exit_sig(true);
-                        } else {
-                            tracing::info!("Received SIGTERM — running graceful Ballista branding exit");
-                            exit_sig(false);
+                        match code {
+                            b'I' => {
+                                tracing::info!(
+                                    "Received SIGINT — running graceful Ballista branding exit"
+                                );
+                                exit_sig(true, true);
+                            }
+                            b'H' => {
+                                tracing::info!(
+                                    "Received SIGHUP — running graceful Ballista branding exit"
+                                );
+                                exit_sig(false, true);
+                            }
+                            _ => {
+                                tracing::info!(
+                                    "Received SIGTERM — running graceful Ballista branding exit"
+                                );
+                                exit_sig(false, true);
+                            }
                         }
                     }
                 });
@@ -775,8 +856,10 @@ impl MainWindow {
             });
             let pm_apps = plugin_manager.clone();
             let insp_apps = inspector.clone();
+            let swm_apps = startup_wm_classes.clone();
             glib::spawn_future_local(async move {
                 if let Ok(apps) = apps_rx.recv().await {
+                    *swm_apps.borrow_mut() = InstalledApp::build_startup_wm_class_map(&apps);
                     insp_apps.populate_installed_apps(&apps);
                     pm_apps.borrow_mut().installed_apps = apps;
                 }
@@ -904,6 +987,10 @@ impl MainWindow {
             let fast_tx_nat = fast_tick_tx.clone();
             let last_hw_sync_nat = last_hw_slot_sync.clone();
             let active_step_nat = active_step_settings.clone();
+            let sync_prof_dd_nat = syncing_profile_dropdown.clone();
+            let manual_ov_nat = manual_override_by_device.clone();
+            let last_ext_focus_nat = last_external_focused_window.clone();
+            let swm_nat = startup_wm_classes.clone();
 
             Rc::new(move |device_key, slot, cmds, updated_settings| {
                 let target = parse_slot_target(&slot);
@@ -1681,8 +1768,17 @@ impl MainWindow {
                                     &nh_nat,
                                 );
                                 drop(profs_b);
+                                // Respect manual profile switch until the user switches to a different app
+                                if let Some(ref ext_win) = *last_ext_focus_nat.borrow() {
+                                    let tok = normalize_app_token(&ext_win.preferred_link_id());
+                                    if !tok.is_empty() {
+                                        manual_ov_nat.borrow_mut().insert(device_key.clone(), tok);
+                                    }
+                                }
                                 if is_gui_deck {
+                                    sync_prof_dd_nat.set(true);
                                     hdr_nat.update_profiles(&p_names, sel_pos);
+                                    sync_prof_dd_nat.set(false);
                                 }
                                 need_sync_page = true;
                                 need_full_render = true;
@@ -1752,9 +1848,12 @@ impl MainWindow {
                                 });
                                 let pm_bg = pm_nat.clone();
                                 let insp_bg = insp_nat.clone();
+                                let swm_bg = swm_nat.clone();
                                 glib::spawn_future_local(async move {
                                     if let Ok(fresh) = rx.recv().await {
                                         if !fresh.is_empty() {
+                                            *swm_bg.borrow_mut() =
+                                                InstalledApp::build_startup_wm_class_map(&fresh);
                                             insp_bg.populate_installed_apps(&fresh);
                                             pm_bg.borrow_mut().installed_apps = fresh;
                                         }
@@ -6091,6 +6190,7 @@ impl MainWindow {
             let act_idx = active_device_idx.clone();
             let h_cur = hardware_manager.clone();
             let hdr = header.clone();
+            let sync_prof_dd = syncing_profile_dropdown.clone();
 
             Rc::new(move |push_to_hw: bool| {
                 let devs = d_cur.borrow();
@@ -6149,7 +6249,9 @@ impl MainWindow {
 
                 c_cur.set_active_device_key(&dev_key);
                 insp_cur.set_active_device_key(&dev_key);
+                sync_prof_dd.set(true);
                 hdr.update_profiles(&p_names, selected_pos);
+                sync_prof_dd.set(false);
                 let prof = p_cur.borrow();
                 sync_available_decks_snapshot(
                     &d_cur.borrow(),
@@ -6220,11 +6322,22 @@ impl MainWindow {
         let act_idx_dd = active_device_idx.clone();
         let sync_dd = sync_all.clone();
         let persist_dd = persist_profiles.clone();
+        let sync_prof_dd_guard = syncing_profile_dropdown.clone();
+        let manual_ov_dd = manual_override_by_device.clone();
+        let last_ext_dd = last_external_focused_window.clone();
         header.profile_dropdown.connect_selected_notify(move |dd| {
+            if sync_prof_dd_guard.get() {
+                return;
+            }
             let sel = dd.selected() as usize;
             let devs = devs_dd.borrow();
             let cur_idx = *act_idx_dd.borrow();
-            let dev_kind = devs.get(cur_idx).map(|d| d.kind).unwrap_or(DeviceKind::StreamDeckPlus);
+            let cur_dev = devs.get(cur_idx).cloned();
+            let dev_kind = cur_dev.as_ref().map(|d| d.kind).unwrap_or(DeviceKind::StreamDeckPlus);
+            let dev_key = cur_dev
+                .as_ref()
+                .map(|d| d.stable_key())
+                .unwrap_or_else(|| format!("{dev_kind:?}"));
             drop(devs);
 
             let profs_b = profs_dd.borrow();
@@ -6233,6 +6346,12 @@ impl MainWindow {
                 if target.id != *act_id_dd.borrow() {
                     let target_id = target.id.clone();
                     drop(profs_b);
+                    if let Some(ref ext_win) = *last_ext_dd.borrow() {
+                        let tok = normalize_app_token(&ext_win.preferred_link_id());
+                        if !tok.is_empty() {
+                            manual_ov_dd.borrow_mut().insert(dev_key, tok);
+                        }
+                    }
                     persist_dd();
                     *act_id_dd.borrow_mut() = target_id;
                     sync_dd();
@@ -6321,6 +6440,7 @@ impl MainWindow {
             let locked_r = screen_locked.clone();
             let sync_dd_r = syncing_device_dropdown.clone();
             let settings_hook_r = settings_refresh_hook.clone();
+            let sync_smart_r = sync_smart_profiles_runtime_cell.clone();
 
             Rc::new(move |reason: &str, force_reset_transport: bool| -> usize {
                 tracing::info!("Re-enumerating Elgato Stream Deck hardware ({reason})...");
@@ -6451,6 +6571,10 @@ impl MainWindow {
                     "Hardware re-enumeration ({reason}) complete: {} device(s) active",
                     new_devs.len()
                 );
+                let smart_cb_opt = sync_smart_r.borrow().clone();
+                if let Some(cb) = smart_cb_opt {
+                    cb();
+                }
                 new_devs.len()
             })
         };
@@ -6497,6 +6621,8 @@ impl MainWindow {
         {
             let stale_map = gui_stale_while_hidden.clone();
             let prof_map = profile.clone();
+            let profs_map = profiles.clone();
+            let act_id_map = active_profile_id.clone();
             let devs_map = connected_devices.clone();
             let act_map = active_device_idx.clone();
             let canvas_map = canvas.clone();
@@ -6505,6 +6631,7 @@ impl MainWindow {
             let win_upd_map = window.clone();
             let pm_upd_map = plugin_manager.clone();
             let hdr_upd_map = header.clone();
+            let sync_prof_dd_map = syncing_profile_dropdown.clone();
             let last_auto_check: Rc<Cell<Option<std::time::Instant>>> = Rc::new(Cell::new(None));
             window.connect_map(move |_| {
                 dm_map.on_window_mapped();
@@ -6512,6 +6639,23 @@ impl MainWindow {
                 if stale_map.replace(false) {
                     let prof = prof_map.borrow();
                     let active_gui_key = active_device_key_for(&devs_map, &act_map, prof.device_kind);
+                    {
+                        let profs_b = profs_map.borrow();
+                        let cur_id = act_id_map.borrow().clone();
+                        let p_names: Vec<String> = profs_b
+                            .iter()
+                            .filter(|p| p.device_kind == prof.device_kind)
+                            .map(|p| p.name.clone())
+                            .collect();
+                        let sel_pos = profs_b
+                            .iter()
+                            .filter(|p| p.device_kind == prof.device_kind)
+                            .position(|p| p.id == cur_id)
+                            .unwrap_or(0);
+                        sync_prof_dd_map.set(true);
+                        hdr_upd_map.update_profiles(&p_names, sel_pos);
+                        sync_prof_dd_map.set(false);
+                    }
                     canvas_map.render_profile_page(&prof);
                     let cur_target = *insp_map.current_target.borrow();
                     insp_map.set_key_action(get_target_ref(&prof, cur_target));
@@ -6595,6 +6739,9 @@ impl MainWindow {
             let shut_done_pwr = shutdown_transition_done.clone();
             let rescan_pwr = rescan_and_sync_hardware.clone();
             let pm_cell_cb = power_monitor_cell.clone();
+            let reeval_smart_pwr = reeval_smart_focus_cell.clone();
+            let exit_pwr = perform_graceful_exit.clone();
+            let quitting_pwr = is_quitting.clone();
             let expected_before_sleep = Rc::new(Cell::new(connected_devices.borrow().len()));
             let resume_gen = Rc::new(Cell::new(0u64));
 
@@ -6699,6 +6846,23 @@ impl MainWindow {
                     } else {
                         hw_pwr.borrow().set_branding_locked(false);
                     }
+
+                    // Re-evaluate Smart Profiles once the unlock fade-in settles
+                    let reeval_unlock = reeval_smart_pwr.clone();
+                    let locked_unlock = locked_pwr.clone();
+                    let sleep_unlock = sys_sleep_pwr.clone();
+                    glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(400),
+                        move || {
+                            if locked_unlock.get() || sleep_unlock.get() {
+                                return;
+                            }
+                            let cb_opt = reeval_unlock.borrow().clone();
+                            if let Some(cb) = cb_opt {
+                                cb();
+                            }
+                        },
+                    );
                 }
                 PowerEvent::ShuttingDown => {
                     resume_gen.set(resume_gen.get().wrapping_add(1));
@@ -6716,6 +6880,14 @@ impl MainWindow {
                     if let Some(ref pm) = *pm_cell_cb.borrow() {
                         pm.release_shutdown_inhibitor();
                         pm.release_sleep_inhibitor();
+                    }
+                }
+                PowerEvent::SessionEnding => {
+                    if !quitting_pwr.get() {
+                        tracing::info!(
+                            "Desktop session ending (systemd-logind) — running graceful Ballista branding exit"
+                        );
+                        exit_pwr(false, true);
                     }
                 }
                 PowerEvent::Suspending => {
@@ -6835,6 +7007,454 @@ impl MainWindow {
             *power_monitor_cell.borrow_mut() = Some(monitor);
         }
 
+        // ===================== Smart Profiles Focus Monitor & Multi-Deck Switching Engine =====================
+        {
+            let apply_smart_profiles_for_window: Rc<dyn Fn(FocusedWindow)> = {
+                let prof_sm = profile.clone();
+                let profs_sm = profiles.clone();
+                let act_id_sm = active_profile_id.clone();
+                let act_by_dev_sm = active_by_device.clone();
+                let devs_sm = connected_devices.clone();
+                let act_idx_sm = active_device_idx.clone();
+                let swm_sm = startup_wm_classes.clone();
+                let manual_ov_sm = manual_override_by_device.clone();
+                let last_ext_sm = last_external_focused_window.clone();
+                let sleep_decks_sm = deck_sleeping.clone();
+                let locked_sm = screen_locked.clone();
+                let sys_sleep_sm = system_sleeping.clone();
+                let pm_sm = plugin_manager.clone();
+                let nh_sm = native_host.clone();
+                let hw_sm = hardware_manager.clone();
+                let win_sm = window.clone();
+                let hdr_sm = header.clone();
+                let canvas_sm = canvas.clone();
+                let insp_sm = inspector.clone();
+                let stale_sm = gui_stale_while_hidden.clone();
+                let sync_prof_dd_sm = syncing_profile_dropdown.clone();
+                let fm_sm = focus_monitor_cell.clone();
+
+                Rc::new(move |focused: FocusedWindow| {
+                    // Self-focus immunity: focusing Ballista Studio never triggers switches or clears overrides
+                    if is_self_ballista_window(&focused.wm_class, &focused.app_id) {
+                        return;
+                    }
+
+                    if focused.is_empty() {
+                        *last_ext_sm.borrow_mut() = None;
+                    } else {
+                        *last_ext_sm.borrow_mut() = Some(focused.clone());
+                    }
+
+                    let is_locked = locked_sm.get();
+                    let is_sys_sleeping = sys_sleep_sm.get();
+                    if is_locked || is_sys_sleeping {
+                        return;
+                    }
+
+                    let ws = WindowState::load_cached();
+                    let global_paused = ws.smart_profiles_global_paused;
+
+                    // Sync any pending GUI deck edits into `profiles` in memory ONLY (zero disk write on Alt-Tab)
+                    {
+                        let gui_p = prof_sm.borrow().clone();
+                        let mut list = profs_sm.borrow_mut();
+                        if let Some(slot) = list.iter_mut().find(|p| p.id == gui_p.id) {
+                            *slot = gui_p;
+                        }
+                    }
+
+                    let devs = devs_sm.borrow().clone();
+                    let cur_gui_idx = *act_idx_sm.borrow();
+                    let swm_snap = swm_sm.borrow().clone();
+                    let mut best_matched_subtitle: Option<String> = None;
+                    let mut any_deck_changed = false;
+
+                    for (idx, dev) in devs.iter().enumerate() {
+                        let skey = dev.stable_key();
+                        let is_gui_deck = idx == cur_gui_idx;
+                        let smart_enabled = ws.smart_profiles_enabled_for(&skey);
+                        let return_to_default = ws.smart_profiles_return_to_default_for(&skey);
+                        let is_deck_sleeping =
+                            sleep_decks_sm.borrow().get(&skey).copied().unwrap_or(false);
+
+                        let current_profile_id = if is_gui_deck {
+                            act_id_sm.borrow().clone()
+                        } else if let Some(pid) = act_by_dev_sm.borrow().get(&skey).cloned() {
+                            pid
+                        } else {
+                            let list = profs_sm.borrow();
+                            find_profile_idx_for_device(
+                                &list,
+                                &act_by_dev_sm.borrow(),
+                                &skey,
+                                dev.kind,
+                            )
+                            .and_then(|pi| list.get(pi).map(|p| p.id.clone()))
+                            .unwrap_or_default()
+                        };
+
+                        let manual_ov = manual_ov_sm.borrow().get(&skey).cloned();
+                        let outcome = evaluate_smart_profile_switch(
+                            &profs_sm.borrow(),
+                            dev.kind,
+                            &current_profile_id,
+                            &focused,
+                            &swm_snap,
+                            smart_enabled,
+                            global_paused,
+                            return_to_default,
+                            is_deck_sleeping,
+                            is_locked,
+                            is_sys_sleeping,
+                            manual_ov.as_deref(),
+                        );
+
+                        if outcome.clear_manual_override {
+                            manual_ov_sm.borrow_mut().remove(&skey);
+                        }
+
+                        if let Some(ref mname) = outcome.matched_profile_name {
+                            if is_gui_deck || best_matched_subtitle.is_none() {
+                                best_matched_subtitle = Some(mname.clone());
+                            }
+                        }
+
+                        if let SmartSwitchDecision::SwitchTo {
+                            profile_id,
+                            opening_page,
+                        } = outcome.decision
+                        {
+                            let next_p_opt = {
+                                let mut profs_b = profs_sm.borrow_mut();
+                                if let Some(p) = profs_b
+                                    .iter_mut()
+                                    .find(|p| p.id == profile_id && p.device_kind == dev.kind)
+                                {
+                                    if let Some(pg_idx) = opening_page {
+                                        let _ = p.set_page(pg_idx);
+                                    }
+                                    Some(p.clone())
+                                } else {
+                                    None
+                                }
+                            };
+
+                            if let Some(next_p) = next_p_opt {
+                                any_deck_changed = true;
+                                act_by_dev_sm
+                                    .borrow_mut()
+                                    .insert(skey.clone(), next_p.id.clone());
+                                if is_gui_deck {
+                                    *act_id_sm.borrow_mut() = next_p.id.clone();
+                                    *prof_sm.borrow_mut() = next_p.clone();
+                                }
+
+                                let (p_names, sel_pos) = {
+                                    let profs_b = profs_sm.borrow();
+                                    let names: Vec<String> = profs_b
+                                        .iter()
+                                        .filter(|p| p.device_kind == dev.kind)
+                                        .map(|p| p.name.clone())
+                                        .collect();
+                                    let pos = profs_b
+                                        .iter()
+                                        .filter(|p| p.device_kind == dev.kind)
+                                        .position(|p| p.id == next_p.id)
+                                        .unwrap_or(0);
+                                    (names, pos)
+                                };
+
+                                let cur_b = ws.brightness_for(&skey);
+                                sync_device_runtime(
+                                    &skey,
+                                    &next_p,
+                                    p_names.clone(),
+                                    cur_b,
+                                    &pm_sm.borrow(),
+                                    &nh_sm,
+                                );
+                                hw_sm.borrow().sync_hardware_page(
+                                    &dev.dev_path,
+                                    &skey,
+                                    dev.kind,
+                                    &next_p,
+                                );
+
+                                if is_gui_deck {
+                                    let gui_open = win_sm.is_visible() && win_sm.is_mapped();
+                                    if gui_open {
+                                        sync_prof_dd_sm.set(true);
+                                        hdr_sm.update_profiles(&p_names, sel_pos);
+                                        sync_prof_dd_sm.set(false);
+                                        canvas_sm.render_profile_page(&next_p);
+                                        let cur_target = *insp_sm.current_target.borrow();
+                                        insp_sm.set_key_action(get_target_ref(&next_p, cur_target));
+                                        insp_sm.sync_page_header(&next_p);
+                                    } else {
+                                        stale_sm.set(true);
+                                    }
+                                }
+
+                                tracing::info!(
+                                    "Smart Profile switched deck '{}' -> '{}' (app='{}', opening_page={:?})",
+                                    skey,
+                                    next_p.name,
+                                    focused.preferred_link_id(),
+                                    opening_page.map(|i| i + 1),
+                                );
+                            }
+                        }
+                    }
+
+                    if any_deck_changed {
+                        let gui_key = active_device_key_for(
+                            &devs_sm,
+                            &act_idx_sm,
+                            prof_sm.borrow().device_kind,
+                        );
+                        sync_available_decks_snapshot(
+                            &devs_sm.borrow(),
+                            &profs_sm.borrow(),
+                            &act_by_dev_sm.borrow(),
+                            &gui_key,
+                            &prof_sm.borrow(),
+                            &nh_sm,
+                        );
+                    }
+
+                    // Keep GNOME Quick Settings "Ballista" pill subtitle synchronized
+                    let any_connected_enabled = if devs.is_empty() {
+                        ws.any_smart_profiles_enabled()
+                    } else {
+                        devs.iter()
+                            .any(|d| ws.smart_profiles_enabled_for(&d.stable_key()))
+                    };
+                    let fm_opt = fm_sm.borrow().clone();
+                    if let Some(fm) = fm_opt {
+                        if fm.status().is_active() {
+                            if global_paused {
+                                fm.set_gnome_quick_toggle_state(false, "Paused");
+                            } else if any_connected_enabled {
+                                let sub = best_matched_subtitle
+                                    .as_deref()
+                                    .unwrap_or("Smart Profiles");
+                                fm.set_gnome_quick_toggle_state(true, sub);
+                            } else {
+                                fm.set_gnome_quick_toggle_state(false, "Off");
+                            }
+                        }
+                    }
+                })
+            };
+
+            let sync_smart_profiles_runtime: Rc<dyn Fn()> = {
+                let devs_rt = connected_devices.clone();
+                let fm_rt = focus_monitor_cell.clone();
+                let last_ext_rt = last_external_focused_window.clone();
+                let profs_rt = profiles.clone();
+                let act_idx_rt = active_device_idx.clone();
+                let swm_rt = startup_wm_classes.clone();
+
+                Rc::new(move || {
+                    let ws = WindowState::load_cached();
+                    let devs = devs_rt.borrow().clone();
+                    let any_connected_enabled = if devs.is_empty() {
+                        ws.any_smart_profiles_enabled()
+                    } else {
+                        devs.iter()
+                            .any(|d| ws.smart_profiles_enabled_for(&d.stable_key()))
+                    };
+                    let should_monitor = any_connected_enabled && !ws.smart_profiles_global_paused;
+
+                    let fm_opt = fm_rt.borrow().clone();
+                    if let Some(fm) = fm_opt {
+                        fm.set_monitoring_active(should_monitor);
+                        if fm.status().is_active() {
+                            if ws.smart_profiles_global_paused {
+                                fm.set_gnome_quick_toggle_state(false, "Paused");
+                            } else if any_connected_enabled {
+                                // Show currently matched profile name if known, otherwise "Smart Profiles"
+                                let cur_gui_idx = *act_idx_rt.borrow();
+                                let subtitle = last_ext_rt.borrow().as_ref().and_then(|win| {
+                                    let profs_b = profs_rt.borrow();
+                                    let swm_b = swm_rt.borrow();
+                                    devs.get(cur_gui_idx)
+                                        .and_then(|d| {
+                                            ws.smart_profiles_enabled_for(&d.stable_key())
+                                                .then(|| {
+                                                    match_smart_profile_for_window(
+                                                        &profs_b,
+                                                        d.kind,
+                                                        &win.wm_class,
+                                                        &win.app_id,
+                                                        &swm_b,
+                                                    )
+                                                    .map(|p| p.name.clone())
+                                                })
+                                                .flatten()
+                                        })
+                                        .or_else(|| {
+                                            devs.iter().find_map(|d| {
+                                                ws.smart_profiles_enabled_for(&d.stable_key())
+                                                    .then(|| {
+                                                        match_smart_profile_for_window(
+                                                            &profs_b,
+                                                            d.kind,
+                                                            &win.wm_class,
+                                                            &win.app_id,
+                                                            &swm_b,
+                                                        )
+                                                        .map(|p| p.name.clone())
+                                                    })
+                                                    .flatten()
+                                            })
+                                        })
+                                });
+                                fm.set_gnome_quick_toggle_state(
+                                    true,
+                                    subtitle.as_deref().unwrap_or("Smart Profiles"),
+                                );
+                            } else {
+                                fm.set_gnome_quick_toggle_state(false, "Off");
+                            }
+                        }
+                    }
+                })
+            };
+            *sync_smart_profiles_runtime_cell.borrow_mut() =
+                Some(sync_smart_profiles_runtime.clone());
+
+            let reeval_smart_focus: Rc<dyn Fn()> = {
+                let fm_ev = focus_monitor_cell.clone();
+                let apply_ev = apply_smart_profiles_for_window.clone();
+                let devs_ev = connected_devices.clone();
+                Rc::new(move || {
+                    let ws = WindowState::load_cached();
+                    if ws.smart_profiles_global_paused {
+                        return;
+                    }
+                    let devs = devs_ev.borrow();
+                    let any_enabled = if devs.is_empty() {
+                        ws.any_smart_profiles_enabled()
+                    } else {
+                        devs.iter()
+                            .any(|d| ws.smart_profiles_enabled_for(&d.stable_key()))
+                    };
+                    drop(devs);
+                    if !any_enabled {
+                        return;
+                    }
+                    let fm_opt = fm_ev.borrow().clone();
+                    if let Some(fm) = fm_opt {
+                        if let Some(win) = fm.query_focused_window() {
+                            apply_ev(win);
+                        }
+                    }
+                })
+            };
+            *reeval_smart_focus_cell.borrow_mut() = Some(reeval_smart_focus.clone());
+
+            let debounce_cb = smart_debounce_timer.clone();
+            let apply_cb = apply_smart_profiles_for_window.clone();
+            let sync_rt_cb = sync_smart_profiles_runtime.clone();
+            let reeval_cb = reeval_smart_focus.clone();
+            let status_hook_cb = smart_profiles_status_hook.clone();
+            let devs_cb = connected_devices.clone();
+            let act_idx_cb = active_device_idx.clone();
+            let prof_cb = profile.clone();
+            let pending_empty_focus = Rc::new(Cell::new(false));
+
+            let monitor = FocusMonitor::start(move |ev| match ev {
+                FocusEvent::WindowFocused(win) => {
+                    // Self-focus immunity: ignore Ballista Studio focus completely
+                    // (only cancel a queued transient empty blip so opening Ballista never falls back to Default)
+                    if is_self_ballista_window(&win.wm_class, &win.app_id) {
+                        if pending_empty_focus.replace(false) {
+                            if let Some(id) = debounce_cb.borrow_mut().take() {
+                                id.remove();
+                            }
+                        }
+                        return;
+                    }
+
+                    // 200ms debounce: coalesces rapid Alt-Tab / Overview focus blips & transient empty drops
+                    if let Some(old) = debounce_cb.borrow_mut().take() {
+                        old.remove();
+                    }
+                    pending_empty_focus.set(win.is_empty());
+
+                    let timer_slot = debounce_cb.clone();
+                    let pending_flag = pending_empty_focus.clone();
+                    let apply_run = apply_cb.clone();
+                    let id = glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(200),
+                        move || {
+                            *timer_slot.borrow_mut() = None;
+                            pending_flag.set(false);
+                            apply_run(win);
+                        },
+                    );
+                    *debounce_cb.borrow_mut() = Some(id);
+                }
+                FocusEvent::QuickToggleToggled(enabled) => {
+                    if enabled {
+                        let need_enable_active_deck = !WindowState::load_cached()
+                            .any_smart_profiles_enabled()
+                            && !devs_cb.borrow().is_empty();
+                        let active_dkey = need_enable_active_deck.then(|| {
+                            active_device_key_for(
+                                &devs_cb,
+                                &act_idx_cb,
+                                prof_cb.borrow().device_kind,
+                            )
+                        });
+                        WindowState::mutate_debounced(move |s| {
+                            s.smart_profiles_global_paused = false;
+                            if let Some(dk) = active_dkey {
+                                s.set_smart_profiles_enabled_for(&dk, true);
+                            }
+                        });
+                    } else {
+                        if let Some(id) = debounce_cb.borrow_mut().take() {
+                            id.remove();
+                        }
+                        pending_empty_focus.set(false);
+                        WindowState::mutate_debounced(|s| {
+                            s.smart_profiles_global_paused = true;
+                        });
+                    }
+                    sync_rt_cb();
+                    if enabled {
+                        reeval_cb();
+                    }
+                    let hook_opt = status_hook_cb.borrow().clone();
+                    if let Some(hook) = hook_opt {
+                        hook();
+                    }
+                }
+                FocusEvent::StatusChanged(status) => {
+                    tracing::info!("Smart Profiles FocusMonitor status changed: {:?}", status);
+                    sync_rt_cb();
+                    if status.is_active() {
+                        reeval_cb();
+                    }
+                    let hook_opt = status_hook_cb.borrow().clone();
+                    if let Some(hook) = hook_opt {
+                        hook();
+                    }
+                }
+                FocusEvent::ShowQuickToggleChanged(_) => {
+                    let hook_opt = status_hook_cb.borrow().clone();
+                    if let Some(hook) = hook_opt {
+                        hook();
+                    }
+                }
+            });
+
+            *focus_monitor_cell.borrow_mut() = Some(monitor);
+            sync_smart_profiles_runtime();
+        }
+
         // ===================== Automatic USB Stream Deck Hotplug Monitor =====================
         {
             let (hotplug_tx, hotplug_rx) = async_channel::bounded::<()>(4);
@@ -6865,6 +7485,10 @@ impl MainWindow {
         let sync_settings = sync_all.clone();
         let rescan_settings = rescan_and_sync_hardware.clone();
         let settings_hook_open = settings_refresh_hook.clone();
+        let smart_hook_open = smart_profiles_status_hook.clone();
+        let fm_settings = focus_monitor_cell.clone();
+        let sync_smart_settings = sync_smart_profiles_runtime_cell.clone();
+        let reeval_smart_settings = reeval_smart_focus_cell.clone();
         let pm_settings_upd = plugin_manager.clone();
         let hdr_settings_upd = header.clone();
 
@@ -6889,6 +7513,26 @@ impl MainWindow {
                     });
                 })
             };
+            let on_smart_changed: Rc<dyn Fn()> = {
+                let sync_cell = sync_smart_settings.clone();
+                let reeval_cell = reeval_smart_settings.clone();
+                Rc::new(move || {
+                    let sync_opt = sync_cell.borrow().clone();
+                    if let Some(cb) = sync_opt {
+                        cb();
+                    }
+                    let reeval_opt = reeval_cell.borrow().clone();
+                    if let Some(cb) = reeval_opt {
+                        cb();
+                    }
+                })
+            };
+            let smart_ctx = SmartProfilesSettingsContext {
+                focus_monitor: fm_settings.clone(),
+                plugin_manager: pm_settings_upd.clone(),
+                on_smart_settings_changed: on_smart_changed,
+                status_refresh_slot: smart_hook_open.clone(),
+            };
             let settings_win = create_settings_window(
                 &win_clone1,
                 hw_settings.clone(),
@@ -6901,10 +7545,13 @@ impl MainWindow {
                 Some(rescan_cb),
                 Some(settings_hook_open.clone()),
                 Some(plugin_upd_cb),
+                Some(smart_ctx),
             );
             let hook_clear = settings_hook_open.clone();
+            let smart_hook_clear = smart_hook_open.clone();
             settings_win.connect_close_request(move |_| {
                 *hook_clear.borrow_mut() = None;
+                *smart_hook_clear.borrow_mut() = None;
                 glib::Propagation::Proceed
             });
             settings_win.present();
@@ -9378,6 +10025,7 @@ impl MainWindow {
             active_device_idx,
             tray,
             power_monitor: power_monitor_cell,
+            focus_monitor: focus_monitor_cell,
         }
     }
 
@@ -11058,6 +11706,112 @@ fn can_keyboard_delete_target(target: InspectorTarget, action: Option<&KeyAction
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SmartSwitchOutcome {
+    clear_manual_override: bool,
+    decision: SmartSwitchDecision,
+    matched_profile_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SmartSwitchDecision {
+    NoChange,
+    SwitchTo {
+        profile_id: String,
+        opening_page: Option<usize>,
+    },
+}
+
+/// Pure, unit-testable Smart Profile switching decision engine evaluated independently per deck.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_smart_profile_switch(
+    profiles: &[Profile],
+    device_kind: DeviceKind,
+    current_profile_id: &str,
+    focused: &FocusedWindow,
+    startup_wm_classes: &HashMap<String, String>,
+    smart_enabled: bool,
+    global_paused: bool,
+    return_to_default: bool,
+    deck_sleeping: bool,
+    screen_locked: bool,
+    sys_sleeping: bool,
+    manual_override_app: Option<&str>,
+) -> SmartSwitchOutcome {
+    if !smart_enabled
+        || global_paused
+        || deck_sleeping
+        || screen_locked
+        || sys_sleeping
+        || is_self_ballista_window(&focused.wm_class, &focused.app_id)
+    {
+        return SmartSwitchOutcome {
+            clear_manual_override: false,
+            decision: SmartSwitchDecision::NoChange,
+            matched_profile_name: None,
+        };
+    }
+
+    let focus_token = normalize_app_token(&focused.preferred_link_id());
+    let mut clear_manual_override = false;
+    if let Some(ov_app) = manual_override_app {
+        if !focus_token.is_empty() && ov_app == focus_token {
+            return SmartSwitchOutcome {
+                clear_manual_override: false,
+                decision: SmartSwitchDecision::NoChange,
+                matched_profile_name: None,
+            };
+        }
+        clear_manual_override = true;
+    }
+
+    if let Some(matched) = match_smart_profile_for_window(
+        profiles,
+        device_kind,
+        &focused.wm_class,
+        &focused.app_id,
+        startup_wm_classes,
+    ) {
+        let matched_name = Some(matched.name.clone());
+        if matched.id == current_profile_id {
+            return SmartSwitchOutcome {
+                clear_manual_override,
+                decision: SmartSwitchDecision::NoChange,
+                matched_profile_name: matched_name,
+            };
+        }
+        return SmartSwitchOutcome {
+            clear_manual_override,
+            decision: SmartSwitchDecision::SwitchTo {
+                profile_id: matched.id.clone(),
+                opening_page: matched.effective_opening_page(),
+            },
+            matched_profile_name: matched_name,
+        };
+    }
+
+    if return_to_default {
+        if let Some(default_id) = resolve_default_profile_id(profiles, device_kind) {
+            if default_id != current_profile_id {
+                return SmartSwitchOutcome {
+                    clear_manual_override,
+                    decision: SmartSwitchDecision::SwitchTo {
+                        profile_id: default_id,
+                        opening_page: None,
+                    },
+                    matched_profile_name: None,
+                };
+            }
+        }
+    }
+
+    SmartSwitchOutcome {
+        clear_manual_override,
+        decision: SmartSwitchDecision::NoChange,
+        matched_profile_name: None,
+    }
+}
+
 #[cfg(test)]
 mod keyboard_delete_tests {
     use super::*;
@@ -11304,5 +12058,298 @@ mod keyboard_delete_tests {
         stash_hidden_live_frame("DECK_PLUS", "key_1", "uuid-p2".into(), frame_obs, 2, 2);
         clear_slot_transition(&scoped_bridge_slot("DECK_PLUS", "key_1"));
         assert!(drain_device_hidden_live_frames("DECK_PLUS").is_empty());
+    }
+
+    #[test]
+    fn smart_profile_switch_matches_linked_app_and_opening_page() {
+        let mut default_p = Profile::new_for_device("Default Profile", DeviceKind::StreamDeckPlus);
+        default_p.is_default = true;
+
+        let mut obs_p = Profile::new_for_device("OBS Studio", DeviceKind::StreamDeckPlus);
+        obs_p.add_page();
+        obs_p.add_page();
+        obs_p.set_linked_app(Some("com.obsproject.Studio".into()), Some("OBS Studio".into()));
+        obs_p.smart_opening_page = Some(1);
+
+        let profiles = vec![default_p.clone(), obs_p.clone()];
+        let swm = HashMap::new();
+        let obs_win = FocusedWindow {
+            wm_class: "obs".into(),
+            title: "OBS 30".into(),
+            app_id: "com.obsproject.Studio.desktop".into(),
+        };
+
+        // Switching from Default into OBS triggers SwitchTo with opening_page = Some(1)
+        let out = evaluate_smart_profile_switch(
+            &profiles,
+            DeviceKind::StreamDeckPlus,
+            &default_p.id,
+            &obs_win,
+            &swm,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(
+            out.decision,
+            SmartSwitchDecision::SwitchTo {
+                profile_id: obs_p.id.clone(),
+                opening_page: Some(1),
+            }
+        );
+        assert_eq!(out.matched_profile_name.as_deref(), Some("OBS Studio"));
+        assert!(!out.clear_manual_override);
+
+        // Already on OBS profile -> NoChange (preserves current page) while preserving matched subtitle
+        let already = evaluate_smart_profile_switch(
+            &profiles,
+            DeviceKind::StreamDeckPlus,
+            &obs_p.id,
+            &obs_win,
+            &swm,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(already.decision, SmartSwitchDecision::NoChange);
+        assert_eq!(already.matched_profile_name.as_deref(), Some("OBS Studio"));
+    }
+
+    #[test]
+    fn smart_profile_switch_return_to_default_and_self_focus_immunity() {
+        let mut default_p = Profile::new_for_device("Default Profile", DeviceKind::StreamDeckPlus);
+        default_p.is_default = true;
+        let mut obs_p = Profile::new_for_device("OBS Studio", DeviceKind::StreamDeckPlus);
+        obs_p.set_linked_app(Some("com.obsproject.Studio".into()), Some("OBS Studio".into()));
+        let profiles = vec![default_p.clone(), obs_p.clone()];
+        let swm = HashMap::new();
+
+        // Focusing Ballista itself must NEVER fall back to Default even with return_to_default = true
+        let ballista_win = FocusedWindow {
+            wm_class: "ballista".into(),
+            title: "Ballista Studio".into(),
+            app_id: "io.github.oparada1988.Ballista.desktop".into(),
+        };
+        let self_out = evaluate_smart_profile_switch(
+            &profiles,
+            DeviceKind::StreamDeckPlus,
+            &obs_p.id,
+            &ballista_win,
+            &swm,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(self_out.decision, SmartSwitchDecision::NoChange);
+
+        // Unlinked app with return_to_default = true falls back to Default Profile
+        let notes_win = FocusedWindow {
+            wm_class: "gnome-text-editor".into(),
+            title: "Notes".into(),
+            app_id: "org.gnome.TextEditor.desktop".into(),
+        };
+        let ret_on = evaluate_smart_profile_switch(
+            &profiles,
+            DeviceKind::StreamDeckPlus,
+            &obs_p.id,
+            &notes_win,
+            &swm,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(
+            ret_on.decision,
+            SmartSwitchDecision::SwitchTo {
+                profile_id: default_p.id.clone(),
+                opening_page: None,
+            }
+        );
+
+        // Unlinked app with return_to_default = false stays on OBS profile
+        let ret_off = evaluate_smart_profile_switch(
+            &profiles,
+            DeviceKind::StreamDeckPlus,
+            &obs_p.id,
+            &notes_win,
+            &swm,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(ret_off.decision, SmartSwitchDecision::NoChange);
+    }
+
+    #[test]
+    fn smart_profile_switch_respects_manual_override_and_clears_on_app_change() {
+        let mut default_p = Profile::new_for_device("Default Profile", DeviceKind::StreamDeckPlus);
+        default_p.is_default = true;
+        let mut obs_p = Profile::new_for_device("OBS Studio", DeviceKind::StreamDeckPlus);
+        obs_p.set_linked_app(Some("com.obsproject.Studio".into()), Some("OBS Studio".into()));
+        let mut code_p = Profile::new_for_device("VS Code", DeviceKind::StreamDeckPlus);
+        code_p.set_linked_app(Some("code".into()), Some("Visual Studio Code".into()));
+        let profiles = vec![default_p.clone(), obs_p.clone(), code_p.clone()];
+        let swm = HashMap::new();
+
+        let obs_win = FocusedWindow {
+            wm_class: "obs".into(),
+            title: "OBS".into(),
+            app_id: "com.obsproject.Studio.desktop".into(),
+        };
+        // User manually switched to Default while OBS is focused -> override holds while still in OBS
+        let held = evaluate_smart_profile_switch(
+            &profiles,
+            DeviceKind::StreamDeckPlus,
+            &default_p.id,
+            &obs_win,
+            &swm,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+            Some("com.obsproject.studio"),
+        );
+        assert_eq!(held.decision, SmartSwitchDecision::NoChange);
+        assert!(!held.clear_manual_override);
+
+        // User Alt-Tabs to VS Code -> override clears and switches to VS Code profile
+        let code_win = FocusedWindow {
+            wm_class: "code".into(),
+            title: "Ballista - VS Code".into(),
+            app_id: "code.desktop".into(),
+        };
+        let cleared = evaluate_smart_profile_switch(
+            &profiles,
+            DeviceKind::StreamDeckPlus,
+            &default_p.id,
+            &code_win,
+            &swm,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+            Some("com.obsproject.studio"),
+        );
+        assert!(cleared.clear_manual_override);
+        assert_eq!(
+            cleared.decision,
+            SmartSwitchDecision::SwitchTo {
+                profile_id: code_p.id,
+                opening_page: None,
+            }
+        );
+    }
+
+    #[test]
+    fn smart_profile_switch_respects_power_sleep_pause_and_multi_deck_independence() {
+        let mut plus_default = Profile::new_for_device("Default+", DeviceKind::StreamDeckPlus);
+        plus_default.is_default = true;
+        let mut plus_obs = Profile::new_for_device("OBS+", DeviceKind::StreamDeckPlus);
+        plus_obs.set_linked_app(Some("com.obsproject.Studio".into()), Some("OBS Studio".into()));
+
+        let mut xl_default = Profile::new_for_device("Default XL", DeviceKind::StreamDeckXL);
+        xl_default.is_default = true;
+        let mut xl_obs = Profile::new_for_device("OBS XL", DeviceKind::StreamDeckXL);
+        xl_obs.set_linked_app(Some("com.obsproject.Studio".into()), Some("OBS Studio".into()));
+
+        let profiles = vec![
+            plus_default.clone(),
+            plus_obs.clone(),
+            xl_default.clone(),
+            xl_obs.clone(),
+        ];
+        let swm = HashMap::new();
+        let obs_win = FocusedWindow {
+            wm_class: "obs".into(),
+            title: "OBS".into(),
+            app_id: "com.obsproject.Studio.desktop".into(),
+        };
+
+        // Disabled deck, globally paused, sleeping deck, locked screen, or system suspend all yield NoChange
+        for (enabled, paused, deck_sleep, locked, sys_sleep) in [
+            (false, false, false, false, false),
+            (true, true, false, false, false),
+            (true, false, true, false, false),
+            (true, false, false, true, false),
+            (true, false, false, false, true),
+        ] {
+            let res = evaluate_smart_profile_switch(
+                &profiles,
+                DeviceKind::StreamDeckPlus,
+                &plus_default.id,
+                &obs_win,
+                &swm,
+                enabled,
+                paused,
+                true,
+                deck_sleep,
+                locked,
+                sys_sleep,
+                None,
+            );
+            assert_eq!(res.decision, SmartSwitchDecision::NoChange);
+        }
+
+        // Multi-deck independence: Stream Deck + enabled switches to OBS+, XL disabled stays on Default XL
+        let plus_res = evaluate_smart_profile_switch(
+            &profiles,
+            DeviceKind::StreamDeckPlus,
+            &plus_default.id,
+            &obs_win,
+            &swm,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+            None,
+        );
+        let xl_res = evaluate_smart_profile_switch(
+            &profiles,
+            DeviceKind::StreamDeckXL,
+            &xl_default.id,
+            &obs_win,
+            &swm,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(
+            plus_res.decision,
+            SmartSwitchDecision::SwitchTo {
+                profile_id: plus_obs.id,
+                opening_page: None,
+            }
+        );
+        assert_eq!(xl_res.decision, SmartSwitchDecision::NoChange);
     }
 }

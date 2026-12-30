@@ -113,6 +113,15 @@ pub struct WindowState {
     pub inspector_floating_width: i32,
     #[serde(default = "default_inspector_floating_height")]
     pub inspector_floating_height: i32,
+    /// Per-device Smart Profiles master enable toggle (keyed by `device.stable_key()`, defaults to `false`).
+    #[serde(default)]
+    pub smart_profiles_enabled: HashMap<String, bool>,
+    /// Per-device "Return to Default Profile" toggle for unlinked apps (defaults to `true`).
+    #[serde(default)]
+    pub smart_profiles_return_to_default: HashMap<String, bool>,
+    /// Global pause gate controlled by the GNOME Quick Settings "Ballista" toggle pill (defaults to `false`).
+    #[serde(default)]
+    pub smart_profiles_global_paused: bool,
 }
 
 fn default_auto_update_check() -> bool {
@@ -189,6 +198,9 @@ impl Default for WindowState {
             sidebar_floating_height: 640,
             inspector_floating_width: 620,
             inspector_floating_height: 440,
+            smart_profiles_enabled: HashMap::new(),
+            smart_profiles_return_to_default: HashMap::new(),
+            smart_profiles_global_paused: false,
         }
     }
 }
@@ -341,6 +353,34 @@ impl WindowState {
         } else {
             self.collapsed_sidebar_plugins.remove(plugin_id);
         }
+    }
+
+    pub fn smart_profiles_enabled_for(&self, device_key: &str) -> bool {
+        self.smart_profiles_enabled
+            .get(device_key)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub fn set_smart_profiles_enabled_for(&mut self, device_key: &str, enabled: bool) {
+        self.smart_profiles_enabled
+            .insert(device_key.to_string(), enabled);
+    }
+
+    pub fn smart_profiles_return_to_default_for(&self, device_key: &str) -> bool {
+        self.smart_profiles_return_to_default
+            .get(device_key)
+            .copied()
+            .unwrap_or(true)
+    }
+
+    pub fn set_smart_profiles_return_to_default_for(&mut self, device_key: &str, enabled: bool) {
+        self.smart_profiles_return_to_default
+            .insert(device_key.to_string(), enabled);
+    }
+
+    pub fn any_smart_profiles_enabled(&self) -> bool {
+        self.smart_profiles_enabled.values().any(|&v| v)
     }
 
     /// Returns the persisted sidebar width clamped to safe bounds, gracefully deriving
@@ -536,5 +576,30 @@ mod tests {
         assert_eq!(restored.inspector_dock, DockPlacement::Bottom);
         assert!(!restored.sidebar_hidden);
         assert!(!restored.inspector_hidden);
+    }
+
+    #[test]
+    fn smart_profile_window_state_defaults_and_persists_per_device() {
+        let mut st = WindowState::default();
+        assert!(!st.smart_profiles_enabled_for("DECK_A"));
+        assert!(st.smart_profiles_return_to_default_for("DECK_A"));
+        assert!(!st.any_smart_profiles_enabled());
+        assert!(!st.smart_profiles_global_paused);
+
+        st.set_smart_profiles_enabled_for("DECK_A", true);
+        st.set_smart_profiles_return_to_default_for("DECK_A", false);
+        st.smart_profiles_global_paused = true;
+
+        assert!(st.smart_profiles_enabled_for("DECK_A"));
+        assert!(!st.smart_profiles_enabled_for("DECK_B"));
+        assert!(!st.smart_profiles_return_to_default_for("DECK_A"));
+        assert!(st.smart_profiles_return_to_default_for("DECK_B"));
+        assert!(st.any_smart_profiles_enabled());
+
+        let json = serde_json::to_string(&st).unwrap();
+        let restored: WindowState = serde_json::from_str(&json).unwrap();
+        assert!(restored.smart_profiles_enabled_for("DECK_A"));
+        assert!(!restored.smart_profiles_return_to_default_for("DECK_A"));
+        assert!(restored.smart_profiles_global_paused);
     }
 }
